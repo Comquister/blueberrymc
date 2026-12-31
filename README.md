@@ -1,50 +1,52 @@
 # blueberrymc
 
-Patches para o [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), o servidor de Minecraft escrito em Rust: correções, desempenho e ganchos a mais para quem constrói servidores em cima dele.
+[Português](README.ptbr.md) · **English**
 
-## Por que isso existe
+Patches for [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), the Minecraft server written in Rust: fixes, performance work and extra hooks for people building servers on top of it.
 
-Sendo sincero: este é um fork do Pumpkin que o dono, o Comquister, fez para conseguir montar os próprios servidores.
+## Why this exists
 
-- **Faltava API.** Várias coisas que os plugins dele precisavam fazer o Pumpkin ainda não permitia, então ele abriu os ganchos por conta própria.
-- **Faltava desempenho** para o que ele precisava.
-- **Ele queria os plugins junto do servidor**, sem ter que disponibilizá-los separadamente. Os plugins em si são dele e não estão neste repositório, nem a parte que os embute no executável.
+To be honest: this is a fork of Pumpkin that the owner, Comquister, made to build his own servers.
 
-Também sendo sincero: **o código daqui foi feito à base de IA.** Leve isso em conta antes de usar em algo importante.
+- **The API was missing things.** Several things his plugins needed to do were not possible in Pumpkin yet, so he opened the hooks himself.
+- **It needed more performance** than Pumpkin gave.
+- **He wanted the plugins shipped with the server**, without distributing them separately. The plugins are his and are not in this repository, nor is the part that embeds them in the executable.
 
-Não é um projeto oficial do Pumpkin. Se o que está aqui servir para você também, fique à vontade, e **quem quiser ajudar pode ajudar**: abra uma issue ou um pull request. A [wiki](wiki/Home.md) explica por onde começar.
+Also to be honest: **the code here was written mostly with AI.** Keep that in mind before using it for anything important.
 
-## Baixar
+This is not an official Pumpkin project. If it is useful to you too, feel free to use it, and **anyone who wants to help is welcome**: open an issue or a pull request. The [wiki](wiki/en/Home.md) explains where to start.
 
-A [última Release](https://github.com/Comquister/blueberrymc/releases/latest) tem o executável para Linux e Windows. O GitHub Actions publica uma nova a cada mudança na `main` que passa nos testes e compila.
+## Download
 
-Links fixos:
+The [latest Release](https://github.com/Comquister/blueberrymc/releases/latest) has the executable for Linux and Windows. GitHub Actions publishes a new one for every change on `main` that passes the tests and builds.
 
-- [Linux x64](https://github.com/Comquister/blueberrymc/releases/latest/download/blueberrymc-linux-x64) (depois de baixar: `chmod +x blueberrymc-linux-x64`)
+Fixed links:
+
+- [Linux x64](https://github.com/Comquister/blueberrymc/releases/latest/download/blueberrymc-linux-x64) (after downloading: `chmod +x blueberrymc-linux-x64`)
 - [Windows x64](https://github.com/Comquister/blueberrymc/releases/latest/download/blueberrymc-windows-x64.exe)
 
-## Compilar
+## Build
 
-Precisa de `git`, Rust estável e um shell bash (no Windows, o Git Bash).
+Needs `git`, stable Rust and a bash shell (Git Bash on Windows).
 
 ```sh
 bash scripts/build.sh
 ```
 
-O resultado sai em `Pumpkin/target/release/`.
+The result is in `Pumpkin/target/release/`.
 
-## Criar ou mudar um patch
+## Create or change a patch
 
-1. `bash scripts/apply.sh` cria `Pumpkin/` com um commit para cada patch.
-2. Faça a mudança lá dentro e crie um commit (ou `git rebase -i` para editar um patch antigo).
-3. `bash scripts/rebuild.sh` regera a pasta `patches/`.
-4. Faça commit de `patches/` aqui.
+1. `bash scripts/apply.sh` creates `Pumpkin/` with one commit per patch.
+2. Make your change there and commit it (or `git rebase -i` to edit an old patch).
+3. `bash scripts/rebuild.sh` regenerates the `patches/` folder.
+4. Commit `patches/` here.
 
-`apply.sh` recria a branch `blueberry` do zero, então rode `rebuild.sh` antes de aplicar de novo. Os patches levam o nome e o e-mail do autor do commit.
+`apply.sh` recreates the `blueberry` branch from scratch, so run `rebuild.sh` before applying again. Patches carry the commit author's name and email.
 
-## Atualizar o Pumpkin
+## Update Pumpkin
 
-Com os patches aplicados:
+With the patches applied:
 
 ```sh
 cd Pumpkin
@@ -55,22 +57,22 @@ git rev-parse origin/master > ../upstream-commit.txt
 cd .. && bash scripts/rebuild.sh
 ```
 
-## O que tem
+## What is in it
 
-Os patches ficam em [`patches/`](patches), uma pasta por categoria (`ganchos`, `desempenho`, `motor`, `correcoes`): **ganchos** para plugins, **desempenho**, recursos do **motor** e **correções**. O que cada um contém está em [`PATCHES.md`](PATCHES.md).
+Patches live in [`patches/`](patches), one folder per category (`ganchos` = hooks, `desempenho` = performance, `motor` = engine, `correcoes` = fixes). What each one contains is in [`PATCHES.md`](PATCHES.md) (in Portuguese).
 
-A ordem importa: cada patch depende dos anteriores, por isso o número no nome do arquivo manda na ordem de aplicação, mesmo entre pastas.
+Order matters: each patch depends on the previous ones, so the number in the file name sets the apply order, even across folders.
 
-O host de plugins WebAssembly do Pumpkin continua incluído.
+Pumpkin's WebAssembly plugin host is still included.
 
-## Próximo passo: ganchos no WebAssembly
+## Next step: hooks in WebAssembly
 
-Muitos ganchos novos só estão disponíveis, por enquanto, para código Rust do próprio servidor ou plugins nativos. Levar um deles para plugins WebAssembly passa por:
+Many of the new hooks are only available, for now, to the server's own Rust code or native plugins. Taking one to WebAssembly plugins means touching:
 
-1. a interface WIT em `crates/pumpkin-plugin-wit`;
-2. a conversão do evento em `crates/pumpkin-wasm-host/src/events`;
-3. a API do plugin em `crates/pumpkin-plugin-api`.
+1. the WIT interface in `crates/pumpkin-plugin-wit`;
+2. the event conversion in `crates/pumpkin-wasm-host/src/events`;
+3. the plugin API in `crates/pumpkin-plugin-api`.
 
-## Licença
+## License
 
-GPL-3.0, a mesma do Pumpkin.
+GPL-3.0, same as Pumpkin.

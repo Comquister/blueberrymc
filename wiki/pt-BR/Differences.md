@@ -1,6 +1,6 @@
 # Diferenças para o Pumpkin
 
-Lista do que os patches acrescentam. O detalhe de cada commit está em [`PATCHES.md`](../PATCHES.md).
+Lista do que os patches acrescentam. O detalhe de cada commit está em [`PATCHES.md`](../../PATCHES.md).
 
 ## Ganchos (`patches/ganchos`)
 Pontos onde um plugin pode decidir ou ouvir algo que o Pumpkin não expõe: veto de spawn, redstone, o que cada jogador vê de um item ou chunk, entidade que não vai ao disco, tick por entidade, visão de chunks por jogador, pele em tempo real, comandos com itens do plugin, receitas desligáveis, entre outros. Veja [Ganchos](Hooks.md).

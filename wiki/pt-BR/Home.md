@@ -1,5 +1,7 @@
 # BlueberryMC para desenvolvedores
 
+**Português** · [English](../en/Home.md)
+
 BlueberryMC é o [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) mais um conjunto de patches. Esta wiki é para quem quer **escrever plugins** para ele ou **mexer nos patches**.
 
 - [Diferenças para o Pumpkin](Differences.md): o que o BlueberryMC acrescenta e o Pumpkin não tem.
