@@ -198,12 +198,6 @@ Claude-Session: https://claude.ai/code/session_01DXommTZQQV6VtTPxaqG9xy
 
 Claude-Session: https://claude.ai/code/session_01DXommUjxgpGpFwTjWEsAc1
 
-### ganchos: mundos fora do filtro de chunks no WebAssembly
-
-- feat(wasm): a chunk filter rule can leave chosen worlds alone (worldskip), and players get their chunks again when the rules of their world change
-
-Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
-
 ## desempenho
 
 ### desempenho: chunks e mundo
@@ -302,6 +296,12 @@ Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
 - perf: cache natural terrain biomes, lock-free player team name, and cap thread pools
 - feat(worldgen): a layer can refuse a structure where the ground does not suit it
 - feat(worldgen): a layer can refuse a vanilla structure by where its pieces lie
+
+### motor: anti X-ray no servidor
+
+- feat(world): anti X-ray is part of the server, set per world in pumpkin.toml, and takes the place of the chunk filter of the plugin API
+
+Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
 
 ## correcoes
 

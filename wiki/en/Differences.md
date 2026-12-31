@@ -21,3 +21,18 @@ Persistent time and weather, custom worlds restored on login, event handlers in 
 
 ## Not included
 Pumpkin's WebAssembly host is still there and was not removed. The owner's plugins and the part that embeds them in the executable are not part of this repository.
+
+## Anti X-ray
+
+Built into the server, not a plugin hook: ores are sent as plain rock while all six neighbors are full opaque cubes. It is off by default and set in `pumpkin.toml`, for every world or world by world (name or dimension key):
+
+```toml
+[world.anti_xray]
+enabled = true
+max_block_height = 320
+
+[world.anti_xray.worlds.lobby]
+enabled = false
+```
+
+`hidden_blocks` changes the list of blocks. Changes apply after a restart. Java clients only; there is no fake-ore mode.

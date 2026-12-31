@@ -7,10 +7,6 @@
 
 What is missing is listed in [issue #1](https://github.com/Comquister/blueberrymc/issues/1). One important point: many WIT functions are `async`, which forces plugins to rewrite synchronous code.
 
-## Chunk filter (anti X-ray)
-
-`context.register_chunk_filter(rules)` hides block states while they are buried (all six neighbors are full opaque cubes) and shows them once a change next to them uncovers them. Each rule lists the hidden state ids, the replacement and a height range. The server applies the rules itself, so chunks are encoded without calling the plugin and every player gets the same view. `skip_worlds` lists worlds (name or dimension key) where the rule is off, such as a lobby. When the rules of a world change, its players get their chunks again. Java clients only.
-
 ## Synchronous calls
 
 In the Rust SDK, the functions that only read or write state (items, inventories, menus, boss bars, recipes, packets to a player) are plain functions, with no `.await`. The WIT still declares them `async func`; the list is the `sync:` option of `wit_bindgen::generate!` in `crates/pumpkin-plugin-api/src/lib.rs`.

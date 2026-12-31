@@ -21,3 +21,18 @@ Tempo e clima persistentes, mundos custom restaurados no login, handlers de even
 
 ## O que não está aqui
 O WebAssembly do Pumpkin continua incluído e não foi removido. Os plugins do dono e a parte que os embute no executável não fazem parte deste repositório.
+
+## Anti X-ray
+
+Faz parte do servidor, não é gancho de plugin: os minérios são enviados como pedra enquanto os seis vizinhos são cubos opacos inteiros. Vem desligado e se configura no `pumpkin.toml`, para todos os mundos ou mundo a mundo (nome ou chave da dimensão):
+
+```toml
+[world.anti_xray]
+enabled = true
+max_block_height = 320
+
+[world.anti_xray.worlds.lobby]
+enabled = false
+```
+
+`hidden_blocks` troca a lista de blocos. Mudanças valem depois de reiniciar. Só clientes Java; não há modo de minério falso.
