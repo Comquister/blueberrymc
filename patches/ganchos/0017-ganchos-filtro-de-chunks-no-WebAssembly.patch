@@ -1,0 +1,807 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:09:34 +0000
+Subject: [PATCH 17/17] ganchos: filtro de chunks no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hides blocks from clients while they are buried (anti X-ray)
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommTZ6K1bUJoGJGMM5Wp
+---
+ crates/pumpkin-core/src/chunk_filter.rs       | 349 ++++++++++++++++++
+ .../src/command/commands/fillbiome.rs         |   3 +-
+ crates/pumpkin-core/src/lib.rs                |   1 +
+ crates/pumpkin-core/src/net/chunk_sender.rs   |  25 +-
+ .../src/net/java/chunk_data/level_chunk.rs    |  82 +++-
+ crates/pumpkin-core/src/net/java/mod.rs       |   3 +-
+ crates/pumpkin-core/src/plugin/api/context.rs |   6 +
+ crates/pumpkin-core/src/plugin/unload.rs      |   1 +
+ crates/pumpkin-core/src/world/mod.rs          |  21 ++
+ crates/pumpkin-plugin-api/src/lib.rs          |   1 +
+ crates/pumpkin-plugin-wit/v0.2/context.wit    |  19 +
+ crates/pumpkin-wasm-host/src/context.rs       |  28 ++
+ 12 files changed, 529 insertions(+), 10 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/chunk_filter.rs
+
+diff --git a/crates/pumpkin-core/src/chunk_filter.rs b/crates/pumpkin-core/src/chunk_filter.rs
+new file mode 100644
+index 000000000..df6e8ebc0
+--- /dev/null
++++ b/crates/pumpkin-core/src/chunk_filter.rs
+@@ -0,0 +1,349 @@
++//! Blocks that clients are not shown while they are buried (anti X-ray), registered by plugins.
++//!
++//! The rules are plain data applied here, so encoding a chunk never calls into a plugin: it runs
++//! on the pool threads while the sections are locked, and the packet is shared by every player.
++//! A hidden block is sent as its replacement while all six of its neighbours are full opaque
++//! cubes, and is told to the clients once a change next to it could uncover it.
++
++use std::collections::{BTreeMap, HashMap, HashSet};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex, PoisonError};
++
++use dashmap::DashMap;
++use pumpkin_data::BlockStateId;
++use pumpkin_util::math::position::BlockPos;
++use pumpkin_util::math::vector2::Vector2;
++use pumpkin_world::chunk::ChunkData;
++use pumpkin_world::chunk::palette::BlockPalette;
++use pumpkin_world::level::SyncChunk;
++use rustc_hash::FxBuildHasher;
++
++use crate::hooks::Slot;
++
++/// The loaded chunks of a level, to look across chunk borders.
++pub type LoadedChunks = DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>;
++
++/// One rule: these block states are sent as `replacement` while buried, between two heights.
++#[derive(Clone, Debug)]
++pub struct ChunkFilterRule {
++    pub hidden: Vec<BlockStateId>,
++    pub replacement: BlockStateId,
++    /// Lowest block y the rule applies to.
++    pub min_y: i32,
++    /// Highest block y the rule applies to.
++    pub max_y: i32,
++}
++
++#[derive(Clone, Copy)]
++struct Target {
++    replacement: BlockStateId,
++    min_y: i32,
++    max_y: i32,
++}
++
++/// The rules of every plugin, by hidden state.
++pub struct ChunkFilter {
++    targets: HashMap<BlockStateId, Target>,
++}
++
++static OWNERS: Mutex<BTreeMap<String, Vec<ChunkFilterRule>>> = Mutex::new(BTreeMap::new());
++static ACTIVE: Slot<ChunkFilter> = Slot::new();
++static GENERATION: AtomicU64 = AtomicU64::new(0);
++
++/// The rules in force, `None` while no plugin registered any.
++#[must_use]
++pub fn active() -> Option<Arc<ChunkFilter>> {
++    ACTIVE.get()
++}
++
++/// Changes whenever the rules do: chunk packets encoded before are stale then.
++#[must_use]
++pub fn generation() -> u64 {
++    GENERATION.load(Ordering::Acquire)
++}
++
++/// Sets the rules of `plugin`, replacing its earlier ones, unless `open` says it is going away.
++pub(crate) fn register_if(plugin: &str, rules: Vec<ChunkFilterRule>, open: impl FnOnce() -> bool) {
++    let mut owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
++    // Checked under the lock, so an unload sweep can't miss the insert
++    if !open() {
++        return;
++    }
++    let changed = if rules.is_empty() {
++        owners.remove(plugin).is_some()
++    } else {
++        owners.insert(plugin.to_string(), rules);
++        true
++    };
++    if changed {
++        publish(&owners);
++    }
++}
++
++/// Drops the rules of `plugin`.
++pub(crate) fn unregister(plugin: &str) {
++    let mut owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
++    if owners.remove(plugin).is_some() {
++        publish(&owners);
++    }
++}
++
++fn publish(owners: &BTreeMap<String, Vec<ChunkFilterRule>>) {
++    let filter = ChunkFilter::new(owners.values().flatten());
++    ACTIVE.set((!filter.targets.is_empty()).then(|| Arc::new(filter)));
++    GENERATION.fetch_add(1, Ordering::Release);
++}
++
++/// Which blocks along the four sides of a chunk's neighbours are full opaque cubes, in the order
++/// -x, +x, -z, +z. A neighbour that is not loaded counts as open, so nothing next to it is hidden.
++#[derive(Default)]
++pub struct Edges([Option<Vec<bool>>; 4]);
++
++impl Edges {
++    /// Locks one neighbour at a time: call it before locking the sections of `chunk`.
++    #[must_use]
++    pub fn around(chunk: &ChunkData, loaded: Option<&LoadedChunks>) -> Self {
++        let Some(loaded) = loaded else {
++            return Self::default();
++        };
++        // Offset of the neighbour, and the column of it that touches `chunk`.
++        let sides = [(-1, 0, 15), (1, 0, 0), (0, -1, 15), (0, 1, 0)];
++        Self(sides.map(|(dx, dz, column)| {
++            let neighbor = loaded
++                .get(&Vector2::new(chunk.x + dx, chunk.z + dz))
++                .map(|entry| entry.value().clone())?;
++            let sections = neighbor.section.block_sections.read().ok()?;
++            let mut opaque = Vec::with_capacity(sections.len() * 256);
++            for section in sections.iter() {
++                for y in 0..16 {
++                    for along in 0..16 {
++                        let (x, z) = if dx == 0 {
++                            (along, column)
++                        } else {
++                            (column, along)
++                        };
++                        opaque.push(section.get(x, y, z).is_solid_render());
++                    }
++                }
++            }
++            Some(opaque)
++        }))
++    }
++
++    fn opaque(&self, side: usize, section: usize, y: usize, along: usize) -> bool {
++        self.0[side]
++            .as_ref()
++            .and_then(|edge| edge.get((section * 16 + y) * 16 + along))
++            .copied()
++            .unwrap_or(false)
++    }
++}
++
++/// Whether the six neighbours of a block are full opaque cubes. Below and above the world is open.
++fn buried(
++    sections: &[BlockPalette],
++    index: usize,
++    (x, y, z): (usize, usize, usize),
++    edges: &Edges,
++) -> bool {
++    let section = &sections[index];
++    let solid = |x, y, z| section.get(x, y, z).is_solid_render();
++    let below = if y > 0 {
++        solid(x, y - 1, z)
++    } else {
++        index > 0 && sections[index - 1].get(x, 15, z).is_solid_render()
++    };
++    let above = if y < 15 {
++        solid(x, y + 1, z)
++    } else {
++        sections
++            .get(index + 1)
++            .is_some_and(|next| next.get(x, 0, z).is_solid_render())
++    };
++    below
++        && above
++        && if x > 0 {
++            solid(x - 1, y, z)
++        } else {
++            edges.opaque(0, index, y, z)
++        }
++        && if x < 15 {
++            solid(x + 1, y, z)
++        } else {
++            edges.opaque(1, index, y, z)
++        }
++        && if z > 0 {
++            solid(x, y, z - 1)
++        } else {
++            edges.opaque(2, index, y, x)
++        }
++        && if z < 15 {
++            solid(x, y, z + 1)
++        } else {
++            edges.opaque(3, index, y, x)
++        }
++}
++
++impl ChunkFilter {
++    fn new<'a>(rules: impl Iterator<Item = &'a ChunkFilterRule>) -> Self {
++        let mut targets = HashMap::new();
++        for rule in rules {
++            let target = Target {
++                replacement: rule.replacement,
++                min_y: rule.min_y,
++                max_y: rule.max_y,
++            };
++            for &state in &rule.hidden {
++                targets.insert(state, target);
++            }
++        }
++        Self { targets }
++    }
++
++    fn target(&self, state: BlockStateId, y: i32) -> Option<BlockStateId> {
++        self.targets
++            .get(&state)
++            .filter(|target| (target.min_y..=target.max_y).contains(&y))
++            .map(|target| target.replacement)
++    }
++
++    /// Section `index`, starting at block height `base_y`, with its buried blocks replaced, or
++    /// `None` when nothing in it changes. `shown` is what would be sent otherwise, `sections` the
++    /// real blocks. Each replaced position, local to the section, goes to `hidden`.
++    pub fn filter_section(
++        &self,
++        sections: &[BlockPalette],
++        shown: &BlockPalette,
++        index: usize,
++        base_y: i32,
++        edges: &Edges,
++        mut hidden: impl FnMut(usize, usize, usize),
++    ) -> Option<BlockPalette> {
++        if !shown.contains_matching(|state| self.targets.contains_key(&state)) {
++            return None;
++        }
++        let mut filtered: Option<BlockPalette> = None;
++        for y in 0..16 {
++            for z in 0..16 {
++                for x in 0..16 {
++                    let state = shown.get(x, y, z);
++                    if let Some(replacement) = self.target(state, base_y + y as i32)
++                        && buried(sections, index, (x, y, z), edges)
++                    {
++                        filtered
++                            .get_or_insert_with(|| shown.clone())
++                            .set(x, y, z, replacement);
++                        hidden(x, y, z);
++                    }
++                }
++            }
++        }
++        filtered
++    }
++
++    /// Adds to `changes` the hidden blocks next to one that stopped being a full opaque cube, so
++    /// that clients learn what is really there. `real` answers the state at a position, `shown`
++    /// what clients are told for it.
++    pub fn reveal(
++        &self,
++        changes: &mut Vec<(BlockPos, BlockStateId)>,
++        real: impl Fn(&BlockPos) -> BlockStateId,
++        shown: impl Fn(&BlockPos, BlockStateId) -> BlockStateId,
++    ) {
++        let mut seen: HashSet<BlockPos> = changes.iter().map(|(pos, _)| *pos).collect();
++        let mut uncovered = Vec::new();
++        for (pos, state) in changes.iter() {
++            if state.is_solid_render() {
++                continue;
++            }
++            let (x, y, z) = (pos.0.x, pos.0.y, pos.0.z);
++            for (dx, dy, dz) in [
++                (-1, 0, 0),
++                (1, 0, 0),
++                (0, -1, 0),
++                (0, 1, 0),
++                (0, 0, -1),
++                (0, 0, 1),
++            ] {
++                let next = BlockPos::new(x + dx, y + dy, z + dz);
++                if !seen.insert(next) {
++                    continue;
++                }
++                let state = real(&next);
++                if self.target(state, next.0.y).is_some() {
++                    uncovered.push((next, shown(&next, state)));
++                }
++            }
++        }
++        changes.append(&mut uncovered);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pumpkin_data::Block;
++
++    fn filter() -> ChunkFilter {
++        ChunkFilter::new(
++            [ChunkFilterRule {
++                hidden: vec![Block::DIAMOND_ORE.default_state.id],
++                replacement: Block::STONE.default_state.id,
++                min_y: 0,
++                max_y: 31,
++            }]
++            .iter(),
++        )
++    }
++
++    fn stone() -> BlockPalette {
++        BlockPalette::Homogeneous(Block::STONE.default_state.id)
++    }
++
++    fn hidden_in(sections: &[BlockPalette], index: usize) -> Vec<(usize, usize, usize)> {
++        let mut hidden = Vec::new();
++        let _ = filter().filter_section(
++            sections,
++            &sections[index],
++            index,
++            index as i32 * 16,
++            &Edges::default(),
++            |x, y, z| hidden.push((x, y, z)),
++        );
++        hidden
++    }
++
++    #[test]
++    fn only_buried_blocks_are_hidden() {
++        let ore = Block::DIAMOND_ORE.default_state.id;
++        let mut sections = [stone(), stone()];
++        sections[0].set(5, 5, 5, ore);
++        sections[0].set(9, 15, 9, ore); // buried across the section border
++        sections[0].set(0, 5, 5, ore); // on the chunk border, neighbour unknown
++        sections[0].set(5, 0, 5, ore); // on the floor of the world
++        sections[0].set(12, 5, 5, ore);
++        sections[0].set(12, 6, 5, Block::AIR.default_state.id);
++        let mut hidden = hidden_in(&sections, 0);
++        hidden.sort_unstable();
++        assert_eq!(hidden, vec![(5, 5, 5), (9, 15, 9)]);
++    }
++
++    #[test]
++    fn a_change_next_to_a_hidden_block_reveals_it() {
++        let ore = Block::DIAMOND_ORE.default_state.id;
++        let air = Block::AIR.default_state.id;
++        let mut changes = vec![(BlockPos::new(1, 1, 1), air)];
++        filter().reveal(
++            &mut changes,
++            |pos| {
++                if *pos == BlockPos::new(2, 1, 1) {
++                    ore
++                } else {
++                    air
++                }
++            },
++            |_, state| state,
++        );
++        assert_eq!(changes[1..], [(BlockPos::new(2, 1, 1), ore)]);
++    }
++}
+diff --git a/crates/pumpkin-core/src/command/commands/fillbiome.rs b/crates/pumpkin-core/src/command/commands/fillbiome.rs
+index 14d13a2cf..b1990aaa9 100644
+--- a/crates/pumpkin-core/src/command/commands/fillbiome.rs
++++ b/crates/pumpkin-core/src/command/commands/fillbiome.rs
+@@ -123,7 +123,8 @@ impl CommandExecutor for FillBiomeExecutor {
+                 changed_count += count;
+                 world.refresh_block_entities(&chunk);
+                 let biomes = section_biomes(&chunk, &world.level);
+-                let packet = CChunkData::new(&chunk, &biomes, world.dimension.has_skylight);
++                let packet = CChunkData::new(&chunk, &biomes, world.dimension.has_skylight)
++                    .with_loaded_chunks(&world.level.loaded_chunks);
+                 world.broadcast_to_chunk_except(chunk_pos, &[], &packet);
+             }
+         }
+diff --git a/crates/pumpkin-core/src/lib.rs b/crates/pumpkin-core/src/lib.rs
+index cf8dd6f1a..74fed3b44 100644
+--- a/crates/pumpkin-core/src/lib.rs
++++ b/crates/pumpkin-core/src/lib.rs
+@@ -51,6 +51,7 @@ use tracing_subscriber::layer::SubscriberExt;
+ use tracing_subscriber::util::SubscriberInitExt;
+ 
+ pub mod block;
++pub mod chunk_filter;
+ pub mod command;
+ pub mod crash;
+ pub mod data;
+diff --git a/crates/pumpkin-core/src/net/chunk_sender.rs b/crates/pumpkin-core/src/net/chunk_sender.rs
+index 642ef4be3..cf241b8c3 100644
+--- a/crates/pumpkin-core/src/net/chunk_sender.rs
++++ b/crates/pumpkin-core/src/net/chunk_sender.rs
+@@ -23,6 +23,7 @@ use pumpkin_world::chunk::ChunkData;
+ use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
+ use pumpkin_world::level::{Level, SyncChunk};
+ 
++use crate::chunk_filter::LoadedChunks;
+ use crate::hooks::{self, ChunkWatch};
+ use crate::net::ClientPlatform;
+ use crate::net::java::{ChunkSlot, Enqueued, JavaClient};
+@@ -317,7 +318,12 @@ fn shared_payload(
+     let build = start_build(cache, position, chunk);
+     let biomes = CachedChunkBiomeResolver::new(chunk, &batch.loaded_chunks, batch.biome_zoom_seed)
+         .fill_sections();
+-    let payload = encode_payload(chunk, &biomes, batch.has_skylight);
++    let payload = encode_payload(
++        chunk,
++        &biomes,
++        batch.has_skylight,
++        Some(&batch.loaded_chunks),
++    );
+     finish_build(cache, position, build, payload.as_ref());
+     payload
+ }
+@@ -371,11 +377,13 @@ fn encode_payload(
+     chunk: &ChunkData,
+     biomes: &[SectionBiomePalette],
+     has_skylight: bool,
++    loaded_chunks: Option<&LoadedChunks>,
+ ) -> Option<Bytes> {
+     PACKET_SCRATCH.with_borrow_mut(|buf| {
+         buf.clear();
+-        JavaClient::write_packet(&CChunkData::new(chunk, biomes, has_skylight), &mut *buf)
+-            .ok()?;
++        let mut packet = CChunkData::new(chunk, biomes, has_skylight);
++        packet.loaded_chunks = loaded_chunks;
++        JavaClient::write_packet(&packet, &mut *buf).ok()?;
+         Some(Bytes::copy_from_slice(buf))
+     })
+ }
+@@ -813,7 +821,12 @@ impl ChunkSender {
+                 .fill_sections();
+                 Some(EncodedChunk {
+                     position: pos,
+-                    payload: encode_payload(chunk, &biomes, batch.has_skylight)?,
++                    payload: encode_payload(
++                        chunk,
++                        &biomes,
++                        batch.has_skylight,
++                        Some(&batch.loaded_chunks),
++                    )?,
+                     chunk_ref: Arc::downgrade(chunk),
+                     building: None,
+                 })
+@@ -970,7 +983,7 @@ mod tests {
+         // A new thread has new scratch buffers.
+         let fresh = |chunk: &Arc<ChunkData>| {
+             let chunk = chunk.clone();
+-            std::thread::spawn(move || encode_payload(&chunk, &test_biomes(&chunk), true))
++            std::thread::spawn(move || encode_payload(&chunk, &test_biomes(&chunk), true, None))
+                 .join()
+                 .unwrap()
+                 .unwrap()
+@@ -978,7 +991,7 @@ mod tests {
+ 
+         for chunk in [&large, &small, &large] {
+             assert_eq!(
+-                encode_payload(chunk, &test_biomes(chunk), true).unwrap(),
++                encode_payload(chunk, &test_biomes(chunk), true, None).unwrap(),
+                 fresh(chunk)
+             );
+         }
+diff --git a/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs b/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs
+index fa2cff108..5d988c42c 100644
+--- a/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs
++++ b/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs
+@@ -2,6 +2,7 @@
+ 
+ use super::light;
+ use super::util::write_compound_nbt;
++use crate::chunk_filter::{ChunkFilter, Edges, LoadedChunks};
+ use pumpkin_data::block_properties::{TrialSpawnerLikeProperties, TrialSpawnerState};
+ use pumpkin_data::packet::clientbound::play::LEVEL_CHUNK_WITH_LIGHT;
+ use pumpkin_nbt::compound::NbtCompound;
+@@ -16,6 +17,7 @@ use pumpkin_world::chunk::palette::{
+     BlockPalette, NetworkPalette, NetworkSerialization, SectionBiomePalette,
+ };
+ use std::cell::RefCell;
++use std::collections::HashSet;
+ use std::io::Write;
+ 
+ thread_local! {
+@@ -33,6 +35,8 @@ pub struct CChunkData<'a> {
+     pub chunk: &'a ChunkData,
+     pub biomes: &'a [SectionBiomePalette],
+     pub has_skylight: bool,
++    /// Where the chunk filter looks across chunk borders.
++    pub loaded_chunks: Option<&'a LoadedChunks>,
+ }
+ 
+ impl MultiVersionJavaPacket for CChunkData<'_> {
+@@ -52,8 +56,15 @@ impl<'a> CChunkData<'a> {
+             chunk,
+             biomes,
+             has_skylight,
++            loaded_chunks: None,
+         }
+     }
++
++    #[must_use]
++    pub const fn with_loaded_chunks(mut self, loaded_chunks: &'a LoadedChunks) -> Self {
++        self.loaded_chunks = Some(loaded_chunks);
++        self
++    }
+ }
+ 
+ impl ClientPacket for CChunkData<'_> {
+@@ -86,9 +97,16 @@ impl ClientPacket for CChunkData<'_> {
+             }
+         }
+ 
++        let filter = crate::chunk_filter::active();
++        let edges = filter
++            .as_ref()
++            .map(|_| Edges::around(chunk, self.loaded_chunks))
++            .unwrap_or_default();
++
+         // Snapshot NBT separately so the section and pending-entity locks never overlap.
+         let mut entities_buf = Vec::new();
+-        let trials = self.write_block_entities(&mut entities_buf, *version)?;
++        let hidden = self.hidden_block_entities(filter.as_deref(), &edges)?;
++        let trials = self.write_block_entities(&mut entities_buf, *version, &hidden)?;
+         let mut sections_buf = SECTION_SCRATCH.take();
+         sections_buf.clear();
+         {
+@@ -99,6 +117,17 @@ impl ClientPacket for CChunkData<'_> {
+             for (section_index, block_palette) in block_sections.iter().enumerate() {
+                 let hooked = crate::hooks::rewrite_section(chunk, &block_sections, section_index);
+                 let block_palette = hooked.as_ref().unwrap_or(block_palette);
++                let filtered = filter.as_ref().and_then(|filter| {
++                    filter.filter_section(
++                        &block_sections,
++                        block_palette,
++                        section_index,
++                        chunk.section.min_y + section_index as i32 * 16,
++                        &edges,
++                        |_, _, _| {},
++                    )
++                });
++                let block_palette = filtered.as_ref().unwrap_or(block_palette);
+                 sections_buf.write_i16_be(block_palette.non_air_block_count() as i16)?;
+                 sections_buf.write_i16_be(block_palette.liquid_block_count() as i16)?;
+                 write_palette(&mut sections_buf, block_palette.convert_network())?;
+@@ -138,10 +167,57 @@ impl ClientPacket for CChunkData<'_> {
+ }
+ 
+ impl CChunkData<'_> {
++    /// The block entities whose block the chunk filter hides: their data stays here too.
++    fn hidden_block_entities(
++        &self,
++        filter: Option<&ChunkFilter>,
++        edges: &Edges,
++    ) -> Result<HashSet<BlockPos>, WritingError> {
++        let mut hidden = HashSet::new();
++        let Some(filter) = filter else {
++            return Ok(hidden);
++        };
++        let chunk = self.chunk;
++        let positions: Vec<BlockPos> = chunk
++            .pending_block_entities
++            .lock()
++            .map_err(|_| WritingError::Message("block_entities lock poisoned".into()))?
++            .keys()
++            .copied()
++            .collect();
++        if positions.is_empty() {
++            return Ok(hidden);
++        }
++        let sections = chunk
++            .section
++            .block_sections
++            .read()
++            .map_err(|_| WritingError::Message("block_sections read lock poisoned".into()))?;
++        let min_y = chunk.section.min_y;
++        for (index, section) in sections.iter().enumerate() {
++            let base_y = min_y + index as i32 * 16;
++            if !positions
++                .iter()
++                .any(|pos| (base_y..base_y + 16).contains(&pos.0.y))
++            {
++                continue;
++            }
++            let _ = filter.filter_section(&sections, section, index, base_y, edges, |x, y, z| {
++                hidden.insert(BlockPos::new(
++                    chunk.x * 16 + x as i32,
++                    base_y + y as i32,
++                    chunk.z * 16 + z as i32,
++                ));
++            });
++        }
++        Ok(hidden)
++    }
++
+     fn write_block_entities(
+         &self,
+         mut write: impl Write,
+         version: JavaMinecraftVersion,
++        hidden: &HashSet<BlockPos>,
+     ) -> Result<Vec<TrialSpawnerUpdate>, WritingError> {
+         let chunk = self.chunk;
+         let mut trials = Vec::new();
+@@ -152,7 +228,9 @@ impl CChunkData<'_> {
+                 .map_err(|_| WritingError::Message("block_entities lock poisoned".into()))?;
+             let block_entities: Vec<_> = block_entities
+                 .iter()
+-                .filter(|(pos, _)| !crate::hooks::hides_block_entity(chunk, pos))
++                .filter(|(pos, _)| {
++                    !hidden.contains(*pos) && !crate::hooks::hides_block_entity(chunk, pos)
++                })
+                 .collect();
+             write.write_var_int(&VarInt(block_entities.len() as i32))?;
+             for (pos, nbt) in block_entities {
+diff --git a/crates/pumpkin-core/src/net/java/mod.rs b/crates/pumpkin-core/src/net/java/mod.rs
+index c7f33e4a9..adabaebee 100644
+--- a/crates/pumpkin-core/src/net/java/mod.rs
++++ b/crates/pumpkin-core/src/net/java/mod.rs
+@@ -543,7 +543,8 @@ impl JavaClient {
+                 let mut buf = Vec::with_capacity(32 * 1024);
+                 world.refresh_block_entities(&chunk);
+                 let biomes = chunk_data::section_biomes(&chunk, &world.level);
+-                let packet = CChunkData::new(&chunk, &biomes, has_skylight);
++                let packet = CChunkData::new(&chunk, &biomes, has_skylight)
++                    .with_loaded_chunks(&world.level.loaded_chunks);
+                 if let Err(err) = Self::write_packet(&packet, &mut buf) {
+                     error!("Failed to write chunk data: {err:?}");
+                     serialized.push((pos, None));
+diff --git a/crates/pumpkin-core/src/plugin/api/context.rs b/crates/pumpkin-core/src/plugin/api/context.rs
+index cdbc7f0ba..bc4dab5e8 100644
+--- a/crates/pumpkin-core/src/plugin/api/context.rs
++++ b/crates/pumpkin-core/src/plugin/api/context.rs
+@@ -175,6 +175,12 @@ impl Context {
+         services.insert(name.into(), service);
+     }
+ 
++    /// Hides blocks from clients while buried, replacing this plugin's earlier rules. An empty
++    /// list drops them. Chunks a client already holds stay as they were.
++    pub fn register_chunk_filter(&self, rules: Vec<crate::chunk_filter::ChunkFilterRule>) {
++        crate::chunk_filter::register_if(&self.metadata.name, rules, || !self.is_closed());
++    }
++
+     /// Admits these Java client versions for this plugin, replacing its earlier set.
+     pub fn register_java_versions(
+         &self,
+diff --git a/crates/pumpkin-core/src/plugin/unload.rs b/crates/pumpkin-core/src/plugin/unload.rs
+index 78fd37edc..d44c55361 100644
+--- a/crates/pumpkin-core/src/plugin/unload.rs
++++ b/crates/pumpkin-core/src/plugin/unload.rs
+@@ -588,6 +588,7 @@ impl PluginManager {
+     /// client version registrations.
+     pub(super) async fn take_registrations(&self, source: &str) -> Registrations {
+         // Plain data, nothing to hold back for the library
++        crate::chunk_filter::unregister(source);
+         self.java_versions.unregister(source);
+         self.bedrock_versions.unregister(source);
+         let services = self.services.write().await.take_owned(source);
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 6ebbe3917..932d6b8cf 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -536,6 +536,8 @@ pub struct World {
+     /// Chunk packets to send again. A changed block entity only drops the packet of its chunk in
+     /// [`Self::refresh_block_entities`], so that comes before any look in here.
+     pub(crate) encoded_chunk_cache: DashMap<Vector2<i32>, crate::net::chunk_sender::EncodedChunk>,
++    /// [`crate::chunk_filter::generation`] the cached chunk packets were encoded under.
++    chunk_filter_generation: std::sync::atomic::AtomicU64,
+     /// Cached chunks to drop next while the cache is full. Holds only keys that were cached when
+     /// it was last filled, so newer ones outlive them.
+     encoded_chunk_evictions: std::sync::Mutex<Vec<Vector2<i32>>>,
+@@ -799,6 +801,7 @@ impl World {
+             custom_data: std::sync::Mutex::new(custom_data),
+             custom_block_entity_data: DashMap::default(),
+             encoded_chunk_cache: DashMap::new(),
++            chunk_filter_generation: std::sync::atomic::AtomicU64::new(0),
+             encoded_chunk_evictions: std::sync::Mutex::default(),
+             entity_tracker: entity_tracker::EntityTracker::new(),
+         }
+@@ -4005,6 +4008,24 @@ impl World {
+                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                 .drain(),
+         );
++        // New chunk filter rules: the packets encoded under the old ones must not go out again.
++        let generation = crate::chunk_filter::generation();
++        if self
++            .chunk_filter_generation
++            .swap(generation, Ordering::AcqRel)
++            != generation
++        {
++            self.forget_encoded_chunks();
++        }
++        if !changes.is_empty()
++            && let Some(filter) = crate::chunk_filter::active()
++        {
++            filter.reveal(
++                &mut changes,
++                |pos| self.get_block_state_id(pos),
++                |pos, state| crate::hooks::block_view(self, pos, state),
++            );
++        }
+         let players = self.players.load();
+         if !changes.is_empty() && !players.is_empty() {
+             self.send_block_changes(&players, &mut changes);
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index 682883ae9..baaff4cb3 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -133,6 +133,7 @@ pub use screens_wit::Screen;
+ pub use statistics_wit::{CustomStatistic, StatisticCategory};
+ pub use team::{PlayerTeamExt, ScoreboardTeamExt, Team, TeamSettingsBuilder};
+ pub use wit::pumpkin::plugin::attributes::{Attribute, AttributeModifier, ModifierOperation};
++pub use wit::pumpkin::plugin::context::ChunkFilterRule;
+ pub use wit::pumpkin::plugin::item_stack::{ItemAttributeModifier, ItemStack};
+ pub use wit::pumpkin::plugin::player::{
+     BedrockMinecraftVersion, BedrockPlayer, JavaMinecraftVersion, JavaPlayer, Player,
+diff --git a/crates/pumpkin-plugin-wit/v0.2/context.wit b/crates/pumpkin-plugin-wit/v0.2/context.wit
+index 515bee7b5..6d8a2f6a7 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/context.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/context.wit
+@@ -31,6 +31,18 @@ interface context {
+         issued-at: string,
+     }
+ 
++    /// Block states that clients are not shown while they are buried (anti X-ray).
++    record chunk-filter-rule {
++        /// The block state ids to hide.
++        hidden: list<u16>,
++        /// The block state id sent in their place.
++        replacement: u16,
++        /// Lowest block y the rule applies to.
++        min-y: s32,
++        /// Highest block y the rule applies to.
++        max-y: s32,
++    }
++
+     /// A contextual handle for plugin-related operations.
+     resource context {
+         /// Registers a handler for a specific event.
+@@ -55,6 +67,13 @@ interface context {
+         /// Registers a permission node with the server.
+         register-permission: func(permission: permission) -> result<_, string>;
+ 
++        /// Hides block states from clients while all six neighbors are full opaque cubes,
++        /// and shows them once a change next to them uncovers them. Applies to chunks sent
++        /// from then on, in every world, to Java clients. Replaces this plugin's earlier
++        /// rules, an empty list drops them; dropped when it unloads. Fails on an unknown
++        /// block state id.
++        register-chunk-filter: func(rules: list<chunk-filter-rule>) -> result<_, string>;
++
+         /// Admits Java clients on these versions besides the server's own. The plugin
+         /// translates their packets in the connection and packet events. Replaces this
+         /// plugin's earlier list; dropped when it unloads.
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index d981209d2..355e98d0f 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -704,6 +704,34 @@ impl pumpkin::plugin::context::HostContext for PluginHostState {
+         Ok(context_res.register_permission(util_permission))
+     }
+ 
++    fn register_chunk_filter(
++        &mut self,
++        context: Resource<WitContext>,
++        rules: Vec<pumpkin::plugin::context::ChunkFilterRule>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let context_res = self.get(&context)?;
++        let state = |id: u16| {
++            pumpkin_data::BlockStateId::new(id)
++                .ok_or_else(|| format!("unknown block state id {id}"))
++        };
++        let native: Result<Vec<_>, String> = rules
++            .into_iter()
++            .map(|rule| {
++                Ok(pumpkin_core::chunk_filter::ChunkFilterRule {
++                    hidden: rule
++                        .hidden
++                        .into_iter()
++                        .map(state)
++                        .collect::<Result<_, _>>()?,
++                    replacement: state(rule.replacement)?,
++                    min_y: rule.min_y,
++                    max_y: rule.max_y,
++                })
++            })
++            .collect();
++        Ok(native.map(|rules| context_res.register_chunk_filter(rules)))
++    }
++
+     fn register_java_versions(
+         &mut self,
+         context: Resource<WitContext>,

@@ -68,6 +68,12 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: filtro de chunks no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hides blocks from clients while they are buried (anti X-ray)
+
+Claude-Session: https://claude.ai/code/session_01DXommTZ6K1bUJoGJGMM5Wp
+
 ## desempenho
 
 ### desempenho: chunks e mundo
