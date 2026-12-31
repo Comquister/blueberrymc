@@ -5,4 +5,10 @@
 3. Expose it in the plugin API in `crates/pumpkin-plugin-api`.
 4. Test: the WASM component tests need the `wasm32-wasip3` target (`rustup target add wasm32-wasip3`).
 
-What is missing is listed in [issue #1](https://github.com/Comquister/blueberrymc/issues/1). One important point: many WIT functions are `async`, which forces plugins to rewrite synchronous code.
+What is missing is listed in [issue #1](https://github.com/Comquister/blueberrymc/issues/1).
+
+## Synchronous calls
+
+In the Rust SDK, the functions that only read or write state (items, inventories, menus, boss bars, recipes, packets to a player) are plain functions, with no `.await`. The WIT still declares them `async func`; the list is the `sync:` option of `wit_bindgen::generate!` in `crates/pumpkin-plugin-api/src/lib.rs`.
+
+Functions that can run a plugin callback before returning (teleport, damage, placing blocks, executing commands, IPC and the like) stay `async`. A plugin blocked in a synchronous call cannot be re-entered, so if that callback belonged to the same plugin the server would hang. For the same reason, do not add such a function to the list. The same applies to `has_permission` inside a plugin that handles the permission check event itself: it must not call it from `on_load` or from that handler.

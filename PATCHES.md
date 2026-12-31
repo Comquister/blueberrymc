@@ -68,6 +68,11 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: chamadas sincronas no SDK de plugins
+
+- feat(wasm): no SDK de Rust, 140 funções que só leem ou escrevem estado (item-stack, inventário, gui, boss bar, receitas, encantamentos, pacotes para o jogador, has-permission, register-command) viram funções comuns, sem .await; o WIT e o host não mudam
+- feat(wasm): as que podem chamar um plugin de volta antes de retornar continuam async
+
 ## desempenho
 
 ### desempenho: chunks e mundo
