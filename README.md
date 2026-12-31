@@ -4,7 +4,12 @@ Patches para o [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), o servidor de M
 
 ## Baixar
 
-Cada mudança na `main` é compilada pelo GitHub Actions. O executável (Linux e Windows) fica nos artefatos da execução, na aba [Actions](https://github.com/Comquister/blueberrymc/actions).
+A [última Release](https://github.com/Comquister/blueberrymc/releases/latest) tem o executável para Linux e Windows. O GitHub Actions publica uma nova a cada mudança na `main` que passa nos testes e compila.
+
+Links fixos:
+
+- [Linux x64](https://github.com/Comquister/blueberrymc/releases/latest/download/blueberrymc-linux-x64) (depois de baixar: `chmod +x blueberrymc-linux-x64`)
+- [Windows x64](https://github.com/Comquister/blueberrymc/releases/latest/download/blueberrymc-windows-x64.exe)
 
 ## Compilar
 

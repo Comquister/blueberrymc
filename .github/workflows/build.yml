@@ -57,3 +57,30 @@ jobs:
       - name: Test
         working-directory: Pumpkin
         run: cargo nextest run --workspace --locked --no-fail-fast
+
+  release:
+    name: Release
+    needs: [build, test]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir dist
+          cp artifacts/blueberrymc-linux-x64/pumpkin dist/blueberrymc-linux-x64
+          cp artifacts/blueberrymc-windows-x64/pumpkin.exe dist/blueberrymc-windows-x64.exe
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          base=$(tr -d '[:space:]' < upstream-commit.txt)
+          gh release create "build-${{ github.run_number }}" dist/* \
+            --target "${{ github.sha }}" \
+            --title "Build ${{ github.run_number }}" \
+            --notes "Pumpkin ${base:0:7} com $(ls patches/*.patch | wc -l) patches." \
+            --latest
