@@ -12,4 +12,4 @@ Precisa de `git`, Rust estável e bash (no Windows, Git Bash).
 O número no nome do arquivo define a ordem de aplicação; um patch depende dos anteriores, mesmo em outra pasta.
 
 ## Atualizar o Pumpkin
-Veja a seção "Atualizar o Pumpkin" do [README](../../README.pt-BR.md). Conflitos são esperados, porque o Pumpkin mudou o processamento do mundo para regiões paralelas, o que se sobrepõe a parte dos patches de desempenho.
+Veja a seção "Atualizar o Pumpkin" do [README](../../README.ptbr.md). Conflitos são esperados, porque o Pumpkin mudou o processamento do mundo para regiões paralelas, o que se sobrepõe a parte dos patches de desempenho.

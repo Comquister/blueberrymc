@@ -1,6 +1,6 @@
 # blueberrymc
 
-[Português](README.pt-BR.md) · **English**
+[Português](README.ptbr.md) · **English**
 
 Patches for [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), the Minecraft server written in Rust: fixes, performance work and extra hooks for people building servers on top of it.
 
