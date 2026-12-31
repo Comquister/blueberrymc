@@ -74,6 +74,130 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: solo no WebAssembly
+
+- feat(wasm): a WebAssembly plugin can refuse a client's claim to be on the ground
+
+Claude-Session: https://claude.ai/code/session_01DXommTAZj9RH1aDn6mdd2s
+
+### ganchos: textos de item por idioma no WebAssembly
+
+- feat(wasm): a WebAssembly plugin says how each player reads its items, by language
+- fix(wasm): the languages a plugin names are no longer all read as en_us
+
+Claude-Session: https://claude.ai/code/session_01DXommTaQS6akH5Y3wdL8sL
+
+### ganchos: redstone no WebAssembly
+
+- feat(wasm): a WebAssembly plugin can say whether a redstone signal may act
+
+Claude-Session: https://claude.ai/code/session_01DXommRPW32kWZTtkkAxLYL
+
+### ganchos: entrada do jogador no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hears when a player turns, and left clicks on entities only the client knows
+
+Claude-Session: https://claude.ai/code/session_01DXommRVRyuuY1emuXtdnEJ
+
+### ganchos: camada de geracao no WebAssembly
+
+- feat(wasm): a WebAssembly plugin lays a worldgen layer over the vanilla generator
+
+Claude-Session: https://claude.ai/code/session_01DXommT2oerw4oN6xTa8CGC
+
+### ganchos: rastreio e presenca de entidades no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hears when a player starts or stops seeing an entity
+- feat(wasm): a WebAssembly plugin hears when an entity enters or leaves a world
+
+Claude-Session: https://claude.ai/code/session_01DXommSQsBHSAtVzJeQqzKk
+
+### ganchos: tick por entidade, salvamento e censo no WebAssembly
+
+- feat(wasm): a WebAssembly plugin can have the ticks of the entities it watches
+- feat(wasm): a WebAssembly plugin can keep an entity out of the saved world
+- feat(wasm): a WebAssembly plugin can count the entities of chunks, and say no before an item or block makes one
+
+Claude-Session: https://claude.ai/code/session_01DXommR18t528WFUC6W6TnR
+
+### ganchos: copiar texto, remetente console e tipo Item no WebAssembly
+
+- feat(wasm): text-component clone, also as Clone in the plugin API
+- feat(wasm): CommandSender::console(), the console as a command sender
+- feat(wasm): Item registry data (get-item, get-item-by-id, Item::from_registry_key and from_id)
+
+Claude-Session: https://claude.ai/code/session_01DXommQU3NCQSm35ooA57Hb
+
+### ganchos: anti-cheat no WebAssembly
+
+- feat(wasm): a WebAssembly plugin can refuse or change the move of a vehicle a player drives
+- feat(wasm): a WebAssembly plugin can ping a client and hear its answer in packet order
+- feat(wasm): a WebAssembly plugin can read and refuse the dig a player has under way
+
+Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
+
+### ganchos: filtro de chunks no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hides blocks from clients while they are buried (anti X-ray)
+
+Claude-Session: https://claude.ai/code/session_01DXommTZ6K1bUJoGJGMM5Wp
+
+### ganchos: dados de chunk e blocos colocados no WebAssembly
+
+- feat(wasm): a WebAssembly plugin can have chunks written now
+- feat(wasm): a WebAssembly plugin can ask whether a player placed a block
+
+Claude-Session: https://claude.ai/code/session_01DXommQxZN61EAD8borpUpv
+
+### ganchos: equipamento, passos e maos no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hears when what an entity wears or holds changes
+- feat(wasm): a WebAssembly plugin hears when an entity enters another block
+- feat(wasm): a WebAssembly plugin can hide what a player holds from their own screen
+
+Claude-Session: https://claude.ai/code/session_01DXommRB2TZC17voKWsTofg
+
+### ganchos: nome do plugin, servidor e serviços entre plugins
+
+- feat(wasm): current-server e current-plugin-name fora de callbacks
+- feat(wasm): notify-ipc-message avisa vários plugins de uma vez
+- feat(wasm): register-service, unregister-service e get-service-provider
+
+Claude-Session: https://claude.ai/code/session_01DXommTmQUidMczuBDe25s8
+
+### ganchos: bancada, livro de receitas e itens de plugin no WebAssembly
+
+- feat(wasm): a WebAssembly plugin can say what a crafting grid makes
+- feat(wasm): a WebAssembly plugin can switch off vanilla recipes, in the grid and the recipe book
+- feat(wasm): /give, /clear and the other commands take the items a WebAssembly plugin registers
+
+Claude-Session: https://claude.ai/code/session_01DXommSozUZyDzFb3YLpBNd
+
+### ganchos: explosoes, projeteis e morte de mobs no WebAssembly
+
+- feat(wasm): a WebAssembly plugin sets off an explosion of an entity, and create-explosion honours create-fire
+- feat(wasm): a WebAssembly plugin shoots a projectile of an entity
+- feat(wasm): the death event names the killer, the cause and what drops, and a lethal blow can be cancelled
+
+Claude-Session: https://claude.ai/code/session_01DXommRJfaVq2vgXmiVjapP
+
+### ganchos: inventario inteiro no WebAssembly
+
+- feat(wasm): a WebAssembly plugin copies a player's whole inventory and puts it back
+
+Claude-Session: https://claude.ai/code/session_01DXommTZQQV6VtTPxaqG9xy
+
+### ganchos: chamadas sincronas no SDK de plugins
+
+- feat(wasm): no SDK de Rust, 140 funções que só leem ou escrevem estado (item-stack, inventário, gui, boss bar, receitas, encantamentos, pacotes para o jogador, has-permission, register-command) viram funções comuns, sem .await; o WIT e o host não mudam
+- feat(wasm): as que podem chamar um plugin de volta antes de retornar continuam async
+
+### ganchos: conquistas proprias no WebAssembly
+
+- feat(wasm): a WebAssembly plugin registers advancements of its own, with their tabs, icons and criteria, and removes them
+
+Claude-Session: https://claude.ai/code/session_01DXommUjxgpGpFwTjWEsAc1
+
 ## desempenho
 
 ### desempenho: chunks e mundo

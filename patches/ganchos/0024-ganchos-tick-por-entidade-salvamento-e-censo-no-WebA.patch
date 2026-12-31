@@ -1,0 +1,772 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:09:13 +0000
+Subject: [PATCH 24/35] ganchos: tick por entidade, salvamento e censo no
+ WebAssembly
+
+- feat(wasm): a WebAssembly plugin can have the ticks of the entities it watches
+- feat(wasm): a WebAssembly plugin can keep an entity out of the saved world
+- feat(wasm): a WebAssembly plugin can count the entities of chunks, and say no before an item or block makes one
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommR18t528WFUC6W6TnR
+---
+ .../src/block/blocks/redstone/dispenser.rs    |   2 +-
+ crates/pumpkin-core/src/entity/mod.rs         |  12 +++
+ crates/pumpkin-core/src/hooks.rs              |  83 +++++++++++++-
+ crates/pumpkin-core/src/item/registry.rs      |   6 +-
+ .../plugin/api/events/entity/entity_make.rs   |  36 +++++++
+ .../plugin/api/events/entity/entity_tick.rs   |  13 +++
+ .../src/plugin/api/events/entity/mod.rs       |   4 +
+ .../src/world/entities/entity_islands.rs      |   6 +-
+ crates/pumpkin-core/src/world/mod.rs          |   3 +
+ crates/pumpkin-plugin-api/src/events/kinds.rs |   2 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      |  40 +++++++
+ crates/pumpkin-plugin-wit/v0.2/world.wit      |  30 ++++++
+ crates/pumpkin-wasm-host/src/context.rs       |   4 +
+ crates/pumpkin-wasm-host/src/entity.rs        |  38 +++++++
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |  15 +++
+ crates/pumpkin-wasm-host/src/events/entity.rs | 102 ++++++++++++++++++
+ crates/pumpkin-wasm-host/src/events/mod.rs    |  10 ++
+ crates/pumpkin-wasm-host/src/world.rs         |  50 +++++++++
+ 18 files changed, 448 insertions(+), 8 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/entity/entity_make.rs
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/entity/entity_tick.rs
+
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/dispenser.rs b/crates/pumpkin-core/src/block/blocks/redstone/dispenser.rs
+index 2cb946973..925e977a5 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/dispenser.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/dispenser.rs
+@@ -344,7 +344,7 @@ impl DispenserBlock {
+ 
+     /// Asks the plugin hook about what this item would put in front of the dispenser.
+     fn may_dispense(ctx: &DispenseContext<'_>, item: &ItemStack) -> bool {
+-        if !crate::hooks::MAKE.is_set() {
++        if !crate::hooks::asks_making(ctx.world) {
+             return true;
+         }
+         let thrown_out = item
+diff --git a/crates/pumpkin-core/src/entity/mod.rs b/crates/pumpkin-core/src/entity/mod.rs
+index af7eeb0fa..7151a444f 100644
+--- a/crates/pumpkin-core/src/entity/mod.rs
++++ b/crates/pumpkin-core/src/entity/mod.rs
+@@ -2011,6 +2011,11 @@ pub struct Entity {
+     pub tick_count: AtomicI32,
+     /// Whether `hooks::TICKED` is told of its ticks. Set by whoever listens.
+     pub tick_watched: AtomicBool,
++    /// Whether `EntityTickEvent` is fired for its ticks. Separate from `tick_watched`, so that a
++    /// plugin and a compiled-in hook do not switch each other off.
++    pub tick_event_watched: AtomicBool,
++    /// Set by a plugin that does not want it written to the saved data of its chunk.
++    pub unsaved: AtomicBool,
+ 
+     pub current_biome: AtomicCell<&'static Biome>,
+     pub last_biome_update_pos: SeqCell<BlockPos>,
+@@ -2390,6 +2395,8 @@ impl Entity {
+             age: AtomicI32::new(0),
+             tick_count: AtomicI32::new(0),
+             tick_watched: AtomicBool::new(false),
++            tick_event_watched: AtomicBool::new(false),
++            unsaved: AtomicBool::new(false),
+             current_biome: AtomicCell::new(current_biome),
+             last_biome_update_pos: SeqCell::new(BlockPos::new(floor_x, floor_y, floor_z)),
+             portal_cooldown: AtomicU32::new(0),
+@@ -5971,6 +5978,11 @@ impl Entity {
+             }
+             return None;
+         };
++        let marks = new_entity.get_entity();
++        marks.unsaved.store(self.unsaved.load(Ordering::Relaxed), Ordering::Relaxed);
++        marks
++            .tick_event_watched
++            .store(self.tick_event_watched.load(Ordering::Relaxed), Ordering::Relaxed);
+         let new_base = new_entity.get_entity();
+         new_base.apply_teleport_transform(position, yaw, pitch);
+         new_base.last_pos.store(position);
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index 6e75956be..c073d637a 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -494,7 +494,85 @@ pub static MAKE: Slot<MayMake> = Slot::new();
+ 
+ #[must_use]
+ pub fn may_make(making: &Making<'_>) -> bool {
+-    MAKE.with(|hook| hook(making)).unwrap_or(true)
++    MAKE.with(|hook| hook(making)).unwrap_or(true) && plugins_allow_making(making)
++}
++
++/// Whether anybody is asked by [`may_make`], so that callers can skip working out what to ask.
++#[must_use]
++pub fn asks_making(world: &World) -> bool {
++    MAKE.is_set()
++        || world.server.upgrade().is_some_and(|server| {
++            server
++                .plugin_manager
++                .has_handlers::<crate::plugin::entity::entity_make::EntityMakeEvent>()
++        })
++}
++
++fn plugins_allow_making(making: &Making<'_>) -> bool {
++    use crate::plugin::entity::entity_make::{EntityMakeEvent, MakeKind};
++
++    let world = making.world();
++    let Some(server) = world.server.upgrade() else {
++        return true;
++    };
++    if !server.plugin_manager.has_handlers::<EntityMakeEvent>() {
++        return true;
++    }
++    let (kind, position, player, item) = match making {
++        &Making::Use { player, item, at, ref on, .. } => {
++            let kind = match on {
++                ClickedOn::Block => MakeKind::UseBlock,
++                ClickedOn::Air => MakeKind::UseAir,
++                ClickedOn::Entity => MakeKind::UseEntity,
++            };
++            let player = world.get_player_by_uuid(player.gameprofile.id);
++            (kind, at, player, Some(item.registry_key))
++        }
++        &Making::Dispense { item, at, thrown_out, .. } => {
++            let kind = if thrown_out {
++                MakeKind::ThrowOut
++            } else {
++                MakeKind::Dispense
++            };
++            (kind, at, None, Some(item.registry_key))
++        }
++        &Making::Fall { at, .. } => (MakeKind::Fall, at, None, None),
++        &Making::Prime { at, .. } => (MakeKind::Prime, at, None, None),
++        &Making::Love { player, at, .. } => {
++            let player = world.get_player_by_uuid(player.gameprofile.id);
++            (MakeKind::Love, at, player, None)
++        }
++        &Making::Birth { at, .. } => (MakeKind::Birth, at, None, None),
++    };
++    let event = EntityMakeEvent {
++        world: world.clone(),
++        kind,
++        position,
++        player,
++        item,
++        cancelled: false,
++    };
++    !server.plugin_manager.fire_blocking(&server, event).cancelled
++}
++
++/// Fires `EntityTickEvent` for `entity`, whose ticks a plugin watches.
++pub fn entity_tick_event(entity: &Entity) {
++    use crate::plugin::entity::entity_tick::EntityTickEvent;
++
++    let world = entity.world.load_full();
++    let Some(server) = world.server.upgrade() else {
++        return;
++    };
++    if !server.plugin_manager.has_handlers::<EntityTickEvent>() {
++        return;
++    }
++    server.plugin_manager.fire_blocking(
++        &server,
++        EntityTickEvent {
++            world,
++            entity_id: entity.entity_id,
++        },
++    );
+ }
+ 
+ /// Tells the track hook, if one is installed, that `player` started or stopped seeing `entity`.
+@@ -518,7 +596,8 @@ pub fn entity_tracked(player: &Arc<Player>, entity: &Arc<dyn EntityBase>, starte
+ 
+ #[must_use]
+ pub fn entity_saved(entity: &dyn EntityBase) -> bool {
+-    SAVED_ENTITY.with(|hook| hook(entity)).unwrap_or(true)
++    !entity.get_entity().unsaved.load(Ordering::Relaxed)
++        && SAVED_ENTITY.with(|hook| hook(entity)).unwrap_or(true)
+ }
+ 
+ #[must_use]
+diff --git a/crates/pumpkin-core/src/item/registry.rs b/crates/pumpkin-core/src/item/registry.rs
+index 70f7886cb..de65edebf 100644
+--- a/crates/pumpkin-core/src/item/registry.rs
++++ b/crates/pumpkin-core/src/item/registry.rs
+@@ -2,7 +2,7 @@ use crate::block::registry::BlockActionResult;
+ use crate::entity::EntityBase;
+ use crate::entity::mob::equipment::equip_on_target;
+ use crate::entity::player::Player;
+-use crate::hooks::{ClickedOn, MAKE, Making, may_make};
++use crate::hooks::{ClickedOn, Making, asks_making, may_make};
+ use crate::item::items::dye::DyeItem;
+ use crate::item::items::glowing_ink_sac::GlowingInkSacItem;
+ use crate::item::items::honeycomb::HoneyCombItem;
+@@ -35,10 +35,10 @@ pub(crate) enum SignApplicator<'a> {
+ /// Asks the plugin hook whether `player` may make something with `item`. Told no, the hands are
+ /// sent again: the client had already spent what it predicted.
+ fn may_use(player: &Player, item: &'static Item, at: BlockPos, on: ClickedOn) -> bool {
+-    if !MAKE.is_set() {
++    let world = player.world();
++    if !asks_making(&world) {
+         return true;
+     }
+-    let world = player.world();
+     let allowed = may_make(&Making::Use { world: &world, player, item, at, on });
+     if !allowed {
+         let inventory = player.inventory();
+diff --git a/crates/pumpkin-core/src/plugin/api/events/entity/entity_make.rs b/crates/pumpkin-core/src/plugin/api/events/entity/entity_make.rs
+new file mode 100644
+index 000000000..bd8e90a7c
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/entity/entity_make.rs
+@@ -0,0 +1,36 @@
++use crate::entity::player::Player;
++use crate::world::World;
++use pumpkin_macros::{Event, cancellable};
++use pumpkin_util::math::position::BlockPos;
++use std::sync::Arc;
++
++/// What is about to make an entity.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum MakeKind {
++    UseBlock,
++    UseAir,
++    UseEntity,
++    Dispense,
++    ThrowOut,
++    Fall,
++    Prime,
++    Love,
++    Birth,
++}
++
++/// Fired before an item or a block makes an entity. Cancelling it keeps the entity from being made,
++/// and the item or block it comes from is not spent.
++#[cancellable]
++#[derive(Event, Clone)]
++pub struct EntityMakeEvent {
++    /// The world it would be made in.
++    pub world: Arc<World>,
++    /// What would make it.
++    pub kind: MakeKind,
++    /// Where it would be made.
++    pub position: BlockPos,
++    /// The player behind it, when there is one.
++    pub player: Option<Arc<Player>>,
++    /// The registry key of the item used or dispensed, such as `egg`, when there is one.
++    pub item: Option<&'static str>,
++}
+diff --git a/crates/pumpkin-core/src/plugin/api/events/entity/entity_tick.rs b/crates/pumpkin-core/src/plugin/api/events/entity/entity_tick.rs
+new file mode 100644
+index 000000000..0d146152f
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/entity/entity_tick.rs
+@@ -0,0 +1,13 @@
++use crate::world::World;
++use pumpkin_macros::Event;
++use std::sync::Arc;
++
++/// Fired after each tick of an entity whose ticks a plugin watches. Entities that idle, or sit in
++/// chunks that do not tick, fire nothing.
++#[derive(Event, Clone)]
++pub struct EntityTickEvent {
++    /// The world the entity is in.
++    pub world: Arc<World>,
++    /// The runtime ID of the entity.
++    pub entity_id: i32,
++}
+diff --git a/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs b/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs
+index 5c044cf41..3d902b561 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs
+@@ -25,6 +25,7 @@ pub mod entity_explode;
+ pub mod entity_interact;
+ pub mod entity_knockback;
+ pub mod entity_knockback_by_entity;
++pub mod entity_make;
+ pub mod entity_mount;
+ pub mod entity_pickup_item;
+ pub mod entity_place;
+@@ -47,6 +48,7 @@ pub mod entity_target_block;
+ pub mod entity_target_living_entity;
+ pub mod entity_teleport;
+ pub mod entity_toggle_glide;
++pub mod entity_tick;
+ pub mod entity_toggle_sit;
+ pub mod entity_toggle_swim;
+ pub mod entity_transform;
+@@ -127,6 +129,8 @@ pub use entity_target_block::*;
+ pub use entity_target_living_entity::*;
+ pub use entity_teleport::*;
+ pub use entity_toggle_glide::*;
++pub use entity_make::*;
++pub use entity_tick::*;
+ pub use entity_toggle_sit::*;
+ pub use entity_toggle_swim::*;
+ pub use entity_transform::*;
+diff --git a/crates/pumpkin-core/src/world/entities/entity_islands.rs b/crates/pumpkin-core/src/world/entities/entity_islands.rs
+index df8a25600..2fec70169 100644
+--- a/crates/pumpkin-core/src/world/entities/entity_islands.rs
++++ b/crates/pumpkin-core/src/world/entities/entity_islands.rs
+@@ -27,8 +27,8 @@ use crate::plugin::api::events::{
+     block::entity_block_form::EntityBlockFormEvent,
+     entity::{
+         EntityBreedEvent, EntityChangeBlockEvent, EntityMountEvent, EntityPoseChangeEvent,
+-        EntitySpawnEvent, EntityTargetEvent, EntityToggleSitEvent, PigZombieAngerEvent,
+-        StriderTemperatureChangeEvent,
++        EntityMakeEvent, EntitySpawnEvent, EntityTargetEvent, EntityTickEvent, EntityToggleSitEvent,
++        PigZombieAngerEvent, StriderTemperatureChangeEvent,
+     },
+     vehicle::{vehicle_enter::VehicleEnterEvent, vehicle_update::VehicleUpdateEvent},
+     world::GenericGameEvent,
+@@ -158,6 +158,8 @@ pub(in crate::world) fn plugins_observe_entity_ticks(plugins: &PluginManager) ->
+         || plugins.has_handlers::<StriderTemperatureChangeEvent>()
+         || plugins.has_handlers::<EntityPoseChangeEvent>()
+         || plugins.has_handlers::<EntitySpawnEvent>()
++        || plugins.has_handlers::<EntityTickEvent>()
++        || plugins.has_handlers::<EntityMakeEvent>()
+         || plugins.has_handlers::<GenericGameEvent>()
+         || plugins.has_handlers::<PacketSentEvent>()
+         // Every vehicle tick, and a minecart picking up a mob.
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 6ebbe3917..7f5410efd 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -260,6 +260,9 @@ fn tick_entity(entity: &dyn EntityBase, server: &Server) {
+     {
+         hook(base);
+     }
++    if base.tick_event_watched.load(Relaxed) {
++        crate::hooks::entity_tick_event(base);
++    }
+ }
+ 
+ fn tick_passengers(vehicle: &dyn EntityBase, ticking: &mut FxHashSet<i32>, server: &Server) {
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index dfa28b113..4f6dc839c 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -70,6 +70,8 @@ event_kinds! {
+         EntityDeathEvent => EntityDeath, get_entity_death, set_entity_death;
+         PlayerDeathEvent => PlayerDeath, get_player_death, set_player_death;
+         EntitySpawnEvent => EntitySpawn, get_entity_spawn, set_entity_spawn;
++        EntityMakeEvent => EntityMake, get_entity_make, set_entity_make;
++        EntityTickEvent => EntityTick, get_entity_tick, set_entity_tick;
+         EntityCombustEvent => EntityCombust, get_entity_combust, set_entity_combust;
+         EntityRegainHealthEvent => EntityRegainHealth, get_entity_regain_health, set_entity_regain_health;
+         EntityAirChangeEvent => EntityAirChange, get_entity_air_change, set_entity_air_change;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index 3883820fa..db0073dac 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -577,6 +577,38 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// What is about to make an entity.
++    enum entity-make-kind {
++        use-block,
++        use-air,
++        use-entity,
++        dispense,
++        throw-out,
++        fall,
++        prime,
++        love,
++        birth,
++    }
++
++    /// Fired before an item or a block makes an entity. Cancelling it keeps the entity from being
++    /// made, and the item or block it comes from is not spent. Only the cancellation is read back.
++    record entity-make-event {
++        target-world: %world,
++        kind: entity-make-kind,
++        position: block-pos,
++        player: option<player>,
++        /// The item used or dispensed, such as `minecraft:egg`.
++        item: option<string>,
++        cancelled: bool
++    }
++
++    /// Fired after each tick of an entity marked with `entity.set-tick-watched`. It is only a
++    /// notice. While a plugin handles it, entities tick one after the other, not in parallel.
++    record entity-tick-event {
++        target-world: %world,
++        entity-id: s32,
++    }
++
+     record entity-combust-event {
+         entity-id: s32,
+         duration-secs: f32,
+@@ -2237,6 +2269,8 @@ interface event {
+         entity-death,
+         player-death,
+         entity-spawn,
++        entity-make,
++        entity-tick,
+         entity-combust,
+         entity-regain-health,
+         entity-air-change,
+@@ -2665,6 +2699,12 @@ interface event {
+         get-entity-spawn: func() -> result<entity-spawn-event>;
+         set-entity-spawn: func(data: entity-spawn-event) -> result;
+ 
++        get-entity-make: func() -> result<entity-make-event>;
++        set-entity-make: func(data: entity-make-event) -> result;
++
++        get-entity-tick: func() -> result<entity-tick-event>;
++        set-entity-tick: func(data: entity-tick-event) -> result;
++
+         get-entity-combust: func() -> result<entity-combust-event>;
+         set-entity-combust: func(data: entity-combust-event) -> result;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/world.wit b/crates/pumpkin-plugin-wit/v0.2/world.wit
+index 90b7652b1..f1e36d0aa 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/world.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/world.wit
+@@ -127,6 +127,14 @@ interface %world {
+     }
+ 
+     /// Specialized data for sheep entities.
++    /// How many entities of one type a chunk holds.
++    record chunk-entity-count {
++        chunk-x: s32,
++        chunk-z: s32,
++        kind: entity-type,
++        count: u32,
++    }
++
+     record sheep-data {
+         color: dye-color,
+         is-sheared: bool,
+@@ -406,6 +414,18 @@ interface %world {
+ 
+     resource entity {
+         get-id: func() -> u32;
++
++        /// Asks for `entity-tick-event` after each tick of this entity, or stops asking. The mark
++        /// is the entity's, shared by all plugins, and is gone once the entity is unloaded.
++        set-tick-watched: func(watched: bool);
++        is-tick-watched: func() -> bool;
++
++        /// Whether the entity is written to the saved data of its chunk. One that is not saved is
++        /// gone once its chunk unloads, together with what rides it: whoever made it makes it
++        /// again. The mark is shared by all plugins. It has no effect on players.
++        set-saved: func(saved: bool);
++        is-saved: func() -> bool;
++
+         get-uuid: func() -> uuid;
+         get-type: func() -> entity-type;
+ 
+@@ -1142,6 +1162,16 @@ interface %world {
+         /// Finds an entity in this world by its runtime entity ID.
+         get-entity-by-id: func(id: s32) -> option<entity>;
+ 
++        /// Counts the entities other than players in the chunk `(chunk-x, chunk-z)`, and in the
++        /// square of chunks up to `radius` away from it, which includes it. Only the types in
++        /// `types` are counted, or every type when it is empty. One on a chunk border counts in
++        /// both chunks.
++        count-entities-around: func(chunk-x: s32, chunk-z: s32, radius: s32, types: list<entity-type>) -> tuple<u32, u32>;
++
++        /// Counts the entities other than players of every chunk, by type. `types` works as in
++        /// `count-entities-around`.
++        count-entities-by-chunk: func(types: list<entity-type>) -> list<chunk-entity-count>;
++
+         /// Finds an entity in this world by its UUID.
+         get-entity-by-uuid: func(id: uuid) -> option<entity>;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index 018a44010..037909286 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -116,6 +116,8 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+             entity_resurrect::EntityResurrectEvent,
+             entity_shoot_bow::EntityShootBowEvent,
+             entity_spawn::EntitySpawnEvent,
++            entity_make::EntityMakeEvent,
++            entity_tick::EntityTickEvent,
+             entity_spell_cast::EntitySpellCastEvent,
+             entity_tame::EntityTameEvent,
+             entity_target::EntityTargetEvent,
+@@ -415,6 +417,8 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         EventType::EntityResurrect => EntityResurrectEvent::get_name_static(),
+         EventType::EntityShootBow => EntityShootBowEvent::get_name_static(),
+         EventType::EntitySpawn => EntitySpawnEvent::get_name_static(),
++        EventType::EntityMake => EntityMakeEvent::get_name_static(),
++        EventType::EntityTick => EntityTickEvent::get_name_static(),
+         EventType::EntitySpellCast => EntitySpellCastEvent::get_name_static(),
+         EventType::EntityTame => EntityTameEvent::get_name_static(),
+         EventType::EntityTarget => EntityTargetEvent::get_name_static(),
+diff --git a/crates/pumpkin-wasm-host/src/entity.rs b/crates/pumpkin-wasm-host/src/entity.rs
+index 74f1f4df5..fa56d92dc 100644
+--- a/crates/pumpkin-wasm-host/src/entity.rs
++++ b/crates/pumpkin-wasm-host/src/entity.rs
+@@ -84,6 +84,44 @@ impl HostEntity for PluginHostState {
+         Ok(entity.get_entity().entity_id as u32)
+     }
+ 
++    fn set_tick_watched(
++        &mut self,
++        entity: Resource<Entity>,
++        watched: bool,
++    ) -> wasmtime::Result<()> {
++        let entity = self.get(&entity)?;
++        entity
++            .get_entity()
++            .tick_event_watched
++            .store(watched, std::sync::atomic::Ordering::Relaxed);
++        Ok(())
++    }
++
++    fn is_tick_watched(&mut self, entity: Resource<Entity>) -> wasmtime::Result<bool> {
++        let entity = self.get(&entity)?;
++        Ok(entity
++            .get_entity()
++            .tick_event_watched
++            .load(std::sync::atomic::Ordering::Relaxed))
++    }
++
++    fn set_saved(&mut self, entity: Resource<Entity>, saved: bool) -> wasmtime::Result<()> {
++        let entity = self.get(&entity)?;
++        entity
++            .get_entity()
++            .unsaved
++            .store(!saved, std::sync::atomic::Ordering::Relaxed);
++        Ok(())
++    }
++
++    fn is_saved(&mut self, entity: Resource<Entity>) -> wasmtime::Result<bool> {
++        let entity = self.get(&entity)?;
++        Ok(!entity
++            .get_entity()
++            .unsaved
++            .load(std::sync::atomic::Ordering::Relaxed))
++    }
++
+     fn get_uuid(&mut self, entity: Resource<Entity>) -> wasmtime::Result<Uuid> {
+         let entity = self.get(&entity)?;
+         Ok(Uuid::to_wit(&entity.get_entity().entity_uuid))
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index 01d91a78b..512fb55e5 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -446,6 +446,21 @@ impl CleanupEvent for wit_event::PlayerDeathEvent {
+     }
+ }
+ 
++impl CleanupEvent for wit_event::EntityMakeEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_world(state, &self.target_world);
++        if let Some(player) = &self.player {
++            cleanup_player(state, player);
++        }
++    }
++}
++
++impl CleanupEvent for wit_event::EntityTickEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_world(state, &self.target_world);
++    }
++}
++
+ impl CleanupEvent for wit_event::EntitySpawnEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_world(state, &self.target_world);
+diff --git a/crates/pumpkin-wasm-host/src/events/entity.rs b/crates/pumpkin-wasm-host/src/events/entity.rs
+index bff69a0f2..f49db8ff3 100644
+--- a/crates/pumpkin-wasm-host/src/events/entity.rs
++++ b/crates/pumpkin-wasm-host/src/events/entity.rs
+@@ -213,6 +213,108 @@ impl ToFromWasmEvent for PlayerDeathEvent {
+     }
+ }
+ 
++impl ToFromWasmEvent for pumpkin_core::plugin::api::events::entity::entity_tick::EntityTickEvent {
++    type Wit = crate::pumpkin::plugin::event::EntityTickEvent;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let target_world = state
++            .add(self.world.clone())
++            .expect("failed to add world resource");
++
++        Self::Wit {
++            target_world,
++            entity_id: self.entity_id,
++        }
++    }
++
++    // Only a notice: what the plugin writes back is dropped.
++    fn apply_wasm_event(&mut self, data: Self::Wit, state: &mut PluginHostState) {
++        data.cleanup_event(state);
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            world: consume_world(state, &data.target_world),
++            entity_id: data.entity_id,
++        }
++    }
++}
++
++impl ToFromWasmEvent for pumpkin_core::plugin::api::events::entity::entity_make::EntityMakeEvent {
++    type Wit = crate::pumpkin::plugin::event::EntityMakeEvent;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        use crate::pumpkin::plugin::event::EntityMakeKind;
++        use pumpkin_core::plugin::api::events::entity::entity_make::MakeKind;
++
++        let target_world = state
++            .add(self.world.clone())
++            .expect("failed to add world resource");
++        let player = self.player.as_ref().map(|player| {
++            state
++                .add(player.clone())
++                .expect("failed to add player resource")
++        });
++
++        Self::Wit {
++            target_world,
++            kind: match self.kind {
++                MakeKind::UseBlock => EntityMakeKind::UseBlock,
++                MakeKind::UseAir => EntityMakeKind::UseAir,
++                MakeKind::UseEntity => EntityMakeKind::UseEntity,
++                MakeKind::Dispense => EntityMakeKind::Dispense,
++                MakeKind::ThrowOut => EntityMakeKind::ThrowOut,
++                MakeKind::Fall => EntityMakeKind::Fall,
++                MakeKind::Prime => EntityMakeKind::Prime,
++                MakeKind::Love => EntityMakeKind::Love,
++                MakeKind::Birth => EntityMakeKind::Birth,
++            },
++            position: to_wasm_block_position(self.position),
++            player,
++            item: self.item.map(|item| format!("minecraft:{item}")),
++            cancelled: self.cancelled,
++        }
++    }
++
++    // What made it is fixed: only the cancellation is read back.
++    fn apply_wasm_event(&mut self, data: Self::Wit, state: &mut PluginHostState) {
++        self.cancelled = data.cancelled;
++        data.cleanup_event(state);
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        use crate::pumpkin::plugin::event::EntityMakeKind;
++        use pumpkin_core::plugin::api::events::entity::entity_make::MakeKind;
++
++        Self {
++            world: consume_world(state, &data.target_world),
++            kind: match data.kind {
++                EntityMakeKind::UseBlock => MakeKind::UseBlock,
++                EntityMakeKind::UseAir => MakeKind::UseAir,
++                EntityMakeKind::UseEntity => MakeKind::UseEntity,
++                EntityMakeKind::Dispense => MakeKind::Dispense,
++                EntityMakeKind::ThrowOut => MakeKind::ThrowOut,
++                EntityMakeKind::Fall => MakeKind::Fall,
++                EntityMakeKind::Prime => MakeKind::Prime,
++                EntityMakeKind::Love => MakeKind::Love,
++                EntityMakeKind::Birth => MakeKind::Birth,
++            },
++            position: from_wasm_block_position(data.position),
++            player: data
++                .player
++                .as_ref()
++                .map(|player| consume_player(state, player)),
++            item: data.item.as_deref().and_then(|name| {
++                pumpkin_data::item::Item::from_registry_key(
++                    name.strip_prefix("minecraft:").unwrap_or(name),
++                )
++                .map(|item| item.registry_key)
++            }),
++            cancelled: data.cancelled,
++        }
++    }
++}
++
+ impl ToFromWasmEvent for EntitySpawnEvent {
+     type Wit = EntitySpawnEventData;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index 44016c89f..ff99dc2c6 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -490,6 +490,16 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_player_death,
+         set_player_death
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::entity::EntityMakeEvent,
++        get_entity_make,
++        set_entity_make
++    );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::entity::EntityTickEvent,
++        get_entity_tick,
++        set_entity_tick
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::entity::EntitySpawnEvent,
+         get_entity_spawn,
+diff --git a/crates/pumpkin-wasm-host/src/world.rs b/crates/pumpkin-wasm-host/src/world.rs
+index e4e091c77..c1e3763ec 100644
+--- a/crates/pumpkin-wasm-host/src/world.rs
++++ b/crates/pumpkin-wasm-host/src/world.rs
+@@ -673,6 +673,19 @@ impl pumpkin::plugin::world::Host for PluginHostState {
+         )
+     }
+ }
++/// The types a plugin asked to count, every type when it named none.
++fn entity_type_filter(
++    types: Vec<pumpkin::plugin::entity_types::EntityType>,
++) -> wasmtime::Result<impl Fn(&'static pumpkin_data::entity::EntityType) -> bool> {
++    let ids = types
++        .into_iter()
++        .map(|kind| crate::entity::from_wit_entity_type(kind).map(|kind| kind.id))
++        .collect::<wasmtime::Result<Vec<_>>>()?;
++    Ok(move |kind: &'static pumpkin_data::entity::EntityType| {
++        ids.is_empty() || ids.contains(&kind.id)
++    })
++}
++
+ impl pumpkin::plugin::particles::Host for PluginHostState {}
+ impl pumpkin::plugin::sounds::Host for PluginHostState {}
+ 
+@@ -1273,6 +1286,43 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
+         }
+     }
+ 
++    fn count_entities_around(
++        &mut self,
++        world: Resource<World>,
++        chunk_x: i32,
++        chunk_z: i32,
++        radius: i32,
++        types: Vec<pumpkin::plugin::entity_types::EntityType>,
++    ) -> wasmtime::Result<(u32, u32)> {
++        let matches = entity_type_filter(types)?;
++        let world = self.get(&world)?;
++        Ok(world.count_entities_around(pumpkin_util::math::vector2::Vector2::new(chunk_x, chunk_z), radius.max(0), matches))
++    }
++
++    fn count_entities_by_chunk(
++        &mut self,
++        world: Resource<World>,
++        types: Vec<pumpkin::plugin::entity_types::EntityType>,
++    ) -> wasmtime::Result<Vec<pumpkin::plugin::world::ChunkEntityCount>> {
++        let matches = entity_type_filter(types)?;
++        let world = self.get(&world)?;
++        let mut counts = Vec::new();
++        world.count_entities_by_chunk(matches, |chunk, kind, count| {
++            counts.push((chunk, kind, count));
++        });
++        counts
++            .into_iter()
++            .map(|(chunk, kind, count)| {
++                Ok(pumpkin::plugin::world::ChunkEntityCount {
++                    chunk_x: chunk.x,
++                    chunk_z: chunk.y,
++                    kind: crate::entity::to_wit_entity_type(kind.resource_name)?,
++                    count,
++                })
++            })
++            .collect()
++    }
++
+     fn get_entity_by_uuid(
+         &mut self,
+         world: Resource<World>,

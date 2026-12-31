@@ -1,0 +1,458 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:06:53 +0000
+Subject: [PATCH 19/35] ganchos: textos de item por idioma no WebAssembly
+
+- feat(wasm): a WebAssembly plugin says how each player reads its items, by language
+- fix(wasm): the languages a plugin names are no longer all read as en_us
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommTaQS6akH5Y3wdL8sL
+---
+ crates/pumpkin-core/src/plugin/api/context.rs |   5 +
+ crates/pumpkin-core/src/plugin/item_text.rs   | 284 ++++++++++++++++++
+ crates/pumpkin-core/src/plugin/mod.rs         |   3 +
+ crates/pumpkin-plugin-wit/v0.2/i18n.wit       |  13 +
+ crates/pumpkin-wasm-host/src/i18n.rs          |  58 +++-
+ 5 files changed, 354 insertions(+), 9 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/plugin/item_text.rs
+
+diff --git a/crates/pumpkin-core/src/plugin/api/context.rs b/crates/pumpkin-core/src/plugin/api/context.rs
+index cdbc7f0ba..b5a287f29 100644
+--- a/crates/pumpkin-core/src/plugin/api/context.rs
++++ b/crates/pumpkin-core/src/plugin/api/context.rs
+@@ -393,6 +393,11 @@ impl Context {
+             .unregister_namespace(&self.metadata.name);
+     }
+ 
++    /// Removes the item texts of this plugin.
++    pub(crate) fn unregister_item_texts(&self) {
++        crate::plugin::item_text::remove(&self.metadata.name);
++    }
++
+     /// Removes the worldgen overlays this plugin added to any world.
+     pub(crate) fn unregister_worldgen_overlays(&self) {
+         use pumpkin_world::generation::generator::WorldGenerator;
+diff --git a/crates/pumpkin-core/src/plugin/item_text.rs b/crates/pumpkin-core/src/plugin/item_text.rs
+new file mode 100644
+index 000000000..771951e04
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/item_text.rs
+@@ -0,0 +1,284 @@
++//! The item view of plugins that cannot be called while a packet is written (WebAssembly).
++//!
++//! Instead of being asked about each item, such a plugin hands over its texts: a translation key
++//! of its own and what it says in each language, and which language each player reads. An item
++//! named with `translate(key, args)`, or a chat message that uses it, then reads in the language
++//! of whoever receives it. Players no plugin spoke of, and packets written once for many players,
++//! read English (`en_us`).
++
++use std::collections::{BTreeMap, HashMap};
++use std::sync::{Arc, LazyLock, Once, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
++
++use pumpkin_data::data_component_impl::{CustomNameImpl, LoreImpl};
++use pumpkin_data::item_stack::ItemStack;
++use pumpkin_nbt::compound::NbtCompound;
++use pumpkin_nbt::tag::NbtTag;
++use pumpkin_protocol::codec::item_view::{self, ItemView};
++use pumpkin_util::text::{TextComponent, TextComponentBase, TextContent};
++use pumpkin_util::translation::Locale;
++use uuid::Uuid;
++
++/// Where a viewed stack keeps what the server has, for when the client sends it back.
++const NAMESPACE: &str = "pumpkin";
++const ORIGINAL: &str = "view_original";
++
++#[derive(Default)]
++struct Texts {
++    /// Plugin, then key, then language. Ordered so two plugins with one key answer the same way.
++    keys: BTreeMap<String, HashMap<String, HashMap<u32, String>>>,
++    viewers: HashMap<Uuid, Locale>,
++}
++
++impl Texts {
++    fn locale_of(&self, viewer: Uuid) -> Locale {
++        self.viewers.get(&viewer).copied().unwrap_or(Locale::EnUs)
++    }
++
++    fn template(&self, viewer: Uuid, key: &str) -> Option<&str> {
++        let locale = self.locale_of(viewer) as u32;
++        self.keys.values().find_map(|keys| {
++            let languages = keys.get(key)?;
++            languages
++                .get(&locale)
++                .or_else(|| languages.get(&(Locale::EnUs as u32)))
++                .map(String::as_str)
++        })
++    }
++
++    fn knows(&self, component: &TextComponentBase) -> bool {
++        let here = match &*component.content {
++            TextContent::Translate {
++                translate, with, ..
++            } => {
++                self.keys
++                    .values()
++                    .any(|keys| keys.contains_key(&**translate))
++                    || with.iter().any(|arg| self.knows(arg))
++            }
++            _ => false,
++        };
++        here || component.extra.iter().any(|child| self.knows(child))
++    }
++}
++
++static TEXTS: LazyLock<RwLock<Texts>> = LazyLock::new(RwLock::default);
++
++fn read() -> RwLockReadGuard<'static, Texts> {
++    TEXTS.read().unwrap_or_else(PoisonError::into_inner)
++}
++
++fn write() -> RwLockWriteGuard<'static, Texts> {
++    TEXTS.write().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// Adds (or replaces) what the keys of `owner` say in `locale`. In a text, `%s` and `%1$s` stand
++/// for the arguments of the component and `%%` for a percent sign.
++pub fn add(owner: &str, locale: Locale, texts: impl IntoIterator<Item = (String, String)>) {
++    install();
++    let mut all = write();
++    let keys = all.keys.entry(owner.to_owned()).or_default();
++    for (key, text) in texts {
++        keys.entry(key).or_default().insert(locale as u32, text);
++    }
++}
++
++/// Removes every text of `owner` (a plugin that unloads).
++pub fn remove(owner: &str) {
++    let mut all = write();
++    all.keys.remove(owner);
++    if all.keys.is_empty() {
++        all.viewers.clear();
++    }
++}
++
++/// The language `viewer` reads from now on; `None` goes back to English. What their client
++/// already shows changes when it is sent again.
++pub fn set_viewer_locale(viewer: Uuid, locale: Option<Locale>) {
++    let mut all = write();
++    match locale {
++        Some(locale) => all.viewers.insert(viewer, locale),
++        None => all.viewers.remove(&viewer),
++    };
++}
++
++fn install() {
++    static INSTALL: Once = Once::new();
++    INSTALL.call_once(|| {
++        if item_view::installed().is_some() {
++            tracing::warn!(
++                "another plugin already decides how items are seen; plugin item texts are not shown"
++            );
++        }
++        item_view::install(Arc::new(TextView));
++    });
++}
++
++/// `template` with the arguments put in, as a component that keeps each argument's own style.
++fn fill(template: &str, with: &[TextComponentBase]) -> TextComponentBase {
++    let mut parts = Vec::new();
++    let mut literal = String::new();
++    let mut rest = template;
++    let mut next = 0;
++    while let Some(at) = rest.find('%') {
++        literal.push_str(&rest[..at]);
++        rest = &rest[at + 1..];
++        if let Some(after) = rest.strip_prefix('%') {
++            literal.push('%');
++            rest = after;
++            continue;
++        }
++        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
++        let argument = if let Some(after) = rest.strip_prefix('s') {
++            next += 1;
++            Some((next - 1, after))
++        } else {
++            rest[..digits]
++                .parse::<usize>()
++                .ok()
++                .zip(rest[digits..].strip_prefix("$s"))
++                .and_then(|(number, after)| Some((number.checked_sub(1)?, after)))
++        };
++        let Some((index, after)) = argument else {
++            literal.push('%');
++            continue;
++        };
++        rest = after;
++        if !literal.is_empty() {
++            parts.push(TextComponent::text(std::mem::take(&mut literal)).0);
++        }
++        if let Some(argument) = with.get(index) {
++            parts.push(argument.clone());
++        }
++    }
++    literal.push_str(rest);
++    if !literal.is_empty() {
++        parts.push(TextComponent::text(literal).0);
++    }
++    let mut whole = TextComponent::text("").0;
++    whole.extra = parts;
++    whole
++}
++
++/// The name and lore of `stack` as the server keeps them, if a plugin's key is in them.
++fn original(texts: &Texts, stack: &ItemStack) -> Option<NbtCompound> {
++    let json = |component: &TextComponent| serde_json::to_string(&component.0).ok();
++    let mut original = NbtCompound::new();
++    if let Some(name) = stack.get_data_component::<CustomNameImpl>()
++        && texts.knows(&name.name.0)
++    {
++        original
++            .child_tags
++            .insert("name".into(), NbtTag::String(json(&name.name)?.into()));
++    }
++    if let Some(lore) = stack.get_data_component::<LoreImpl>()
++        && lore.lines.iter().any(|line| texts.knows(&line.0))
++    {
++        let lines = lore
++            .lines
++            .iter()
++            .map(|line| Some(NbtTag::String(json(line)?.into())))
++            .collect::<Option<Vec<_>>>()?;
++        original
++            .child_tags
++            .insert("lore".into(), NbtTag::List(lines));
++    }
++    (!original.is_empty()).then_some(original)
++}
++
++fn component(tag: &NbtTag) -> Option<TextComponent> {
++    let NbtTag::String(json) = tag else {
++        return None;
++    };
++    serde_json::from_str(json).ok().map(TextComponent)
++}
++
++/// The words are put in as the components are written ([`ItemView::text`]); the view of a stack
++/// only notes what the server has, since a client in creative mode sends back the words.
++struct TextView;
++
++impl ItemView for TextView {
++    fn group(&self, viewer: Uuid) -> u32 {
++        read().locale_of(viewer) as u32
++    }
++
++    fn view(&self, _viewer: Uuid, stack: &ItemStack) -> Option<ItemStack> {
++        let original = original(&read(), stack)?;
++        let mut seen = stack.clone();
++        seen.set_custom_data(NAMESPACE, ORIGINAL, NbtTag::Compound(original));
++        Some(seen)
++    }
++
++    fn unview(&self, _viewer: Uuid, stack: &ItemStack) -> Option<ItemStack> {
++        let NbtTag::Compound(original) = stack.get_custom_data(NAMESPACE, ORIGINAL)? else {
++            return None;
++        };
++        let mut kept = stack.clone();
++        kept.remove_custom_data(NAMESPACE, ORIGINAL);
++        if let Some(name) = original.get("name").and_then(component) {
++            kept.set_data_component(CustomNameImpl { name });
++        }
++        if let Some(NbtTag::List(lines)) = original.get("lore") {
++            kept.set_data_component(LoreImpl {
++                lines: lines.iter().filter_map(component).collect(),
++            });
++        }
++        Some(kept)
++    }
++
++    fn text(
++        &self,
++        viewer: Uuid,
++        translate: &str,
++        with: &[TextComponentBase],
++    ) -> Option<TextComponentBase> {
++        read()
++            .template(viewer, translate)
++            .map(|template| fill(template, with))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pumpkin_data::item::Item;
++
++    #[test]
++    fn a_player_reads_their_language_and_sends_the_key_back() {
++        // Keys and players no other test uses: the tables are of the whole process.
++        let viewer = Uuid::from_u128(0x17e3);
++        let texts = [("itemtext.sword".to_owned(), "Sword of %s".to_owned())];
++        add("itemtext-test", Locale::EnUs, texts);
++        let texts = [("itemtext.sword".to_owned(), "Espada de %1$s".to_owned())];
++        add("itemtext-test", Locale::PtBr, texts);
++        set_viewer_locale(viewer, Some(Locale::PtBr));
++
++        let name = TextComponent::translate("itemtext.sword", [TextComponent::text("Ana")]);
++        let said = |viewer| {
++            let seen = TextView
++                .text(viewer, "itemtext.sword", &[TextComponent::text("Ana").0])
++                .unwrap();
++            TextComponent(seen).get_text()
++        };
++        assert_eq!(said(viewer), "Espada de Ana");
++        assert_eq!(said(Uuid::nil()), "Sword of Ana");
++
++        let mut stack = ItemStack::new(1, &Item::IRON_SWORD);
++        stack.set_data_component(CustomNameImpl { name: name.clone() });
++        let seen = TextView.view(viewer, &stack).unwrap();
++        let kept = TextView.unview(viewer, &seen).unwrap();
++        assert_eq!(
++            kept.get_data_component::<CustomNameImpl>().unwrap().name,
++            name
++        );
++        assert!(kept.custom_data_compound().is_none());
++
++        remove("itemtext-test");
++        assert!(TextView.view(viewer, &stack).is_none());
++    }
++
++    #[test]
++    fn templates_keep_percent_signs_and_unknown_marks() {
++        let text = |template| TextComponent(fill(template, &[])).get_text();
++        assert_eq!(text("100%% %d %"), "100% %d %");
++    }
++}
+diff --git a/crates/pumpkin-core/src/plugin/mod.rs b/crates/pumpkin-core/src/plugin/mod.rs
+index f63122cbc..555969db7 100644
+--- a/crates/pumpkin-core/src/plugin/mod.rs
++++ b/crates/pumpkin-core/src/plugin/mod.rs
+@@ -25,6 +25,7 @@ use tracing::{error, info, warn};
+ 
+ pub mod api;
+ pub mod cache;
++pub mod item_text;
+ pub mod loader;
+ pub mod packet_interest;
+ pub mod spawn_hook;
+@@ -1255,6 +1256,7 @@ impl PluginManager {
+                     context.unregister_commands();
+                     context.unregister_permissions();
+                     context.unregister_worldgen_overlays();
++                    context.unregister_item_texts();
+                     // Unloading too: an owner unload its on_unload waits on gives up right away
+                     let mut unloading =
+                         UNLOADING_PLUGINS.try_with(Clone::clone).unwrap_or_default();
+@@ -1273,6 +1275,7 @@ impl PluginManager {
+                     context.unregister_commands();
+                     context.unregister_permissions();
+                     context.unregister_worldgen_overlays();
++                    context.unregister_item_texts();
+                     self_ref_clone.pin_owner(&context, owner.as_deref());
+                     // The instance's code lives in the library, so drop it before unloading
+                     drop(instance);
+diff --git a/crates/pumpkin-plugin-wit/v0.2/i18n.wit b/crates/pumpkin-plugin-wit/v0.2/i18n.wit
+index f30096e01..8502a0b13 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/i18n.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/i18n.wit
+@@ -1,6 +1,7 @@
+ @since(version = 0.1.0)
+ interface i18n {
+     use common.{locale};
++    use uuid.{uuid};
+ 
+     /// Retrieves a translated string from the host.
+     ///
+@@ -19,4 +20,16 @@ interface i18n {
+     /// * `json`: A JSON string containing a flat map of translations.
+     /// * `locale`: The target locale for these translations.
+     load-translations: func(namespace: string, json: string, locale: locale);
++
++    /// Says what translation keys of the plugin read in one language, for items and messages.
++    ///
++    /// An item named (or given lore) with a translate text component of such a key, or a chat
++    /// message that uses it, is shown to each player in their language. In a text, `%s` and
++    /// `%1$s` stand for the component's arguments and `%%` for a percent sign. A language with
++    /// no text for a key reads the `en-us` one. The texts go away when the plugin unloads.
++    add-item-texts: func(language: locale, texts: list<tuple<string, string>>);
++
++    /// Sets the language a player reads those keys in; `none` goes back to `en-us`. What their
++    /// client already shows changes when it is sent to them again.
++    set-viewer-language: func(player: uuid, language: option<locale>);
+ }
+diff --git a/crates/pumpkin-wasm-host/src/i18n.rs b/crates/pumpkin-wasm-host/src/i18n.rs
+index 7a9f0297d..4e1b3def7 100644
+--- a/crates/pumpkin-wasm-host/src/i18n.rs
++++ b/crates/pumpkin-wasm-host/src/i18n.rs
+@@ -1,5 +1,6 @@
+-use crate::pumpkin::plugin::{common::Locale as WitLocale, i18n::Host};
++use crate::pumpkin::plugin::{common::Locale as WitLocale, i18n::Host, uuid::Uuid as WitUuid};
+ use crate::state::PluginHostState;
++use pumpkin_core::plugin::item_text;
+ use pumpkin_util::translation::{Locale as UtilLocale, add_translation_file, get_translation};
+ use std::str::FromStr;
+ 
+@@ -19,16 +20,55 @@ impl Host for PluginHostState {
+         add_translation_file(namespace, json, util_locale);
+         Ok(())
+     }
++
++    fn add_item_texts(
++        &mut self,
++        language: WitLocale,
++        texts: Vec<(String, String)>,
++    ) -> wasmtime::Result<()> {
++        let owner = self
++            .name
++            .as_deref()
++            .ok_or_else(|| wasmtime::Error::msg("the plugin has no name yet"))?;
++        item_text::add(owner, wit_to_util_locale(language), texts);
++        Ok(())
++    }
++
++    fn set_viewer_language(
++        &mut self,
++        player: WitUuid,
++        language: Option<WitLocale>,
++    ) -> wasmtime::Result<()> {
++        item_text::set_viewer_locale(
++            uuid::Uuid::from_u64_pair(player.high, player.low),
++            language.map(wit_to_util_locale),
++        );
++        Ok(())
++    }
+ }
+ 
+-/// Converts a WIT Locale to a pumpkin-util Locale.
++/// Converts a WIT Locale to a pumpkin-util Locale: the case `EnUs` is `en_us` there.
+ fn wit_to_util_locale(wit: WitLocale) -> UtilLocale {
+-    // WIT variants like EnUs often debug to "EnUs".
+-    // We convert to lowercase and handle potential format differences.
+-    let s = format!("{wit:?}").to_lowercase();
++    let debug = format!("{wit:?}");
++    let case = debug.rsplit("::").next().unwrap_or_default();
++    let mut name = String::with_capacity(case.len() + 1);
++    for (at, letter) in case.chars().enumerate() {
++        if at > 0 && letter.is_ascii_uppercase() {
++            name.push('_');
++        }
++        name.push(letter.to_ascii_lowercase());
++    }
++    UtilLocale::from_str(&name).unwrap_or(UtilLocale::EnUs)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
+ 
+-    // Most translation systems expect underscores (en_us) rather than nothing or dashes.
+-    // If the WIT Debug format is "EnUs", lowercase is "enus".
+-    // We might need a smarter mapping if your util expects specifically "en_us".
+-    UtilLocale::from_str(&s).unwrap_or(UtilLocale::EnUs)
++    #[test]
++    fn every_language_of_a_plugin_is_the_servers_own() {
++        assert_eq!(wit_to_util_locale(WitLocale::PtBr), UtilLocale::PtBr);
++        assert_eq!(wit_to_util_locale(WitLocale::AstEs), UtilLocale::AstEs);
++        assert_eq!(wit_to_util_locale(WitLocale::Bar), UtilLocale::Bar);
++    }
+ }

@@ -1,0 +1,1379 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:20:14 +0000
+Subject: [PATCH 34/35] ganchos: chamadas sincronas no SDK de plugins
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- feat(wasm): no SDK de Rust, 140 funções que só leem ou escrevem estado (item-stack, inventário, gui, boss bar, receitas, encantamentos, pacotes para o jogador, has-permission, register-command) viram funções comuns, sem .await; o WIT e o host não mudam
+- feat(wasm): as que podem chamar um plugin de volta antes de retornar continuam async
+---
+ crates/pumpkin-plugin-api/src/commands.rs     |   4 +-
+ crates/pumpkin-plugin-api/src/enchantment.rs  |  60 +++--
+ crates/pumpkin-plugin-api/src/events.rs       |   2 +-
+ crates/pumpkin-plugin-api/src/ext/player.rs   |   6 +-
+ crates/pumpkin-plugin-api/src/inventory.rs    |  10 +-
+ crates/pumpkin-plugin-api/src/item.rs         |   6 +-
+ crates/pumpkin-plugin-api/src/lib.rs          | 145 ++++++++++++
+ .../pumpkin-plugin-api/src/persistent_data.rs | 223 ++++++++----------
+ crates/pumpkin-plugin-api/src/recipe.rs       | 121 +++++-----
+ .../tests/fixture/component.rs                |  29 +--
+ 10 files changed, 353 insertions(+), 253 deletions(-)
+
+diff --git a/crates/pumpkin-plugin-api/src/commands.rs b/crates/pumpkin-plugin-api/src/commands.rs
+index d991e8e1e..f80f25cb9 100644
+--- a/crates/pumpkin-plugin-api/src/commands.rs
++++ b/crates/pumpkin-plugin-api/src/commands.rs
+@@ -50,7 +50,7 @@ static COMMAND_SUGGESTION_HANDLERS: Registry<dyn ErasedSuggestionHandler> = Regi
+ ///         _args: ConsumedArgs,
+ ///     ) -> Result<i32, CommandError> {
+ ///         // has_permission takes only the node now, the host resolves the server itself
+-///         Ok(i32::from(sender.has_permission("example.ping".to_string()).await))
++///         Ok(i32::from(sender.has_permission("example.ping".to_string())))
+ ///     }
+ /// }
+ /// ```
+@@ -173,7 +173,7 @@ impl Command {
+     ///
+     /// ```rust,ignore
+     /// let ping = Command::new(&["ping".to_string()], "replies when allowed").execute(Ping);
+-    /// context.register_command(ping, "example.ping".to_string()).await;
++    /// context.register_command(ping, "example.ping".to_string());
+     /// ```
+     #[must_use]
+     pub fn execute<H: CommandHandler>(self, handler: H) -> Self {
+diff --git a/crates/pumpkin-plugin-api/src/enchantment.rs b/crates/pumpkin-plugin-api/src/enchantment.rs
+index fca49c738..17875e2d5 100644
+--- a/crates/pumpkin-plugin-api/src/enchantment.rs
++++ b/crates/pumpkin-plugin-api/src/enchantment.rs
+@@ -15,7 +15,7 @@
+ //!     Server,
+ //! };
+ //!
+-//! async fn register_enchantments(server: &Server) {
++//! fn register_enchantments(server: &Server) {
+ //!     let manager = server.get_enchantment_manager();
+ //!
+ //!     manager.register(
+@@ -26,7 +26,7 @@
+ //!             .weight(2)
+ //!             .slots([AttributeModifierSlot::MainHand])
+ //!             .exclusive_with("custom:poison_touch")
+-//!     ).await.expect("failed to register custom enchantment");
++//!     ).expect("failed to register custom enchantment");
+ //! }
+ //! ```
+ //!
+@@ -34,11 +34,11 @@
+ //! ```rust,ignore
+ //! use pumpkin_plugin_api::ItemStack;
+ //!
+-//! async fn give_sword() -> ItemStack {
++//! fn give_sword() -> ItemStack {
+ //!     let sword = ItemStack::new("minecraft:diamond_sword", 1);
+-//!     sword.add_custom_enchantment("my_plugin:lifesteal".to_string(), 2).await;
+-//!     assert!(sword.has_custom_enchantment("my_plugin:lifesteal".to_string()).await);
+-//!     assert_eq!(sword.get_custom_enchantment_level("my_plugin:lifesteal".to_string()).await, Some(2));
++//!     sword.add_custom_enchantment("my_plugin:lifesteal".to_string(), 2);
++//!     assert!(sword.has_custom_enchantment("my_plugin:lifesteal".to_string()));
++//!     assert_eq!(sword.get_custom_enchantment_level("my_plugin:lifesteal".to_string()), Some(2));
+ //!     sword
+ //! }
+ //! ```
+@@ -200,26 +200,26 @@ impl EnchantmentBuilder {
+     ///
+     /// # Errors
+     /// Returns [`EnchantmentError`] if validation or registration fails.
+-    pub async fn register(self, manager: &EnchantmentManager) -> Result<(), EnchantmentError> {
+-        manager.register(self).await
++    pub fn register(self, manager: &EnchantmentManager) -> Result<(), EnchantmentError> {
++        manager.register(self)
+     }
+ 
+     /// Registers this custom enchantment with the server.
+     ///
+     /// # Errors
+     /// Returns [`EnchantmentError`] if validation or registration fails.
+-    pub async fn register_to_server(self, server: &Server) -> Result<(), EnchantmentError> {
++    pub fn register_to_server(self, server: &Server) -> Result<(), EnchantmentError> {
+         let manager = server.get_enchantment_manager();
+-        manager.register(self).await
++        manager.register(self)
+     }
+ 
+     /// Registers this custom enchantment with the plugin context.
+     ///
+     /// # Errors
+     /// Returns [`EnchantmentError`] if validation or registration fails.
+-    pub async fn register_to_context(self, context: &Context) -> Result<(), EnchantmentError> {
++    pub fn register_to_context(self, context: &Context) -> Result<(), EnchantmentError> {
+         let manager = context.get_enchantment_manager();
+-        manager.register(self).await
++        manager.register(self)
+     }
+ }
+ 
+@@ -229,24 +229,22 @@ pub trait RegistrableEnchantment {
+     ///
+     /// # Errors
+     /// Returns [`EnchantmentError`] if validation or registration fails.
+-    async fn register(self, manager: &EnchantmentManager) -> Result<(), EnchantmentError>;
++    fn register(self, manager: &EnchantmentManager) -> Result<(), EnchantmentError>;
+ }
+ 
+ impl RegistrableEnchantment for EnchantmentBuilder {
+-    async fn register(self, manager: &EnchantmentManager) -> Result<(), EnchantmentError> {
++    fn register(self, manager: &EnchantmentManager) -> Result<(), EnchantmentError> {
+         let enchantment = self.build()?;
+         manager
+             .register_enchantment(enchantment)
+-            .await
+             .map_err(EnchantmentError::RegistrationFailed)
+     }
+ }
+ 
+ impl RegistrableEnchantment for CustomEnchantment {
+-    async fn register(self, manager: &EnchantmentManager) -> Result<(), EnchantmentError> {
++    fn register(self, manager: &EnchantmentManager) -> Result<(), EnchantmentError> {
+         manager
+             .register_enchantment(self)
+-            .await
+             .map_err(EnchantmentError::RegistrationFailed)
+     }
+ }
+@@ -258,29 +256,29 @@ impl EnchantmentManager {
+     ///
+     /// # Errors
+     /// Returns [`EnchantmentError`] if registration or validation fails.
+-    pub async fn register(
++    pub fn register(
+         &self,
+         enchantment: impl RegistrableEnchantment,
+     ) -> Result<(), EnchantmentError> {
+-        enchantment.register(self).await
++        enchantment.register(self)
+     }
+ 
+     /// Gets an enchantment definition by its ID (custom or vanilla).
+     #[must_use]
+-    pub async fn get(&self, id: &str) -> Option<CustomEnchantment> {
+-        self.get_enchantment(id.to_string()).await
++    pub fn get(&self, id: &str) -> Option<CustomEnchantment> {
++        self.get_enchantment(id)
+     }
+ 
+     /// Checks if an enchantment ID is registered on the server.
+     #[must_use]
+-    pub async fn has(&self, id: &str) -> bool {
+-        self.has_enchantment(id.to_string()).await
++    pub fn has(&self, id: &str) -> bool {
++        self.has_enchantment(id)
+     }
+ 
+     /// Returns all registered enchantment IDs (custom and vanilla).
+     #[must_use]
+-    pub async fn get_all_ids(&self) -> Vec<String> {
+-        self.get_all_enchantment_ids().await
++    pub fn get_all_ids(&self) -> Vec<String> {
++        self.get_all_enchantment_ids()
+     }
+ }
+ 
+@@ -295,17 +293,17 @@ impl Context {
+     ///
+     /// # Errors
+     /// Returns [`EnchantmentError`] if validation or registration fails.
+-    pub async fn register_enchantment(
++    pub fn register_enchantment(
+         &self,
+         enchantment: impl RegistrableEnchantment,
+     ) -> Result<(), EnchantmentError> {
+-        self.get_enchantment_manager().register(enchantment).await
++        self.get_enchantment_manager().register(enchantment)
+     }
+ 
+     /// Gets an enchantment definition by its ID.
+     #[must_use]
+-    pub async fn get_enchantment(&self, id: &str) -> Option<CustomEnchantment> {
+-        self.get_server().get_enchantment(id.to_string()).await
++    pub fn get_enchantment(&self, id: &str) -> Option<CustomEnchantment> {
++        self.get_server().get_enchantment(id)
+     }
+ }
+ 
+@@ -314,11 +312,11 @@ impl Server {
+     ///
+     /// # Errors
+     /// Returns [`EnchantmentError`] if validation or registration fails.
+-    pub async fn register_enchantment(
++    pub fn register_enchantment(
+         &self,
+         enchantment: impl RegistrableEnchantment,
+     ) -> Result<(), EnchantmentError> {
+-        self.get_enchantment_manager().register(enchantment).await
++        self.get_enchantment_manager().register(enchantment)
+     }
+ }
+ 
+diff --git a/crates/pumpkin-plugin-api/src/events.rs b/crates/pumpkin-plugin-api/src/events.rs
+index 008a973f7..156b52390 100644
+--- a/crates/pumpkin-plugin-api/src/events.rs
++++ b/crates/pumpkin-plugin-api/src/events.rs
+@@ -172,7 +172,7 @@ impl<'a, E: EventKind> EventRef<'a, E> {
+ /// impl EventHandler<PlayerChatEvent> for ChatGuard {
+ ///     async fn handle(&self, _server: Server, event: EventRef<'_, PlayerChatEvent>) {
+ ///         let Ok(mut chat) = event.get() else { return };
+-///         if !chat.player.has_permission("chat.send".to_string()).await {
++///         if !chat.player.has_permission("chat.send".to_string()) {
+ ///             chat.cancelled = true;
+ ///             let _ = event.set(chat);
+ ///         }
+diff --git a/crates/pumpkin-plugin-api/src/ext/player.rs b/crates/pumpkin-plugin-api/src/ext/player.rs
+index 17936faf5..e1603ac9c 100644
+--- a/crates/pumpkin-plugin-api/src/ext/player.rs
++++ b/crates/pumpkin-plugin-api/src/ext/player.rs
+@@ -13,7 +13,7 @@ pub trait PlayerEnderChestExt {
+     fn get_all_ender_chest_items(&self) -> Vec<Option<ItemStack>>;
+ 
+     /// Sets all 27 slots, clearing slots beyond the input and ignoring entries after slot 26.
+-    async fn set_all_ender_chest_items(&self, items: impl IntoIterator<Item = Option<ItemStack>>);
++    fn set_all_ender_chest_items(&self, items: impl IntoIterator<Item = Option<ItemStack>>);
+ }
+ 
+ impl PlayerEnderChestExt for Player {
+@@ -23,10 +23,10 @@ impl PlayerEnderChestExt for Player {
+             .collect()
+     }
+ 
+-    async fn set_all_ender_chest_items(&self, items: impl IntoIterator<Item = Option<ItemStack>>) {
++    fn set_all_ender_chest_items(&self, items: impl IntoIterator<Item = Option<ItemStack>>) {
+         let padded = items.into_iter().chain(std::iter::repeat_with(|| None));
+         for (slot, item) in padded.take(27).enumerate() {
+-            self.set_ender_chest_item(slot as u8, item).await;
++            self.set_ender_chest_item(slot as u8, item);
+         }
+     }
+ }
+diff --git a/crates/pumpkin-plugin-api/src/inventory.rs b/crates/pumpkin-plugin-api/src/inventory.rs
+index b25c667a8..ca5ae2d0a 100644
+--- a/crates/pumpkin-plugin-api/src/inventory.rs
++++ b/crates/pumpkin-plugin-api/src/inventory.rs
+@@ -11,11 +11,11 @@
+ //!
+ //! async fn equip_player(player: &Player) {
+ //!     let inv = player.get_inventory();
+-//!     inv.set_helmet(Some(ItemStack::new("minecraft:diamond_helmet", 1))).await;
+-//!     inv.set_boots(Some(ItemStack::new("minecraft:diamond_boots", 1))).await;
++//!     inv.set_helmet(Some(ItemStack::new("minecraft:diamond_helmet", 1)));
++//!     inv.set_boots(Some(ItemStack::new("minecraft:diamond_boots", 1)));
+ //!
+ //!     let storage = inv.as_inventory();
+-//!     storage.set_item(0, Some(ItemStack::new("minecraft:diamond_sword", 1))).await;
++//!     storage.set_item(0, Some(ItemStack::new("minecraft:diamond_sword", 1)));
+ //! }
+ //! ```
+ //!
+@@ -24,8 +24,8 @@
+ //! use pumpkin_plugin_api::gui::Gui;
+ //!
+ //! async fn setup_gui(gui: &Gui) {
+-//!     let inv = gui.get_inventory().await;
+-//!     inv.clear().await;
++//!     let inv = gui.get_inventory();
++//!     inv.clear();
+ //! }
+ //! ```
+ 
+diff --git a/crates/pumpkin-plugin-api/src/item.rs b/crates/pumpkin-plugin-api/src/item.rs
+index 201d549e3..fcd604f08 100644
+--- a/crates/pumpkin-plugin-api/src/item.rs
++++ b/crates/pumpkin-plugin-api/src/item.rs
+@@ -48,7 +48,7 @@ pub trait ItemStackExt {
+ 
+     /// Checks if this item stack matches a given item (a plain name or namespaced identifier).
+     #[must_use]
+-    async fn matches_item(&self, item: impl IntoItemKey) -> bool;
++    fn matches_item(&self, item: impl IntoItemKey) -> bool;
+ }
+ 
+ impl ItemStackExt for ItemStack {
+@@ -56,9 +56,9 @@ impl ItemStackExt for ItemStack {
+         Self::new(&item.into_item_key(), count)
+     }
+ 
+-    async fn matches_item(&self, item: impl IntoItemKey) -> bool {
++    fn matches_item(&self, item: impl IntoItemKey) -> bool {
+         let expected = item.into_item_key();
+-        let actual = self.get_registry_key().await;
++        let actual = self.get_registry_key();
+         let expected_clean = expected.strip_prefix("minecraft:").unwrap_or(&expected);
+         let actual_clean = actual.strip_prefix("minecraft:").unwrap_or(&actual);
+         expected_clean == actual_clean
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index d48ad1054..0fa837048 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -62,6 +62,151 @@ pub mod wit {
+         additional_type_attributes: {
+             "pumpkin:plugin/uuid@0.2.1/uuid": [#[derive(PartialEq, Eq, Hash)]],
+         },
++        // Declared `async func` in the WIT, bound as plain functions: they only read or
++        // write state. Functions that can run a plugin callback before returning stay
++        // async, because a plugin blocked in a synchronous call cannot be re-entered.
++        sync: [
++            "pumpkin:plugin/block-entity@0.2.1#[method]container-block-entity.set-stack",
++            "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.get-title",
++            "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.set-title",
++            "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.get-health",
++            "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.set-health",
++            "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.get-color",
++            "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.set-color",
++            "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.get-division",
++            "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.set-division",
++            "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.get-metadata",
++            "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.set-metadata",
++            "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.add-player",
++            "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.remove-player",
++            "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.get-players",
++            "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.remove-all",
++            "pumpkin:plugin/command@0.2.1#[method]command-sender.has-permission",
++            "pumpkin:plugin/context@0.2.1#[method]context.register-command",
++            "pumpkin:plugin/display@0.2.1#[method]item-display-entity.set-item",
++            "pumpkin:plugin/enchantments@0.2.1#[method]enchantment-manager.register-enchantment",
++            "pumpkin:plugin/enchantments@0.2.1#[method]enchantment-manager.get-enchantment",
++            "pumpkin:plugin/enchantments@0.2.1#[method]enchantment-manager.has-enchantment",
++            "pumpkin:plugin/enchantments@0.2.1#[method]enchantment-manager.get-all-enchantment-ids",
++            "pumpkin:plugin/gui@0.2.1#[method]gui.get-inventory",
++            "pumpkin:plugin/gui@0.2.1#[method]gui.set-item",
++            "pumpkin:plugin/gui@0.2.1#[method]gui.get-item",
++            "pumpkin:plugin/gui@0.2.1#[method]gui.get-type",
++            "pumpkin:plugin/gui@0.2.1#[method]gui.get-title",
++            "pumpkin:plugin/gui@0.2.1#[method]gui.get-size",
++            "pumpkin:plugin/gui@0.2.1#[method]gui.clear-items",
++            "pumpkin:plugin/gui@0.2.1#[method]gui.set-allow-grab-items",
++            "pumpkin:plugin/gui@0.2.1#[method]gui.get-allow-grab-items",
++            "pumpkin:plugin/gui@0.2.1#[method]gui.set-allow-put-items",
++            "pumpkin:plugin/gui@0.2.1#[method]gui.get-allow-put-items",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.set-item",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.remove-item",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.clear",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.set-all-items",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.set-storage-contents",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.add-item",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.add-items",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.remove-item-stack",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.remove-item-stacks",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.remove-matching",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.remove-by-id",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.remove-all-by-id",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.first-matching",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.contains-at-least",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.count-matching",
++            "pumpkin:plugin/inventory@0.2.1#[method]inventory.has-space-for",
++            "pumpkin:plugin/inventory@0.2.1#[method]player-inventory.set-cursor-item",
++            "pumpkin:plugin/inventory@0.2.1#[method]player-inventory.set-storage-contents",
++            "pumpkin:plugin/inventory@0.2.1#[method]player-inventory.set-armor-contents",
++            "pumpkin:plugin/inventory@0.2.1#[method]player-inventory.set-item-in-hand",
++            "pumpkin:plugin/inventory@0.2.1#[method]player-inventory.set-main-hand",
++            "pumpkin:plugin/inventory@0.2.1#[method]player-inventory.set-helmet",
++            "pumpkin:plugin/inventory@0.2.1#[method]player-inventory.set-chestplate",
++            "pumpkin:plugin/inventory@0.2.1#[method]player-inventory.set-leggings",
++            "pumpkin:plugin/inventory@0.2.1#[method]player-inventory.set-boots",
++            "pumpkin:plugin/inventory@0.2.1#[method]player-inventory.set-off-hand",
++            "pumpkin:plugin/inventory@0.2.1#[method]player-inventory.clear-armor",
++            "pumpkin:plugin/inventory@0.2.1#[method]player-inventory.clear-main",
++            "pumpkin:plugin/inventory@0.2.1#[method]player-inventory.clear-all",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-registry-key",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-count",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.set-count",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-max-count",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.clone",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.with-count",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.is-similar",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-damage",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.set-damage",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.damage-item",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-max-damage",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.is-damageable",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.is-unbreakable",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.set-unbreakable",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.has-tag",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-tags",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.is-correct-for-drops",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-mining-speed",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-repair-cost",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.set-repair-cost",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-item-model",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.set-item-model",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-enchantment-glint-override",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.set-enchantment-glint-override",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-enchantments",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.add-enchantment",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.remove-enchantment",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-custom-enchantments",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.add-custom-enchantment",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.remove-custom-enchantment",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-custom-enchantment-level",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.has-custom-enchantment",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-attribute-modifiers",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.add-attribute-modifier",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.remove-attribute-modifiers",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.clear-attribute-modifiers",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-lore",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.set-lore",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.add-lore",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-custom-name",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.set-custom-name",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.set-custom-data",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-custom-data",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.remove-custom-data",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.has-custom-data",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-components",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.set-component",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.remove-component",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.to-nbt",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-raw-custom-data",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.set-raw-custom-data",
++            "pumpkin:plugin/player@0.2.1#[method]player.has-permission",
++            "pumpkin:plugin/player@0.2.1#[method]player.delete-message-by-signature",
++            "pumpkin:plugin/player@0.2.1#[method]player.delete-message-by-id",
++            "pumpkin:plugin/player@0.2.1#[method]player.send-equipment-change",
++            "pumpkin:plugin/player@0.2.1#[method]player.add-post-effect",
++            "pumpkin:plugin/player@0.2.1#[method]player.remove-post-effect",
++            "pumpkin:plugin/player@0.2.1#[method]player.clear-post-effects",
++            "pumpkin:plugin/player@0.2.1#[method]player.send-post-effects",
++            "pumpkin:plugin/player@0.2.1#[method]player.set-item-in-hand",
++            "pumpkin:plugin/player@0.2.1#[method]player.set-inventory-item",
++            "pumpkin:plugin/player@0.2.1#[method]player.set-ender-chest-item",
++            "pumpkin:plugin/player@0.2.1#[method]player.clear-ender-chest",
++            "pumpkin:plugin/player@0.2.1#[method]java-player.send-packet",
++            "pumpkin:plugin/player@0.2.1#[method]java-player.send-custom-payload",
++            "pumpkin:plugin/player@0.2.1#[method]java-player.send-resource-pack",
++            "pumpkin:plugin/player@0.2.1#[method]java-player.remove-resource-pack",
++            "pumpkin:plugin/player@0.2.1#[method]java-player.clear-resource-packs",
++            "pumpkin:plugin/recipe@0.2.1#[method]recipe-manager.register-shaped",
++            "pumpkin:plugin/recipe@0.2.1#[method]recipe-manager.register-shapeless",
++            "pumpkin:plugin/recipe@0.2.1#[method]recipe-manager.register-cooking",
++            "pumpkin:plugin/server@0.2.1#[method]server.get-enchantment",
++            "pumpkin:plugin/server@0.2.1#[method]server.get-all-enchantment-ids",
++            "pumpkin:plugin/world@0.2.1#[method]entity.set-item-stack",
++            "pumpkin:plugin/world@0.2.1#[method]living-entity.set-equipment",
++            "pumpkin:plugin/world@0.2.1#[method]world.is-chunk-generated",
++            "pumpkin:plugin/world@0.2.1#[method]world.get-block-drops",
++            "pumpkin:plugin/world@0.2.1#[method]world.is-preferred-tool",
++        ],
+         chainable_methods: [
+             "pumpkin:plugin/command@0.2.1#command",
+             "pumpkin:plugin/command@0.2.1#command-node",
+diff --git a/crates/pumpkin-plugin-api/src/persistent_data.rs b/crates/pumpkin-plugin-api/src/persistent_data.rs
+index e0991c99d..2f8989a3c 100644
+--- a/crates/pumpkin-plugin-api/src/persistent_data.rs
++++ b/crates/pumpkin-plugin-api/src/persistent_data.rs
+@@ -1,5 +1,3 @@
+-#![allow(async_fn_in_trait)]
+-
+ //! Persistent custom data container API (Bukkit-style `PersistentDataHolder`).
+ //!
+ //! Provides namespaced persistent data storage on entities, block entities, chunks,
+@@ -115,26 +113,25 @@ pub fn long_array_tree(val: Vec<i64>) -> NbtTree {
+ /// Analogous to Bukkit's `PersistentDataHolder` interface.
+ pub trait PersistentDataHolder {
+     /// Sets a raw NBT tree under the specified namespace and key.
+-    async fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree);
++    fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree);
+ 
+     /// Gets a raw NBT tree under the specified namespace and key, if present.
+-    async fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree>;
++    fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree>;
+ 
+     /// Removes custom data stored under the specified namespace and key.
+-    async fn remove_custom_data(&self, namespace: &str, key: &str);
++    fn remove_custom_data(&self, namespace: &str, key: &str);
+ 
+     /// Returns `true` if custom data is stored under the specified namespace and key.
+-    async fn has_custom_data(&self, namespace: &str, key: &str) -> bool;
++    fn has_custom_data(&self, namespace: &str, key: &str) -> bool;
+ 
+     /// Sets a string value.
+-    async fn set_string(&self, namespace: &str, key: &str, value: &str) {
+-        self.set_custom_data(namespace, key, &string_tree(value))
+-            .await;
++    fn set_string(&self, namespace: &str, key: &str, value: &str) {
++        self.set_custom_data(namespace, key, &string_tree(value));
+     }
+ 
+     /// Gets a string value.
+-    async fn get_string(&self, namespace: &str, key: &str) -> Option<String> {
+-        let tree = self.get_custom_data(namespace, key).await?;
++    fn get_string(&self, namespace: &str, key: &str) -> Option<String> {
++        let tree = self.get_custom_data(namespace, key)?;
+         match tree.tags.get(tree.root as usize)? {
+             NbtTag::StringTag(s) => Some(s.clone()),
+             _ => None,
+@@ -142,13 +139,13 @@ pub trait PersistentDataHolder {
+     }
+ 
+     /// Sets a 32-bit integer value.
+-    async fn set_int(&self, namespace: &str, key: &str, value: i32) {
+-        self.set_custom_data(namespace, key, &int_tree(value)).await;
++    fn set_int(&self, namespace: &str, key: &str, value: i32) {
++        self.set_custom_data(namespace, key, &int_tree(value));
+     }
+ 
+     /// Gets a 32-bit integer value.
+-    async fn get_int(&self, namespace: &str, key: &str) -> Option<i32> {
+-        let tree = self.get_custom_data(namespace, key).await?;
++    fn get_int(&self, namespace: &str, key: &str) -> Option<i32> {
++        let tree = self.get_custom_data(namespace, key)?;
+         match tree.tags.get(tree.root as usize)? {
+             NbtTag::Int(v) => Some(*v),
+             NbtTag::Byte(v) => Some(i32::from(*v)),
+@@ -158,14 +155,13 @@ pub trait PersistentDataHolder {
+     }
+ 
+     /// Sets a 64-bit integer value.
+-    async fn set_long(&self, namespace: &str, key: &str, value: i64) {
+-        self.set_custom_data(namespace, key, &long_tree(value))
+-            .await;
++    fn set_long(&self, namespace: &str, key: &str, value: i64) {
++        self.set_custom_data(namespace, key, &long_tree(value));
+     }
+ 
+     /// Gets a 64-bit integer value.
+-    async fn get_long(&self, namespace: &str, key: &str) -> Option<i64> {
+-        let tree = self.get_custom_data(namespace, key).await?;
++    fn get_long(&self, namespace: &str, key: &str) -> Option<i64> {
++        let tree = self.get_custom_data(namespace, key)?;
+         match tree.tags.get(tree.root as usize)? {
+             NbtTag::Long(v) => Some(*v),
+             NbtTag::Int(v) => Some(i64::from(*v)),
+@@ -176,14 +172,13 @@ pub trait PersistentDataHolder {
+     }
+ 
+     /// Sets a 16-bit integer value.
+-    async fn set_short(&self, namespace: &str, key: &str, value: i16) {
+-        self.set_custom_data(namespace, key, &short_tree(value))
+-            .await;
++    fn set_short(&self, namespace: &str, key: &str, value: i16) {
++        self.set_custom_data(namespace, key, &short_tree(value));
+     }
+ 
+     /// Gets a 16-bit integer value.
+-    async fn get_short(&self, namespace: &str, key: &str) -> Option<i16> {
+-        let tree = self.get_custom_data(namespace, key).await?;
++    fn get_short(&self, namespace: &str, key: &str) -> Option<i16> {
++        let tree = self.get_custom_data(namespace, key)?;
+         match tree.tags.get(tree.root as usize)? {
+             NbtTag::Short(v) => Some(*v),
+             NbtTag::Byte(v) => Some(i16::from(*v)),
+@@ -192,14 +187,13 @@ pub trait PersistentDataHolder {
+     }
+ 
+     /// Sets an 8-bit byte value.
+-    async fn set_byte(&self, namespace: &str, key: &str, value: i8) {
+-        self.set_custom_data(namespace, key, &byte_tree(value))
+-            .await;
++    fn set_byte(&self, namespace: &str, key: &str, value: i8) {
++        self.set_custom_data(namespace, key, &byte_tree(value));
+     }
+ 
+     /// Gets an 8-bit byte value.
+-    async fn get_byte(&self, namespace: &str, key: &str) -> Option<i8> {
+-        let tree = self.get_custom_data(namespace, key).await?;
++    fn get_byte(&self, namespace: &str, key: &str) -> Option<i8> {
++        let tree = self.get_custom_data(namespace, key)?;
+         match tree.tags.get(tree.root as usize)? {
+             NbtTag::Byte(v) => Some(*v),
+             _ => None,
+@@ -207,14 +201,13 @@ pub trait PersistentDataHolder {
+     }
+ 
+     /// Sets a boolean value (stored as an NBT byte: 1 or 0).
+-    async fn set_bool(&self, namespace: &str, key: &str, value: bool) {
+-        self.set_custom_data(namespace, key, &bool_tree(value))
+-            .await;
++    fn set_bool(&self, namespace: &str, key: &str, value: bool) {
++        self.set_custom_data(namespace, key, &bool_tree(value));
+     }
+ 
+     /// Gets a boolean value.
+-    async fn get_bool(&self, namespace: &str, key: &str) -> Option<bool> {
+-        let tree = self.get_custom_data(namespace, key).await?;
++    fn get_bool(&self, namespace: &str, key: &str) -> Option<bool> {
++        let tree = self.get_custom_data(namespace, key)?;
+         match tree.tags.get(tree.root as usize)? {
+             NbtTag::Byte(v) => Some(*v != 0),
+             _ => None,
+@@ -222,14 +215,13 @@ pub trait PersistentDataHolder {
+     }
+ 
+     /// Sets a 32-bit float value.
+-    async fn set_float(&self, namespace: &str, key: &str, value: f32) {
+-        self.set_custom_data(namespace, key, &float_tree(value))
+-            .await;
++    fn set_float(&self, namespace: &str, key: &str, value: f32) {
++        self.set_custom_data(namespace, key, &float_tree(value));
+     }
+ 
+     /// Gets a 32-bit float value.
+-    async fn get_float(&self, namespace: &str, key: &str) -> Option<f32> {
+-        let tree = self.get_custom_data(namespace, key).await?;
++    fn get_float(&self, namespace: &str, key: &str) -> Option<f32> {
++        let tree = self.get_custom_data(namespace, key)?;
+         match tree.tags.get(tree.root as usize)? {
+             NbtTag::Float(v) => Some(*v),
+             _ => None,
+@@ -237,14 +229,13 @@ pub trait PersistentDataHolder {
+     }
+ 
+     /// Sets a 64-bit double value.
+-    async fn set_double(&self, namespace: &str, key: &str, value: f64) {
+-        self.set_custom_data(namespace, key, &double_tree(value))
+-            .await;
++    fn set_double(&self, namespace: &str, key: &str, value: f64) {
++        self.set_custom_data(namespace, key, &double_tree(value));
+     }
+ 
+     /// Gets a 64-bit double value.
+-    async fn get_double(&self, namespace: &str, key: &str) -> Option<f64> {
+-        let tree = self.get_custom_data(namespace, key).await?;
++    fn get_double(&self, namespace: &str, key: &str) -> Option<f64> {
++        let tree = self.get_custom_data(namespace, key)?;
+         match tree.tags.get(tree.root as usize)? {
+             NbtTag::Double(v) => Some(*v),
+             NbtTag::Float(v) => Some(f64::from(*v)),
+@@ -253,14 +244,13 @@ pub trait PersistentDataHolder {
+     }
+ 
+     /// Sets a byte array value.
+-    async fn set_byte_array(&self, namespace: &str, key: &str, value: Vec<i8>) {
+-        self.set_custom_data(namespace, key, &byte_array_tree(value))
+-            .await;
++    fn set_byte_array(&self, namespace: &str, key: &str, value: Vec<i8>) {
++        self.set_custom_data(namespace, key, &byte_array_tree(value));
+     }
+ 
+     /// Gets a byte array value.
+-    async fn get_byte_array(&self, namespace: &str, key: &str) -> Option<Vec<i8>> {
+-        let tree = self.get_custom_data(namespace, key).await?;
++    fn get_byte_array(&self, namespace: &str, key: &str) -> Option<Vec<i8>> {
++        let tree = self.get_custom_data(namespace, key)?;
+         match tree.tags.get(tree.root as usize)? {
+             NbtTag::ByteArray(v) => Some(v.clone()),
+             _ => None,
+@@ -268,14 +258,13 @@ pub trait PersistentDataHolder {
+     }
+ 
+     /// Sets an integer array value.
+-    async fn set_int_array(&self, namespace: &str, key: &str, value: Vec<i32>) {
+-        self.set_custom_data(namespace, key, &int_array_tree(value))
+-            .await;
++    fn set_int_array(&self, namespace: &str, key: &str, value: Vec<i32>) {
++        self.set_custom_data(namespace, key, &int_array_tree(value));
+     }
+ 
+     /// Gets an integer array value.
+-    async fn get_int_array(&self, namespace: &str, key: &str) -> Option<Vec<i32>> {
+-        let tree = self.get_custom_data(namespace, key).await?;
++    fn get_int_array(&self, namespace: &str, key: &str) -> Option<Vec<i32>> {
++        let tree = self.get_custom_data(namespace, key)?;
+         match tree.tags.get(tree.root as usize)? {
+             NbtTag::IntArray(v) => Some(v.clone()),
+             _ => None,
+@@ -283,14 +272,13 @@ pub trait PersistentDataHolder {
+     }
+ 
+     /// Sets a long array value.
+-    async fn set_long_array(&self, namespace: &str, key: &str, value: Vec<i64>) {
+-        self.set_custom_data(namespace, key, &long_array_tree(value))
+-            .await;
++    fn set_long_array(&self, namespace: &str, key: &str, value: Vec<i64>) {
++        self.set_custom_data(namespace, key, &long_array_tree(value));
+     }
+ 
+     /// Gets a long array value.
+-    async fn get_long_array(&self, namespace: &str, key: &str) -> Option<Vec<i64>> {
+-        let tree = self.get_custom_data(namespace, key).await?;
++    fn get_long_array(&self, namespace: &str, key: &str) -> Option<Vec<i64>> {
++        let tree = self.get_custom_data(namespace, key)?;
+         match tree.tags.get(tree.root as usize)? {
+             NbtTag::LongArray(v) => Some(v.clone()),
+             _ => None,
+@@ -299,113 +287,109 @@ pub trait PersistentDataHolder {
+ }
+ 
+ impl PersistentDataHolder for ItemStack {
+-    async fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree) {
+-        self.set_custom_data(namespace.to_string(), key.to_string(), value.clone())
+-            .await;
++    fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree) {
++        self.set_custom_data(namespace, key, value);
+     }
+ 
+-    async fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree> {
+-        self.get_custom_data(namespace.to_string(), key.to_string())
+-            .await
++    fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree> {
++        self.get_custom_data(namespace, key)
+     }
+ 
+-    async fn remove_custom_data(&self, namespace: &str, key: &str) {
+-        self.remove_custom_data(namespace.to_string(), key.to_string())
+-            .await;
++    fn remove_custom_data(&self, namespace: &str, key: &str) {
++        self.remove_custom_data(namespace, key);
+     }
+ 
+-    async fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
+-        self.has_custom_data(namespace.to_string(), key.to_string())
+-            .await
++    fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
++        self.has_custom_data(namespace, key)
+     }
+ }
+ 
+ impl PersistentDataHolder for Entity {
+-    async fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree) {
++    fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree) {
+         self.set_custom_data(namespace, key, value);
+     }
+ 
+-    async fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree> {
++    fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree> {
+         self.get_custom_data(namespace, key)
+     }
+ 
+-    async fn remove_custom_data(&self, namespace: &str, key: &str) {
++    fn remove_custom_data(&self, namespace: &str, key: &str) {
+         self.remove_custom_data(namespace, key);
+     }
+ 
+-    async fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
++    fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
+         self.has_custom_data(namespace, key)
+     }
+ }
+ 
+ impl PersistentDataHolder for BlockEntity {
+-    async fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree) {
++    fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree) {
+         self.set_custom_data(namespace, key, value);
+     }
+ 
+-    async fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree> {
++    fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree> {
+         self.get_custom_data(namespace, key)
+     }
+ 
+-    async fn remove_custom_data(&self, namespace: &str, key: &str) {
++    fn remove_custom_data(&self, namespace: &str, key: &str) {
+         self.remove_custom_data(namespace, key);
+     }
+ 
+-    async fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
++    fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
+         self.has_custom_data(namespace, key)
+     }
+ }
+ 
+ impl PersistentDataHolder for Chunk {
+-    async fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree) {
++    fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree) {
+         self.set_custom_data(namespace, key, value);
+     }
+ 
+-    async fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree> {
++    fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree> {
+         self.get_custom_data(namespace, key)
+     }
+ 
+-    async fn remove_custom_data(&self, namespace: &str, key: &str) {
++    fn remove_custom_data(&self, namespace: &str, key: &str) {
+         self.remove_custom_data(namespace, key);
+     }
+ 
+-    async fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
++    fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
+         self.has_custom_data(namespace, key)
+     }
+ }
+ 
+ impl PersistentDataHolder for World {
+-    async fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree) {
++    fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree) {
+         self.set_custom_data(namespace, key, value);
+     }
+ 
+-    async fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree> {
++    fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree> {
+         self.get_custom_data(namespace, key)
+     }
+ 
+-    async fn remove_custom_data(&self, namespace: &str, key: &str) {
++    fn remove_custom_data(&self, namespace: &str, key: &str) {
+         self.remove_custom_data(namespace, key);
+     }
+ 
+-    async fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
++    fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
+         self.has_custom_data(namespace, key)
+     }
+ }
+ 
+ impl PersistentDataHolder for Player {
+-    async fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree) {
++    fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree) {
+         self.as_entity().set_custom_data(namespace, key, value);
+     }
+ 
+-    async fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree> {
++    fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree> {
+         self.as_entity().get_custom_data(namespace, key)
+     }
+ 
+-    async fn remove_custom_data(&self, namespace: &str, key: &str) {
++    fn remove_custom_data(&self, namespace: &str, key: &str) {
+         self.as_entity().remove_custom_data(namespace, key);
+     }
+ 
+-    async fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
++    fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
+         self.as_entity().has_custom_data(namespace, key)
+     }
+ }
+@@ -429,83 +413,76 @@ mod tests {
+     }
+ 
+     impl PersistentDataHolder for MockHolder {
+-        async fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree) {
++        fn set_custom_data(&self, namespace: &str, key: &str, value: &NbtTree) {
+             self.data
+                 .borrow_mut()
+                 .insert((namespace.to_string(), key.to_string()), value.clone());
+         }
+ 
+-        async fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree> {
++        fn get_custom_data(&self, namespace: &str, key: &str) -> Option<NbtTree> {
+             self.data
+                 .borrow()
+                 .get(&(namespace.to_string(), key.to_string()))
+                 .cloned()
+         }
+ 
+-        async fn remove_custom_data(&self, namespace: &str, key: &str) {
++        fn remove_custom_data(&self, namespace: &str, key: &str) {
+             self.data
+                 .borrow_mut()
+                 .remove(&(namespace.to_string(), key.to_string()));
+         }
+ 
+-        async fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
++        fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
+             self.data
+                 .borrow()
+                 .contains_key(&(namespace.to_string(), key.to_string()))
+         }
+     }
+ 
+-    #[tokio::test]
+-    async fn persistent_data_typed_methods() {
++    #[test]
++    fn persistent_data_typed_methods() {
+         let holder = MockHolder::new();
+ 
+         // String
+-        holder.set_string("my_mod", "greeting", "hello world").await;
+-        assert!(holder.has_custom_data("my_mod", "greeting").await);
++        holder.set_string("my_mod", "greeting", "hello world");
++        assert!(holder.has_custom_data("my_mod", "greeting"));
+         assert_eq!(
+-            holder.get_string("my_mod", "greeting").await,
++            holder.get_string("my_mod", "greeting"),
+             Some("hello world".to_string())
+         );
+ 
+         // Int
+-        holder.set_int("my_mod", "score", 9001).await;
+-        assert_eq!(holder.get_int("my_mod", "score").await, Some(9001));
++        holder.set_int("my_mod", "score", 9001);
++        assert_eq!(holder.get_int("my_mod", "score"), Some(9001));
+ 
+         // Long
+-        holder.set_long("my_mod", "large_id", 123_456_789_012).await;
+-        assert_eq!(
+-            holder.get_long("my_mod", "large_id").await,
+-            Some(123_456_789_012)
+-        );
++        holder.set_long("my_mod", "large_id", 123_456_789_012);
++        assert_eq!(holder.get_long("my_mod", "large_id"), Some(123_456_789_012));
+ 
+         // Bool
+-        holder.set_bool("my_mod", "is_admin", true).await;
+-        assert_eq!(holder.get_bool("my_mod", "is_admin").await, Some(true));
++        holder.set_bool("my_mod", "is_admin", true);
++        assert_eq!(holder.get_bool("my_mod", "is_admin"), Some(true));
+ 
+         // Float & Double
+-        holder.set_float("my_mod", "multiplier", 1.5).await;
+-        assert_eq!(holder.get_float("my_mod", "multiplier").await, Some(1.5));
++        holder.set_float("my_mod", "multiplier", 1.5);
++        assert_eq!(holder.get_float("my_mod", "multiplier"), Some(1.5));
+ 
+-        holder
+-            .set_double("my_mod", "precise", std::f64::consts::PI)
+-            .await;
++        holder.set_double("my_mod", "precise", std::f64::consts::PI);
+         assert_eq!(
+-            holder.get_double("my_mod", "precise").await,
++            holder.get_double("my_mod", "precise"),
+             Some(std::f64::consts::PI)
+         );
+ 
+         // Byte array
+-        holder
+-            .set_byte_array("my_mod", "raw_bytes", vec![1, 2, 3, 4])
+-            .await;
++        holder.set_byte_array("my_mod", "raw_bytes", vec![1, 2, 3, 4]);
+         assert_eq!(
+-            holder.get_byte_array("my_mod", "raw_bytes").await,
++            holder.get_byte_array("my_mod", "raw_bytes"),
+             Some(vec![1, 2, 3, 4])
+         );
+ 
+         // Remove
+-        holder.remove_custom_data("my_mod", "greeting").await;
+-        assert!(!holder.has_custom_data("my_mod", "greeting").await);
+-        assert_eq!(holder.get_string("my_mod", "greeting").await, None);
++        holder.remove_custom_data("my_mod", "greeting");
++        assert!(!holder.has_custom_data("my_mod", "greeting"));
++        assert_eq!(holder.get_string("my_mod", "greeting"), None);
+     }
+ }
+diff --git a/crates/pumpkin-plugin-api/src/recipe.rs b/crates/pumpkin-plugin-api/src/recipe.rs
+index c1787e2bf..fdee87bb6 100644
+--- a/crates/pumpkin-plugin-api/src/recipe.rs
++++ b/crates/pumpkin-plugin-api/src/recipe.rs
+@@ -15,7 +15,7 @@
+ //!     ItemStack, Server,
+ //! };
+ //!
+-//! async fn register_recipes(server: &Server) {
++//! fn register_recipes(server: &Server) {
+ //!     let manager = server.get_recipe_manager();
+ //!
+ //!     manager.register(
+@@ -30,7 +30,7 @@
+ //!             .category(RecipeCategory::Equipment)
+ //!             .group("swords")
+ //!             .show_notification(true)
+-//!     ).await.expect("failed to register shaped recipe");
++//!     ).expect("failed to register shaped recipe");
+ //! }
+ //! ```
+ //!
+@@ -41,14 +41,14 @@
+ //!     ItemStack, Server,
+ //! };
+ //!
+-//! async fn register_recipes(server: &Server) {
++//! fn register_recipes(server: &Server) {
+ //!     let manager = server.get_recipe_manager();
+ //!
+ //!     manager.register(
+ //!         ShapelessRecipeBuilder::new("my_plugin:flint_from_gravel", ItemStack::new("minecraft:flint", 1))
+ //!             .ingredient_count("minecraft:gravel", 3)
+ //!             .category(RecipeCategory::Misc)
+-//!     ).await.expect("failed to register shapeless recipe");
++//!     ).expect("failed to register shapeless recipe");
+ //! }
+ //! ```
+ //!
+@@ -59,7 +59,7 @@
+ //!     ItemStack, Server,
+ //! };
+ //!
+-//! async fn register_recipes(server: &Server) {
++//! fn register_recipes(server: &Server) {
+ //!     let manager = server.get_recipe_manager();
+ //!
+ //!     manager.register(
+@@ -71,7 +71,7 @@
+ //!         .cooking_time(100)
+ //!         .experience(0.7)
+ //!         .category(RecipeCategory::Misc)
+-//!     ).await.expect("failed to register smelting recipe");
++//!     ).expect("failed to register smelting recipe");
+ //! }
+ //! ```
+ 
+@@ -447,26 +447,26 @@ impl ShapedRecipeBuilder {
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register(self, manager: &RecipeManager) -> Result<(), RecipeError> {
+-        manager.register(self).await
++    pub fn register(self, manager: &RecipeManager) -> Result<(), RecipeError> {
++        manager.register(self)
+     }
+ 
+     /// Registers this shaped recipe with the server.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_to_server(self, server: &Server) -> Result<(), RecipeError> {
++    pub fn register_to_server(self, server: &Server) -> Result<(), RecipeError> {
+         let manager = server.get_recipe_manager();
+-        self.register(&manager).await
++        self.register(&manager)
+     }
+ 
+     /// Registers this shaped recipe with the plugin context.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_to_context(self, context: &Context) -> Result<(), RecipeError> {
++    pub fn register_to_context(self, context: &Context) -> Result<(), RecipeError> {
+         let manager = context.get_recipe_manager();
+-        self.register(&manager).await
++        self.register(&manager)
+     }
+ }
+ 
+@@ -601,26 +601,26 @@ impl ShapelessRecipeBuilder {
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register(self, manager: &RecipeManager) -> Result<(), RecipeError> {
+-        manager.register(self).await
++    pub fn register(self, manager: &RecipeManager) -> Result<(), RecipeError> {
++        manager.register(self)
+     }
+ 
+     /// Registers this shapeless recipe with the server.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_to_server(self, server: &Server) -> Result<(), RecipeError> {
++    pub fn register_to_server(self, server: &Server) -> Result<(), RecipeError> {
+         let manager = server.get_recipe_manager();
+-        self.register(&manager).await
++        self.register(&manager)
+     }
+ 
+     /// Registers this shapeless recipe with the plugin context.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_to_context(self, context: &Context) -> Result<(), RecipeError> {
++    pub fn register_to_context(self, context: &Context) -> Result<(), RecipeError> {
+         let manager = context.get_recipe_manager();
+-        self.register(&manager).await
++        self.register(&manager)
+     }
+ }
+ 
+@@ -791,26 +791,26 @@ impl CookingRecipeBuilder {
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register(self, manager: &RecipeManager) -> Result<(), RecipeError> {
+-        manager.register(self).await
++    pub fn register(self, manager: &RecipeManager) -> Result<(), RecipeError> {
++        manager.register(self)
+     }
+ 
+     /// Registers this cooking recipe with the server.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_to_server(self, server: &Server) -> Result<(), RecipeError> {
++    pub fn register_to_server(self, server: &Server) -> Result<(), RecipeError> {
+         let manager = server.get_recipe_manager();
+-        self.register(&manager).await
++        self.register(&manager)
+     }
+ 
+     /// Registers this cooking recipe with the plugin context.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_to_context(self, context: &Context) -> Result<(), RecipeError> {
++    pub fn register_to_context(self, context: &Context) -> Result<(), RecipeError> {
+         let manager = context.get_recipe_manager();
+-        self.register(&manager).await
++        self.register(&manager)
+     }
+ }
+ 
+@@ -820,29 +820,29 @@ pub trait RegistrableRecipe {
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation or registration fails.
+-    async fn register(self, manager: &RecipeManager) -> Result<(), RecipeError>;
++    fn register(self, manager: &RecipeManager) -> Result<(), RecipeError>;
+ }
+ 
+ impl RegistrableRecipe for ShapedRecipeBuilder {
+-    async fn register(self, manager: &RecipeManager) -> Result<(), RecipeError> {
++    fn register(self, manager: &RecipeManager) -> Result<(), RecipeError> {
+         let (id, recipe) = self.build()?;
+-        manager.register_shaped(id, recipe).await;
++        manager.register_shaped(&id, recipe);
+         Ok(())
+     }
+ }
+ 
+ impl RegistrableRecipe for ShapelessRecipeBuilder {
+-    async fn register(self, manager: &RecipeManager) -> Result<(), RecipeError> {
++    fn register(self, manager: &RecipeManager) -> Result<(), RecipeError> {
+         let (id, recipe) = self.build()?;
+-        manager.register_shapeless(id, recipe).await;
++        manager.register_shapeless(&id, recipe);
+         Ok(())
+     }
+ }
+ 
+ impl RegistrableRecipe for CookingRecipeBuilder {
+-    async fn register(self, manager: &RecipeManager) -> Result<(), RecipeError> {
++    fn register(self, manager: &RecipeManager) -> Result<(), RecipeError> {
+         let (id, cooking_type, recipe) = self.build()?;
+-        manager.register_cooking(id, cooking_type, recipe).await;
++        manager.register_cooking(&id, cooking_type, recipe);
+         Ok(())
+     }
+ }
+@@ -860,41 +860,38 @@ impl Context {
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_recipe(&self, recipe: impl RegistrableRecipe) -> Result<(), RecipeError> {
+-        self.get_recipe_manager().register(recipe).await
++    pub fn register_recipe(&self, recipe: impl RegistrableRecipe) -> Result<(), RecipeError> {
++        self.get_recipe_manager().register(recipe)
+     }
+ 
+     /// Registers a shaped crafting recipe.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_shaped_recipe(
+-        &self,
+-        builder: ShapedRecipeBuilder,
+-    ) -> Result<(), RecipeError> {
+-        self.register_recipe(builder).await
++    pub fn register_shaped_recipe(&self, builder: ShapedRecipeBuilder) -> Result<(), RecipeError> {
++        self.register_recipe(builder)
+     }
+ 
+     /// Registers a shapeless crafting recipe.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_shapeless_recipe(
++    pub fn register_shapeless_recipe(
+         &self,
+         builder: ShapelessRecipeBuilder,
+     ) -> Result<(), RecipeError> {
+-        self.register_recipe(builder).await
++        self.register_recipe(builder)
+     }
+ 
+     /// Registers a cooking recipe.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_cooking_recipe(
++    pub fn register_cooking_recipe(
+         &self,
+         builder: CookingRecipeBuilder,
+     ) -> Result<(), RecipeError> {
+-        self.register_recipe(builder).await
++        self.register_recipe(builder)
+     }
+ }
+ 
+@@ -905,41 +902,38 @@ impl Server {
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_recipe(&self, recipe: impl RegistrableRecipe) -> Result<(), RecipeError> {
+-        self.get_recipe_manager().register(recipe).await
++    pub fn register_recipe(&self, recipe: impl RegistrableRecipe) -> Result<(), RecipeError> {
++        self.get_recipe_manager().register(recipe)
+     }
+ 
+     /// Registers a shaped crafting recipe.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_shaped_recipe(
+-        &self,
+-        builder: ShapedRecipeBuilder,
+-    ) -> Result<(), RecipeError> {
+-        self.register_recipe(builder).await
++    pub fn register_shaped_recipe(&self, builder: ShapedRecipeBuilder) -> Result<(), RecipeError> {
++        self.register_recipe(builder)
+     }
+ 
+     /// Registers a shapeless crafting recipe.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_shapeless_recipe(
++    pub fn register_shapeless_recipe(
+         &self,
+         builder: ShapelessRecipeBuilder,
+     ) -> Result<(), RecipeError> {
+-        self.register_recipe(builder).await
++        self.register_recipe(builder)
+     }
+ 
+     /// Registers a cooking recipe.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_cooking_recipe(
++    pub fn register_cooking_recipe(
+         &self,
+         builder: CookingRecipeBuilder,
+     ) -> Result<(), RecipeError> {
+-        self.register_recipe(builder).await
++        self.register_recipe(builder)
+     }
+ }
+ 
+@@ -955,46 +949,43 @@ impl RecipeManager {
+     ///         .pattern([" D ", " D ", " S "])
+     ///         .key('D', "diamond")
+     ///         .key('S', "stick")
+-    /// ).await?;
++    /// )?;
+     /// ```
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if recipe validation fails.
+-    pub async fn register(&self, recipe: impl RegistrableRecipe) -> Result<(), RecipeError> {
+-        recipe.register(self).await
++    pub fn register(&self, recipe: impl RegistrableRecipe) -> Result<(), RecipeError> {
++        recipe.register(self)
+     }
+ 
+     /// Registers a shaped crafting recipe from a builder.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_shaped_recipe(
+-        &self,
+-        builder: ShapedRecipeBuilder,
+-    ) -> Result<(), RecipeError> {
+-        self.register(builder).await
++    pub fn register_shaped_recipe(&self, builder: ShapedRecipeBuilder) -> Result<(), RecipeError> {
++        self.register(builder)
+     }
+ 
+     /// Registers a shapeless crafting recipe from a builder.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_shapeless_recipe(
++    pub fn register_shapeless_recipe(
+         &self,
+         builder: ShapelessRecipeBuilder,
+     ) -> Result<(), RecipeError> {
+-        self.register(builder).await
++        self.register(builder)
+     }
+ 
+     /// Registers a cooking recipe from a builder.
+     ///
+     /// # Errors
+     /// Returns [`RecipeError`] if validation fails.
+-    pub async fn register_cooking_recipe(
++    pub fn register_cooking_recipe(
+         &self,
+         builder: CookingRecipeBuilder,
+     ) -> Result<(), RecipeError> {
+-        self.register(builder).await
++        self.register(builder)
+     }
+ }
+ 
+diff --git a/crates/pumpkin-plugin-api/tests/fixture/component.rs b/crates/pumpkin-plugin-api/tests/fixture/component.rs
+index f63214360..293c25051 100644
+--- a/crates/pumpkin-plugin-api/tests/fixture/component.rs
++++ b/crates/pumpkin-plugin-api/tests/fixture/component.rs
+@@ -32,8 +32,7 @@ impl EventHandler<PlayerChatEvent> for ChatGuard {
+         let Ok(mut chat) = event.get() else {
+             return;
+         };
+-        // has_permission is an async import, so the handler suspends here
+-        if !chat.player.has_permission("fixture.chat".to_string()).await {
++        if !chat.player.has_permission("fixture.chat") {
+             chat.cancelled = true;
+             let _ = event.set(chat);
+         }
+@@ -49,9 +48,7 @@ impl CommandHandler for Ping {
+         _server: Server,
+         _args: ConsumedArgs,
+     ) -> Result<i32, CommandError> {
+-        Ok(i32::from(
+-            sender.has_permission("fixture.ping".to_string()).await,
+-        ))
++        Ok(i32::from(sender.has_permission("fixture.ping")))
+     }
+ }
+ 
+@@ -130,30 +127,22 @@ impl Plugin for Fixture {
+         );
+         let ping = Command::new(&["ping".to_string()], "replies when allowed").execute(Ping);
+         let node = CommandNode::literal("complete").suggest(Suggest);
+-        context
+-            .register_command(ping.then(node), "fixture.ping".to_string())
+-            .await;
++        context.register_command(ping.then(node), "fixture.ping");
+         let player = context
+             .get_server()
+             .get_player_by_name("fixture")
+             .ok_or("missing fixture player")?;
+         assert_eq!(player.get_cooldown_ticks("diamond"), Some(12));
+-        player
+-            .set_all_ender_chest_items([Some(ItemStack::new("minecraft:diamond", 2))])
+-            .await;
+-        player.set_all_ender_chest_items([]).await;
+-        player
+-            .set_all_ender_chest_items(std::iter::repeat_with(|| None).take(30))
+-            .await;
++        player.set_all_ender_chest_items([Some(ItemStack::new("minecraft:diamond", 2))]);
++        player.set_all_ender_chest_items([]);
++        player.set_all_ender_chest_items(std::iter::repeat_with(|| None).take(30));
+         ShapedRecipeBuilder::new("fixture:diamond", ItemStack::of("diamond", 2))
+             .pattern(["   ", " D ", " D "])
+             .key('D', "diamond")
+             .register_to_context(&context)
+-            .await
+             .map_err(|error| error.to_string())?;
+         EnchantmentBuilder::new("fixture:test", TextComponent::text("Test"))
+             .register_to_context(&context)
+-            .await
+             .map_err(|error| error.to_string())?;
+         tracing::info!("fixture loaded");
+         register_ai_goal(NotDisplay);
+@@ -202,14 +191,14 @@ impl Plugin for Fixture {
+                 recipe::{Ingredient, ShapedRecipeBuilder},
+             };
+             let item = ItemStack::of("diamond", 2);
+-            assert!(item.matches_item("diamond").await);
++            assert!(item.matches_item("diamond"));
+             assert_eq!("diamond".into_item_key(), "minecraft:diamond");
+             assert_eq!("custom:item".into_item_key(), "custom:item");
+             assert_eq!("stone".into_block_key(), "minecraft:stone");
+             assert_eq!("custom:block".into_block_key(), "custom:block");
+-            item.set_string("fixture", "owner", "guest").await;
++            item.set_string("fixture", "owner", "guest");
+             assert_eq!(
+-                item.get_string("fixture", "owner").await.as_deref(),
++                item.get_string("fixture", "owner").as_deref(),
+                 Some("guest")
+             );
+             assert!(
