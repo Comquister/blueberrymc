@@ -1,0 +1,3433 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 14:02:14 -0300
+Subject: [PATCH 04/14] desempenho: chunks e mundo
+
+- perf(world): speed up TNT chain reactions
+- perf(chunk): size the block map once when resuming a chunk
+- perf(net): reuse the chunk packet buffers on each thread
+- perf(world): take unloading entities out of the list one unload at a time
+- perf(chunk): bound the scheduler's re-sorting and dependency cleanup
+- perf(poi): walk the sections that hold points of interest when looking for a village
+- perf(world): spawn mobs and gather random ticks on several threads
+- perf(chunks): generation pool uses all cores (2..32), 8 chunk read tasks
+- perf(chunks): parallel region reads, concurrent chunk load processing, and off-thread structure bounds warm-up
+- perf(chunk): 4-bit nibble block palettes and LZ4 in-RAM cold chunk compression
+- perf(world): stamp upgraded pump folders to skip redundant startup scans
+- perf(worldgen): a noise block provider builds its noise once
+---
+ crates/pumpkin-core/src/entity/tnt.rs         |  27 +-
+ crates/pumpkin-core/src/net/chunk_sender.rs   |  69 ++-
+ .../src/net/java/chunk_data/level_chunk.rs    |  11 +-
+ .../src/net/java/chunk_data/light.rs          |  40 +-
+ .../src/net/java/chunk_data/util.rs           |   4 +-
+ .../src/world/entities/entity_index.rs        | 295 ++++++---
+ .../src/world/entities/entity_islands.rs      |  10 +-
+ crates/pumpkin-core/src/world/mod.rs          | 232 +++++--
+ .../src/world/spawner/natural_spawner.rs      |  61 ++
+ crates/pumpkin-wasm-host/src/events/world.rs  |   3 +
+ crates/pumpkin-world/src/chunk/format/mod.rs  |  93 ++-
+ .../pumpkin-world/src/chunk/io/converter.rs   |  48 +-
+ .../src/chunk/io/file_manager.rs              |  12 +-
+ crates/pumpkin-world/src/chunk/lz4_ram.rs     |  74 +++
+ crates/pumpkin-world/src/chunk/mod.rs         |  73 +++
+ crates/pumpkin-world/src/chunk/palette.rs     | 585 +++++++++++++++++-
+ .../src/chunk_system/chunk_state.rs           |   2 +
+ .../src/chunk_system/schedule.rs              |  64 +-
+ .../src/chunk_system/worker_logic.rs          |  34 +-
+ .../src/generation/block_state_provider.rs    |  81 ++-
+ .../src/generation/proto_chunk.rs             |  12 +
+ crates/pumpkin-world/src/level.rs             | 212 +++++--
+ crates/pumpkin-world/src/poi/mod.rs           |  90 ++-
+ 23 files changed, 1757 insertions(+), 375 deletions(-)
+ create mode 100644 crates/pumpkin-world/src/chunk/lz4_ram.rs
+
+diff --git a/crates/pumpkin-core/src/entity/tnt.rs b/crates/pumpkin-core/src/entity/tnt.rs
+index 83ef1a2d5..8f40c5037 100644
+--- a/crates/pumpkin-core/src/entity/tnt.rs
++++ b/crates/pumpkin-core/src/entity/tnt.rs
+@@ -144,19 +144,22 @@ impl EntityBase for TNTEntity {
+         );
+ 
+         if fuse == 0 {
+-            entity.remove();
+             let world = entity.world.load_full();
+-            if world.level_info.load().game_rules.tnt_explodes {
+-                // Vanilla `PrimedTnt.explode`: `getY(0.0625)`.
+-                let pos = entity.pos.load();
+-                let y = f64::from(entity.entity_type.dimension[1]).mul_add(0.0625, pos.y);
+-                world.explode_from(
+-                    caller,
+-                    Vector3::new(pos.x, y, pos.z),
+-                    self.power.load(),
+-                    crate::world::ExplosionInteraction::Tnt,
+-                );
+-            }
++            // The removal and the TNT this sets off land in the entity list as one change.
++            world.batch_entity_changes(|| {
++                entity.remove();
++                if world.level_info.load().game_rules.tnt_explodes {
++                    // Vanilla `PrimedTnt.explode`: `getY(0.0625)`.
++                    let pos = entity.pos.load();
++                    let y = f64::from(entity.entity_type.dimension[1]).mul_add(0.0625, pos.y);
++                    world.explode_from(
++                        caller,
++                        Vector3::new(pos.x, y, pos.z),
++                        self.power.load(),
++                        crate::world::ExplosionInteraction::Tnt,
++                    );
++                }
++            });
+         } else {
+             entity.update_fluid_state(caller);
+         }
+diff --git a/crates/pumpkin-core/src/net/chunk_sender.rs b/crates/pumpkin-core/src/net/chunk_sender.rs
+index 357856582..be814b6c9 100644
+--- a/crates/pumpkin-core/src/net/chunk_sender.rs
++++ b/crates/pumpkin-core/src/net/chunk_sender.rs
+@@ -2,6 +2,7 @@ use bytes::Bytes;
+ use dashmap::DashMap;
+ use rayon::prelude::*;
+ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
++use std::cell::RefCell;
+ use std::collections::VecDeque;
+ use std::num::NonZero;
+ use std::sync::{Arc, Weak};
+@@ -12,6 +13,7 @@ use pumpkin_protocol::java::client::play::CUnloadChunk;
+ use pumpkin_util::math::vector2::Vector2;
+ use pumpkin_util::version::JavaMinecraftVersion;
+ use pumpkin_world::biome::cached_chunk_resolver::CachedChunkBiomeResolver;
++use pumpkin_world::chunk::palette::SectionBiomePalette;
+ use pumpkin_world::chunk::ChunkData;
+ use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
+ use pumpkin_world::level::{Level, SyncChunk};
+@@ -140,6 +142,29 @@ impl EncodedChunk {
+     }
+ }
+ 
++thread_local! {
++    /// Chunk packets are built here and copied out once, at their exact size: a new buffer per
++    /// chunk grows several times, and chunks are encoded on every pool thread at once.
++    static PACKET_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
++}
++
++/// The chunk data packet (id and body) of `chunk`.
++fn encode_payload(
++    chunk: &ChunkData,
++    biomes: &[SectionBiomePalette],
++    has_skylight: bool,
++) -> Option<Bytes> {
++    PACKET_SCRATCH.with_borrow_mut(|buf| {
++        buf.clear();
++        buf.write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
++            .ok()?;
++        CChunkData::new(chunk, biomes, has_skylight)
++            .write_packet_data(&mut *buf, &CURRENT_MC_VERSION)
++            .ok()?;
++        Some(Bytes::copy_from_slice(buf))
++    })
++}
++
+ /// A committed Bedrock dispatch whose packet is still being encoded.
+ #[derive(Debug)]
+ struct AwaitingDelivery {
+@@ -525,19 +550,15 @@ impl ChunkSender {
+                 }
+ 
+                 let chunk = &candidate.chunk;
+-                let mut chunk_buf = Vec::with_capacity(32 * 1024);
+                 let biomes = CachedChunkBiomeResolver::new(
+                     chunk,
+                     &batch.loaded_chunks,
+                     batch.biome_zoom_seed,
+                 )
+                 .fill_sections();
+-                let packet = CChunkData::new(chunk, &biomes, batch.has_skylight);
+-                JavaClient::write_packet(&packet, &mut chunk_buf).ok()?;
+-
+                 Some(EncodedChunk {
+                     position: pos,
+-                    payload: Bytes::from(chunk_buf),
++                    payload: encode_payload(chunk, &biomes, batch.has_skylight)?,
+                     chunk_ref: Arc::downgrade(chunk),
+                 })
+             })
+@@ -569,19 +590,15 @@ impl ChunkSender {
+                 }
+ 
+                 let chunk = &candidate.chunk;
+-                let mut chunk_buf = Vec::with_capacity(32 * 1024);
+                 let biomes = CachedChunkBiomeResolver::new(
+                     chunk,
+                     &batch.loaded_chunks,
+                     batch.biome_zoom_seed,
+                 )
+                 .fill_sections();
+-                let packet = CChunkData::new(chunk, &biomes, batch.has_skylight);
+-                JavaClient::write_packet(&packet, &mut chunk_buf).ok()?;
+-
+                 let encoded = EncodedChunk {
+                     position: pos,
+-                    payload: Bytes::from(chunk_buf),
++                    payload: encode_payload(chunk, &biomes, batch.has_skylight)?,
+                     chunk_ref: Arc::downgrade(chunk),
+                 };
+                 cache.insert(pos, encoded.clone());
+@@ -770,6 +787,38 @@ impl Default for ChunkSender {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use pumpkin_data::Block;
++
++    fn test_biomes(chunk: &ChunkData) -> Box<[SectionBiomePalette]> {
++        CachedChunkBiomeResolver::new(chunk, &DashMap::default(), 0).fill_sections()
++    }
++
++    #[test]
++    fn reused_encode_buffers_carry_nothing_over_to_the_next_chunk() {
++        let large = ChunkData::empty_sync(0, 0);
++        for x in 0..16 {
++            for z in 0..16 {
++                large.set_block_absolute_y(x, 10, z, Block::STONE.default_state.id);
++            }
++        }
++        let small = ChunkData::empty_sync(1, 0);
++        // A new thread has new scratch buffers.
++        let fresh = |chunk: &Arc<ChunkData>| {
++            let chunk = chunk.clone();
++            std::thread::spawn(move || encode_payload(&chunk, &test_biomes(&chunk), true))
++                .join()
++                .unwrap()
++                .unwrap()
++        };
++
++        for chunk in [&large, &small, &large] {
++            assert_eq!(
++                encode_payload(chunk, &test_biomes(chunk), true).unwrap(),
++                fresh(chunk)
++            );
++        }
++        assert!(fresh(&large).len() > fresh(&small).len());
++    }
+ 
+     #[test]
+     fn bedrock_batch_moves_pending_chunks_to_sent() {
+diff --git a/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs b/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs
+index 37221ad0c..fa2cff108 100644
+--- a/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs
++++ b/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs
+@@ -15,8 +15,15 @@ use pumpkin_world::chunk::ChunkData;
+ use pumpkin_world::chunk::palette::{
+     BlockPalette, NetworkPalette, NetworkSerialization, SectionBiomePalette,
+ };
++use std::cell::RefCell;
+ use std::io::Write;
+ 
++thread_local! {
++    /// Section data is length prefixed, so it is built aside first; kept per thread so that every
++    /// chunk does not grow a buffer from empty.
++    static SECTION_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
++}
++
+ /// Sent by the server to provide the client with the full data for a chunk.
+ ///
+ /// This includes heightmaps, the actual block and biome data (organized into sections),
+@@ -82,7 +89,8 @@ impl ClientPacket for CChunkData<'_> {
+         // Snapshot NBT separately so the section and pending-entity locks never overlap.
+         let mut entities_buf = Vec::new();
+         let trials = self.write_block_entities(&mut entities_buf, *version)?;
+-        let mut sections_buf = Vec::new();
++        let mut sections_buf = SECTION_SCRATCH.take();
++        sections_buf.clear();
+         {
+             let block_sections =
+                 chunk.section.block_sections.read().map_err(|_| {
+@@ -120,6 +128,7 @@ impl ClientPacket for CChunkData<'_> {
+             ))
+         })?)?;
+         write.write_slice(&sections_buf)?;
++        SECTION_SCRATCH.set(sections_buf);
+ 
+         write.write_slice(&entities_buf)?;
+ 
+diff --git a/crates/pumpkin-core/src/net/java/chunk_data/light.rs b/crates/pumpkin-core/src/net/java/chunk_data/light.rs
+index 80d2b51e4..42d7c1a3a 100644
+--- a/crates/pumpkin-core/src/net/java/chunk_data/light.rs
++++ b/crates/pumpkin-core/src/net/java/chunk_data/light.rs
+@@ -4,7 +4,8 @@ use pumpkin_protocol::java::client::play::{CLightUpdate, LightData};
+ use pumpkin_protocol::ser::WritingError;
+ use pumpkin_util::version::JavaMinecraftVersion;
+ use pumpkin_world::chunk::format::LightContainer;
+-use pumpkin_world::chunk::{ChunkData, ChunkLight};
++use pumpkin_world::chunk::ChunkData;
++use std::borrow::Cow;
+ use std::io::Write;
+ 
+ pub trait ChunkLightExt {
+@@ -32,7 +33,17 @@ pub fn light_data_from_chunk(
+         .light_engine
+         .lock()
+         .map_err(|_| WritingError::Message("light_engine lock poisoned".into()))?;
+-    Ok(light_data(&light, has_skylight))
++    let sky = sky_light_masks(&light.sky_light, has_skylight);
++    let block = block_light_masks(&light.block_light);
++    Ok(LightData {
++        trust_edges: true,
++        sky_light_mask: sky.mask,
++        block_light_mask: block.mask,
++        empty_sky_light_mask: sky.empty_mask,
++        empty_block_light_mask: block.empty_mask,
++        sky_light_arrays: sky.arrays.into_iter().map(Cow::into_owned).collect(),
++        block_light_arrays: block.arrays.into_iter().map(Cow::into_owned).collect(),
++    })
+ }
+ 
+ /// Chunk packets can write the light arrays directly while the light engine is locked.
+@@ -46,11 +57,6 @@ pub(super) fn write_chunk_light(
+         .light_engine
+         .lock()
+         .map_err(|_| WritingError::Message("light_engine lock poisoned".into()))?;
+-    light_data::<&[u8]>(&light, has_skylight).write(write, &version)
+-}
+-
+-// Standalone updates own their arrays. Chunk packets borrow them for the duration of the write.
+-fn light_data<'a, A: From<&'a [u8]>>(light: &'a ChunkLight, has_skylight: bool) -> LightData<A> {
+     let sky = sky_light_masks(&light.sky_light, has_skylight);
+     let block = block_light_masks(&light.block_light);
+     LightData {
+@@ -59,9 +65,10 @@ fn light_data<'a, A: From<&'a [u8]>>(light: &'a ChunkLight, has_skylight: bool)
+         block_light_mask: block.mask,
+         empty_sky_light_mask: sky.empty_mask,
+         empty_block_light_mask: block.empty_mask,
+-        sky_light_arrays: sky.arrays.into_iter().map(A::from).collect(),
+-        block_light_arrays: block.arrays.into_iter().map(A::from).collect(),
++        sky_light_arrays: sky.arrays,
++        block_light_arrays: block.arrays,
+     }
++    .write(write, &version)
+ }
+ 
+ /// One light layer as the packet carries it. Bit 0 is the section below the world, bit `n + 1`
+@@ -70,11 +77,11 @@ fn light_data<'a, A: From<&'a [u8]>>(light: &'a ChunkLight, has_skylight: bool)
+ struct LayerMasks<'a> {
+     mask: BitSet,
+     empty_mask: BitSet,
+-    arrays: Vec<&'a [u8]>,
++    arrays: Vec<Cow<'a, [u8]>>,
+ }
+ 
+ impl<'a> LayerMasks<'a> {
+-    fn data(&mut self, bit: usize, data: &'a [u8]) {
++    fn data(&mut self, bit: usize, data: Cow<'a, [u8]>) {
+         self.mask.set_bit(bit, true);
+         self.arrays.push(data);
+     }
+@@ -88,9 +95,14 @@ impl<'a> LayerMasks<'a> {
+     /// section needs a real array.
+     fn section(&mut self, bit: usize, container: &'a LightContainer) {
+         match container {
+-            LightContainer::Full(data) => self.data(bit, data),
++            LightContainer::Full(data) => self.data(bit, Cow::Borrowed(data)),
++            LightContainer::Compressed(_) => {
++                if let Some(bytes) = container.uncompressed_bytes() {
++                    self.data(bit, bytes);
++                }
++            }
+             LightContainer::Empty(0) => self.empty(bit),
+-            LightContainer::Empty(level) => self.data(bit, filled_array(*level)),
++            LightContainer::Empty(level) => self.data(bit, Cow::Borrowed(filled_array(*level))),
+         }
+     }
+ }
+@@ -134,7 +146,7 @@ fn sky_light_masks(sky: &[LightContainer], has_skylight: bool) -> LayerMasks<'_>
+     // The first open section. Never the one above the world: the client creates that one at 15
+     // itself, and an all-dark column (`lighting = "dark"`) must not get a lit layer there.
+     if top + 1 < sky.len() {
+-        out.data(top + 2, filled_array(15));
++        out.data(top + 2, Cow::Borrowed(filled_array(15)));
+     }
+     out
+ }
+diff --git a/crates/pumpkin-core/src/net/java/chunk_data/util.rs b/crates/pumpkin-core/src/net/java/chunk_data/util.rs
+index e1d7a6a43..5406dcdae 100644
+--- a/crates/pumpkin-core/src/net/java/chunk_data/util.rs
++++ b/crates/pumpkin-core/src/net/java/chunk_data/util.rs
+@@ -17,10 +17,10 @@ pub fn write_compound_nbt(
+ #[must_use]
+ pub fn get_light_bytes(container: Option<&LightContainer>, default_val: u8) -> [u8; 2048] {
+     let mut buf = [default_val << 4 | default_val; 2048];
+-    if let Some(LightContainer::Full(data)) = container
++    if let Some(data) = container.and_then(LightContainer::uncompressed_bytes)
+         && data.len() == 2048
+     {
+-        buf.copy_from_slice(data);
++        buf.copy_from_slice(&data);
+     }
+     buf
+ }
+diff --git a/crates/pumpkin-core/src/world/entities/entity_index.rs b/crates/pumpkin-core/src/world/entities/entity_index.rs
+index 78490b515..7b5188986 100644
+--- a/crates/pumpkin-core/src/world/entities/entity_index.rs
++++ b/crates/pumpkin-core/src/world/entities/entity_index.rs
+@@ -62,21 +62,34 @@ impl CellRange {
+     }
+ }
+ 
++/// One indexed entity.
++struct Entry {
++    range: Option<CellRange>,
++    /// Copy of the entity's bounds, so exact tests skip the entity itself.
++    bounds: AtomicCell<BoundingBox>,
++    entity_type: &'static EntityType,
++}
++
++/// Entities are filed under keys that grow in registry order and never change, so removing one
++/// entity doesn't renumber the others; a key's registry slot is its position in `order`.
+ #[derive(Default)]
+ struct Index {
+     registry: Weak<Registry>,
+-    slots: FxHashMap<i32, usize>,
+-    uuids: FxHashMap<Uuid, usize>,
+-    ranges: Vec<Option<CellRange>>,
+-    /// Copy of each entity's bounds, so exact tests skip the entity itself.
+-    bounds: Vec<AtomicCell<BoundingBox>>,
+-    types: Vec<&'static EntityType>,
++    /// Keys in registry order, ascending.
++    order: Vec<u32>,
++    next_key: u32,
++    entries: FxHashMap<u32, Entry>,
++    ids: FxHashMap<i32, u32>,
++    uuids: FxHashMap<Uuid, u32>,
+     /// Mobs with game event listeners, in list order.
+-    listeners: Vec<usize>,
+-    // Parts can extend beyond the parent box. Keep them out of ticking and saving.
+-    parts: Vec<Weak<dyn EntityBase>>,
+-    cells: FxHashMap<Cell, Vec<usize>>,
+-    oversized: Vec<usize>,
++    listeners: Vec<u32>,
++    cells: FxHashMap<Cell, Vec<u32>>,
++    oversized: Vec<u32>,
++    /// Parts of multipart mobs with their parent's key. They can extend beyond the parent box.
++    /// Keep them out of ticking and saving.
++    parts: Vec<(u32, Weak<dyn EntityBase>)>,
++    /// Whether two indexed entities share a UUID, which `uuids` can't represent.
++    duplicate_uuids: bool,
+ }
+ 
+ impl Index {
+@@ -85,120 +98,184 @@ impl Index {
+     }
+ 
+     fn rebuild(&mut self, registry: &Arc<Registry>) {
+-        self.slots.clear();
++        self.order.clear();
++        self.next_key = 0;
++        self.entries.clear();
++        self.ids.clear();
+         self.uuids.clear();
+-        self.ranges.clear();
+         self.cells.clear();
+         self.oversized.clear();
+-        self.types.clear();
+-        self.bounds.clear();
+         self.listeners.clear();
+         self.parts.clear();
+-        for (slot, registered) in registry.iter().enumerate() {
+-            let entity = registered.get_entity();
+-            self.slots.insert(entity.entity_id, slot);
+-            // The first in list order wins, like a linear search.
+-            self.uuids.entry(entity.entity_uuid).or_insert(slot);
+-            self.types.push(entity.entity_type);
+-            if let Some(mob) = registered.get_mob() {
+-                if has_game_event_listener(mob) {
+-                    self.listeners.push(slot);
+-                }
+-                mob.collect_sub_entities(&mut self.parts);
+-            }
+-            let bounds = entity.bounding_box.load();
+-            self.bounds.push(AtomicCell::new(bounds));
+-            let range = Self::entity_range(&bounds);
+-            self.ranges.push(range);
+-            self.insert(slot, range);
++        self.duplicate_uuids = false;
++        for registered in registry.iter() {
++            self.push(registered);
+         }
+         self.registry = Arc::downgrade(registry);
+     }
+ 
++    fn slot(&self, key: u32) -> Option<usize> {
++        self.order.binary_search(&key).ok()
++    }
++
++    fn slot_of_id(&self, entity_id: i32) -> Option<usize> {
++        self.ids.get(&entity_id).and_then(|&key| self.slot(key))
++    }
++
++    fn slot_of_uuid(&self, uuid: Uuid) -> Option<usize> {
++        self.uuids.get(&uuid).and_then(|&key| self.slot(key))
++    }
++
++    /// Indexes `registered` after every entity already indexed.
++    fn push(&mut self, registered: &Arc<dyn EntityBase>) {
++        let key = self.next_key;
++        let Some(next_key) = key.checked_add(1) else {
++            // Out of keys after billions of spawns: the next query rebuilds from zero.
++            self.registry = Weak::new();
++            return;
++        };
++        self.next_key = next_key;
++        let entity = registered.get_entity();
++        self.order.push(key);
++        self.ids.insert(entity.entity_id, key);
++        // The first in list order wins, like a linear search.
++        match self.uuids.entry(entity.entity_uuid) {
++            std::collections::hash_map::Entry::Occupied(_) => self.duplicate_uuids = true,
++            std::collections::hash_map::Entry::Vacant(entry) => {
++                entry.insert(key);
++            }
++        }
++        if let Some(mob) = registered.get_mob() {
++            if has_game_event_listener(mob) {
++                self.listeners.push(key);
++            }
++            let mut parts = Vec::new();
++            mob.collect_sub_entities(&mut parts);
++            self.parts.extend(parts.into_iter().map(|part| (key, part)));
++        }
++        let bounds = entity.bounding_box.load();
++        let range = Self::entity_range(&bounds);
++        self.entries.insert(
++            key,
++            Entry {
++                range,
++                bounds: AtomicCell::new(bounds),
++                entity_type: entity.entity_type,
++            },
++        );
++        self.insert(key, range);
++    }
++
++    /// Drops the entity at `slot`, which is `removed`.
++    fn remove(&mut self, slot: usize, removed: &dyn EntityBase) {
++        let key = self.order.remove(slot);
++        let entity = removed.get_entity();
++        self.ids.remove(&entity.entity_id);
++        if self.uuids.get(&entity.entity_uuid) == Some(&key) {
++            self.uuids.remove(&entity.entity_uuid);
++        }
++        if let Ok(position) = self.listeners.binary_search(&key) {
++            self.listeners.remove(position);
++        }
++        self.parts.retain(|(parent, _)| *parent != key);
++        if let Some(entry) = self.entries.remove(&key) {
++            self.unfile(key, entry.range);
++        }
++    }
++
+     fn entity_range(area: &BoundingBox) -> Option<CellRange> {
+         CellRange::of(area).filter(|range| range.count() <= MAX_ENTITY_CELLS)
+     }
+ 
+-    fn insert(&mut self, slot: usize, range: Option<CellRange>) {
++    fn insert(&mut self, key: u32, range: Option<CellRange>) {
+         if let Some(range) = range {
+             for cell in range.cells() {
+-                self.cells.entry(cell).or_default().push(slot);
++                self.cells.entry(cell).or_default().push(key);
+             }
+         } else {
+-            self.oversized.push(slot);
++            self.oversized.push(key);
+         }
+     }
+ 
+-    fn update(&mut self, entity_id: i32, area: &BoundingBox) {
+-        let Some(&slot) = self.slots.get(&entity_id) else {
+-            return;
+-        };
+-        self.bounds[slot].store(*area);
+-        let next = Self::entity_range(area);
+-        let previous = self.ranges[slot];
+-        if previous == next {
+-            return;
+-        }
+-        if let Some(previous) = previous {
+-            for cell in previous.cells() {
++    fn unfile(&mut self, key: u32, range: Option<CellRange>) {
++        if let Some(range) = range {
++            for cell in range.cells() {
+                 if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                     self.cells.entry(cell)
+                 {
+-                    entry.get_mut().retain(|member| *member != slot);
++                    entry.get_mut().retain(|member| *member != key);
+                     if entry.get().is_empty() {
+                         entry.remove();
+                     }
+                 }
+             }
+         } else {
+-            self.oversized.retain(|member| *member != slot);
++            self.oversized.retain(|member| *member != key);
+         }
+-        self.ranges[slot] = next;
+-        self.insert(slot, next);
+     }
+ 
+-    fn intersects(&self, slot: usize, area: &BoundingBox) -> bool {
+-        area.intersects(&self.bounds[slot].load())
++    fn update(&mut self, entity_id: i32, area: &BoundingBox) {
++        let Some(&key) = self.ids.get(&entity_id) else {
++            return;
++        };
++        let Some(entry) = self.entries.get_mut(&key) else {
++            return;
++        };
++        entry.bounds.store(*area);
++        let next = Self::entity_range(area);
++        let previous = std::mem::replace(&mut entry.range, next);
++        if previous == next {
++            return;
++        }
++        self.unfile(key, previous);
++        self.insert(key, next);
+     }
+ 
+-    fn intersecting_slots(
+-        &self,
+-        area: &BoundingBox,
+-        matches: impl Fn(&'static EntityType) -> bool,
+-    ) -> Vec<usize> {
+-        let mut slots = self.candidates(area, matches);
+-        slots.retain(|&slot| self.intersects(slot, area));
+-        slots
++    fn intersects(&self, key: u32, area: &BoundingBox) -> bool {
++        self.entries
++            .get(&key)
++            .is_some_and(|entry| area.intersects(&entry.bounds.load()))
+     }
+ 
+-    /// Slots in registry order whose type passes `matches` and whose cells touch `area`.
+-    fn candidates(
++    /// Slots in registry order whose type passes `matches` and whose bounds touch `area`.
++    fn query(
+         &self,
+         area: &BoundingBox,
+         matches: impl Fn(&'static EntityType) -> bool,
+     ) -> Vec<usize> {
+-        let matches = |slot: &usize| matches(self.types[*slot]);
++        let wanted = |key: &u32| {
++            self.entries.get(key).is_some_and(|entry| {
++                matches(entry.entity_type) && area.intersects(&entry.bounds.load())
++            })
++        };
+         let Some(range) = CellRange::of(area) else {
+-            return (0..self.types.len()).filter(matches).collect();
++            return self
++                .order
++                .iter()
++                .enumerate()
++                .filter(|(_, key)| wanted(key))
++                .map(|(slot, _)| slot)
++                .collect();
+         };
+-        let mut slots: Vec<usize> = self.oversized.iter().copied().filter(matches).collect();
++        let mut keys: Vec<u32> = self.oversized.clone();
+         if range.count() <= self.cells.len() as u64 {
+             for cell in range.cells() {
+                 if let Some(members) = self.cells.get(&cell) {
+-                    slots.extend(members.iter().copied().filter(matches));
++                    keys.extend_from_slice(members);
+                 }
+             }
+         } else {
+             for (&cell, members) in &self.cells {
+                 if range.contains(cell) {
+-                    slots.extend(members.iter().copied().filter(matches));
++                    keys.extend_from_slice(members);
+                 }
+             }
+         }
+-        // Keep the registry order, including entities spanning several cells.
+-        slots.sort_unstable();
+-        slots.dedup();
+-        slots
++        // Keys ascend in registry order, including entities spanning several cells.
++        keys.sort_unstable();
++        keys.dedup();
++        keys.retain(|key| wanted(key));
++        keys.into_iter().filter_map(|key| self.slot(key)).collect()
+     }
+ }
+ 
+@@ -390,17 +467,66 @@ impl EntityIndex {
+         query(&index)
+     }
+ 
++    /// Follows the registry from `previous` to `next`, which is `previous` without the entities at
++    /// the ascending `removed` slots and with `pushed` entities appended, so the next query needn't
++    /// rebuild the whole index.
++    pub fn changed(
++        &self,
++        previous: &Arc<Registry>,
++        next: &Arc<Registry>,
++        removed: &[usize],
++        pushed: usize,
++    ) {
++        let mut index = self
++            .inner
++            .write()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        if !index.matches(previous) || previous.len() - removed.len() + pushed != next.len() {
++            return;
++        }
++        // Removing a slot shifts all later ones, so a UUID shared with a kept entity would lose it.
++        if index.duplicate_uuids && !removed.is_empty() {
++            index.rebuild(next);
++            return;
++        }
++        for &slot in removed.iter().rev() {
++            index.remove(slot, previous[slot].as_ref());
++        }
++        for entity in &next[next.len() - pushed..] {
++            index.push(entity);
++        }
++        index.registry = Arc::downgrade(next);
++    }
++
++    /// Slots of every entity with `uuid`, ascending.
++    pub fn slots_of_uuid(&self, registry: &Arc<Registry>, uuid: Uuid) -> Vec<usize> {
++        let found = self.with_index(registry, |index| {
++            (!index.duplicate_uuids).then(|| index.slot_of_uuid(uuid))
++        });
++        found.map_or_else(
++            || {
++                registry
++                    .iter()
++                    .enumerate()
++                    .filter(|(_, entity)| entity.get_entity().entity_uuid == uuid)
++                    .map(|(slot, _)| slot)
++                    .collect()
++            },
++            |slot| slot.into_iter().collect(),
++        )
++    }
++
+     pub fn query(
+         &self,
+         registry: Arc<Registry>,
+         area: BoundingBox,
+     ) -> impl Iterator<Item = Arc<dyn EntityBase>> + use<> {
+         let (slots, parts) = self.with_index(&registry, |index| {
+-            let slots = index.intersecting_slots(&area, |_| true);
++            let slots = index.query(&area, |_| true);
+             let parts: Vec<_> = index
+                 .parts
+                 .iter()
+-                .filter_map(Weak::upgrade)
++                .filter_map(|(_, part)| part.upgrade())
+                 .filter(|part| part.get_entity().bounding_box.load().intersects(&area))
+                 .collect();
+             (slots, parts)
+@@ -420,7 +546,7 @@ impl EntityIndex {
+             index
+                 .parts
+                 .iter()
+-                .filter_map(Weak::upgrade)
++                .filter_map(|(_, part)| part.upgrade())
+                 .find(|part| part.get_entity().entity_id == id)
+         })
+     }
+@@ -432,7 +558,7 @@ impl EntityIndex {
+         area: BoundingBox,
+         matches: F,
+     ) -> impl Iterator<Item = Arc<dyn EntityBase>> + use<F> {
+-        let slots = self.with_index(&registry, |index| index.intersecting_slots(&area, matches));
++        let slots = self.with_index(&registry, |index| index.query(&area, matches));
+         slots.into_iter().map(move |slot| registry[slot].clone())
+     }
+ 
+@@ -460,20 +586,21 @@ impl EntityIndex {
+                 .listeners
+                 .iter()
+                 .copied()
+-                .filter(|&slot| index.intersects(slot, &area))
++                .filter(|&key| index.intersects(key, &area))
++                .filter_map(|key| index.slot(key))
+                 .collect()
+         });
+         slots.into_iter().map(move |slot| registry[slot].clone())
+     }
+ 
+     pub fn by_id(&self, registry: &Arc<Registry>, id: i32) -> Option<Arc<dyn EntityBase>> {
+-        let slot = self.with_index(registry, |index| index.slots.get(&id).copied())?;
++        let slot = self.with_index(registry, |index| index.slot_of_id(id))?;
+         Some(registry[slot].clone())
+     }
+ 
+     /// The first entity with `uuid` in registry order, without a scan.
+     pub fn by_uuid(&self, registry: &Arc<Registry>, uuid: Uuid) -> Option<Arc<dyn EntityBase>> {
+-        let slot = self.with_index(registry, |index| index.uuids.get(&uuid).copied())?;
++        let slot = self.with_index(registry, |index| index.slot_of_uuid(uuid))?;
+         Some(registry[slot].clone())
+     }
+ 
+@@ -497,13 +624,17 @@ impl EntityIndex {
+             .read()
+             .unwrap_or_else(std::sync::PoisonError::into_inner);
+         let next = Index::entity_range(&area);
+-        match index.slots.get(&entity_id) {
++        match index
++            .ids
++            .get(&entity_id)
++            .and_then(|key| index.entries.get(key))
++        {
+             None => {
+                 bounds.store(area);
+                 return;
+             }
+-            Some(&slot) if index.ranges[slot] == next => {
+-                index.bounds[slot].store(area);
++            Some(entry) if entry.range == next => {
++                entry.bounds.store(area);
+                 bounds.store(area);
+                 return;
+             }
+diff --git a/crates/pumpkin-core/src/world/entities/entity_islands.rs b/crates/pumpkin-core/src/world/entities/entity_islands.rs
+index 6232014a4..21c799ff4 100644
+--- a/crates/pumpkin-core/src/world/entities/entity_islands.rs
++++ b/crates/pumpkin-core/src/world/entities/entity_islands.rs
+@@ -1153,12 +1153,12 @@ impl Query {
+     }
+ }
+ 
+-struct DisjointSets {
++pub(crate) struct DisjointSets {
+     parent: Vec<usize>,
+ }
+ 
+ impl DisjointSets {
+-    fn new(len: usize) -> Self {
++    pub(crate) fn new(len: usize) -> Self {
+         Self {
+             parent: (0..len).collect(),
+         }
+@@ -1168,12 +1168,12 @@ impl DisjointSets {
+         self.parent.len()
+     }
+ 
+-    fn push(&mut self) -> usize {
++    pub(crate) fn push(&mut self) -> usize {
+         self.parent.push(self.parent.len());
+         self.parent.len() - 1
+     }
+ 
+-    fn find(&mut self, mut index: usize) -> usize {
++    pub(crate) fn find(&mut self, mut index: usize) -> usize {
+         while self.parent[index] != index {
+             self.parent[index] = self.parent[self.parent[index]];
+             index = self.parent[index];
+@@ -1181,7 +1181,7 @@ impl DisjointSets {
+         index
+     }
+ 
+-    fn union(&mut self, a: usize, b: usize) {
++    pub(crate) fn union(&mut self, a: usize, b: usize) {
+         let a = self.find(a);
+         let b = self.find(b);
+         if a != b {
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index c91964324..7e3dae190 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -295,6 +295,17 @@ impl PumpkinError for GetBlockError {
+     }
+ }
+ 
++/// Entity list changes collected by `World::batch_entity_changes`.
++struct EntityBatch {
++    world: *const World,
++    pushed: Vec<Arc<dyn EntityBase>>,
++    removed: Vec<uuid::Uuid>,
++}
++
++thread_local! {
++    static ENTITY_BATCH: std::cell::RefCell<Option<EntityBatch>> = const { std::cell::RefCell::new(None) };
++}
++
+ /// Represents a Minecraft world, containing entities, players, and the underlying level data.
+ ///
+ /// Each dimension (Overworld, Nether, End) typically has its own `World`.
+@@ -388,6 +399,8 @@ pub struct World {
+     pub entities: ArcSwap<Vec<Arc<dyn EntityBase>>>,
+     pub(crate) entity_index: Arc<EntityIndex>,
+     island_schedule: std::sync::Mutex<entity_islands::Schedule>,
++    /// Taken while chunk unloads take entities out of `entities`.
++    entity_unload: std::sync::Mutex<()>,
+     pub(crate) random: std::sync::Mutex<LegacyRand>,
+     /// The server's scoreboard. Every world shares it, as vanilla's `ServerLevel.getScoreboard`
+     /// returns the server's.
+@@ -635,6 +648,7 @@ impl World {
+             entities: ArcSwap::new(Arc::new(Vec::new())),
+             entity_index: Arc::default(),
+             island_schedule: std::sync::Mutex::default(),
++            entity_unload: std::sync::Mutex::default(),
+             random: std::sync::Mutex::new(LegacyRand::from_seed(get_seed())),
+             scoreboard,
+             worldborder: std::sync::Mutex::new(Worldborder::new(
+@@ -2939,6 +2953,20 @@ impl World {
+             .unwrap_or_else(std::sync::PoisonError::into_inner)
+             .clone();
+ 
++        // Keep simulated chunks hot and lazily LZ4-compress cold view-only chunks in RAM.
++        let compress_budget = if self
++            .level_time
++            .lock()
++            .map(|t| t.world_age % 20 == 0)
++            .unwrap_or(false)
++        {
++            128
++        } else {
++            0
++        };
++        self.level
++            .maintain_cold_chunk_compression(&active_chunks, compress_budget);
++
+         let t_entities = std::time::Instant::now();
+         let tickable = self.tickable_entities(&entities_to_tick, &active_chunks);
+ 
+@@ -3671,12 +3699,20 @@ impl World {
+                 spawning_chunks.push((*pos, chunk));
+             }
+         }
++        for (_, chunk) in &spawning_chunks {
++            chunk.inhabited_time.fetch_add(1, Relaxed);
++        }
+         if !spawn_list.is_empty() {
+             spawning_chunks.shuffle(&mut rng());
+-        }
+-        for (pos, chunk) in &spawning_chunks {
+-            chunk.inhabited_time.fetch_add(1, Relaxed);
+-            self.tick_spawning_chunk(*pos, chunk, &spawn_list, &spawn_state);
++
++            // Chunks under different players' mob caps spawn at the same time.
++            natural_spawner::spawn_groups(self, &spawn_state, spawning_chunks.drain(..))
++                .par_iter()
++                .for_each(|group| {
++                    for (pos, chunk) in group {
++                        self.tick_spawning_chunk(*pos, chunk, &spawn_list, &spawn_state);
++                    }
++                });
+         }
+         spawning_chunks.clear();
+         *self
+@@ -5705,7 +5741,7 @@ impl World {
+     pub fn run_explosion(self: &Arc<Self>, explosion: &Explosion<'_>) {
+         let position = explosion.center();
+         let power = explosion.power();
+-        let Some(block_count) = explosion.explode_inner(self) else {
++        let Some(block_count) = self.batch_entity_changes(|| explosion.explode_inner(self)) else {
+             return;
+         };
+         let particle = explosion.particle();
+@@ -7159,15 +7195,120 @@ impl World {
+         self.entity_tracker.add_entity(&entity, self);
+         self.spawn_state.load().add_entity(self, entity.as_ref());
+ 
+-        self.entities.rcu(|current_entities| {
+-            let mut new_entities = (**current_entities).clone();
+-            new_entities.push(entity.clone());
+-            new_entities
+-        });
++        self.push_entity(&entity);
+         self.record_tick_spawn(entity.get_entity().entity_id);
+         self.add_pending_riders(&entity);
+     }
+ 
++    /// Appends `entity` to the entity list, or to the open batch (see `batch_entity_changes`).
++    fn push_entity(&self, entity: &Arc<dyn EntityBase>) {
++        let batched = ENTITY_BATCH.with_borrow_mut(|batch| match batch {
++            Some(batch) if std::ptr::eq(batch.world, self) => {
++                batch.pushed.push(entity.clone());
++                true
++            }
++            _ => false,
++        });
++        if !batched {
++            self.apply_entity_changes(&[], std::slice::from_ref(entity));
++        }
++    }
++
++    /// Removes every listed entity with `uuid`, or defers it to the open batch.
++    fn remove_entities_with_uuid(&self, uuid: uuid::Uuid) {
++        let batched = ENTITY_BATCH.with_borrow_mut(|batch| match batch {
++            Some(batch) if std::ptr::eq(batch.world, self) => {
++                let pending = batch.pushed.len();
++                batch
++                    .pushed
++                    .retain(|entity| entity.get_entity().entity_uuid != uuid);
++                if batch.pushed.len() == pending {
++                    batch.removed.push(uuid);
++                }
++                true
++            }
++            _ => false,
++        });
++        if !batched {
++            self.apply_entity_changes(&[uuid], &[]);
++        }
++    }
++
++    /// Runs `f` with this world's entity list changes on this thread collected, then applies them
++    /// in one copy of the list. Each change otherwise copies the whole list, which made TNT chain
++    /// reactions (one removal and several spawns per explosion) scale with the entity count.
++    /// Entities removed inside `f` stay listed until it returns; spawned ones are listed after.
++    pub fn batch_entity_changes<R>(&self, f: impl FnOnce() -> R) -> R {
++        struct Apply<'w> {
++            world: &'w World,
++        }
++        impl Drop for Apply<'_> {
++            fn drop(&mut self) {
++                if let Some(batch) = ENTITY_BATCH.with_borrow_mut(Option::take) {
++                    self.world
++                        .apply_entity_changes(&batch.removed, &batch.pushed);
++                }
++            }
++        }
++
++        let open = ENTITY_BATCH.with_borrow_mut(|batch| {
++            if batch.is_some() {
++                return false;
++            }
++            *batch = Some(EntityBatch {
++                world: self,
++                pushed: Vec::new(),
++                removed: Vec::new(),
++            });
++            true
++        });
++        if !open {
++            return f();
++        }
++        let _apply = Apply { world: self };
++        f()
++    }
++
++    /// Runs `f`. Light changes are queued by the light engine and drained once per tick, so a
++    /// burst of block changes (an explosion) is already propagated in one pass.
++    pub fn batch_light_updates<R>(self: &Arc<Self>, f: impl FnOnce() -> R) -> R {
++        f()
++    }
++    /// Removes the entities with any of `removed` UUIDs and appends `pushed`, as one list swap that
++    /// the entity index follows instead of rebuilding.
++    fn apply_entity_changes(&self, removed: &[uuid::Uuid], pushed: &[Arc<dyn EntityBase>]) {
++        if removed.is_empty() && pushed.is_empty() {
++            return;
++        }
++        let mut current = self.entities.load_full();
++        loop {
++            let mut slots: Vec<usize> = removed
++                .iter()
++                .flat_map(|uuid| self.entity_index.slots_of_uuid(&current, *uuid))
++                .collect();
++            slots.sort_unstable();
++            slots.dedup();
++            let mut next = Vec::with_capacity(current.len() - slots.len() + pushed.len());
++            let mut skip = slots.iter().peekable();
++            for (slot, entity) in current.iter().enumerate() {
++                if skip.peek() == Some(&&slot) {
++                    skip.next();
++                } else {
++                    next.push(entity.clone());
++                }
++            }
++            next.extend(pushed.iter().cloned());
++            let next = Arc::new(next);
++            let previous = self.entities.compare_and_swap(&current, next.clone());
++            if Arc::ptr_eq(&previous, &current) {
++                self.entity_index
++                    .changed(&current, &next, &slots, pushed.len());
++                return;
++            }
++            current = arc_swap::Guard::into_inner(previous);
++        }
++    }
++
+     /// Records the sequential order of an entity spawned while an entity ticks.
+     fn record_tick_spawn(&self, entity_id: i32) {
+         if let Some(order) = order::next_entity_order() {
+@@ -7321,10 +7462,9 @@ impl World {
+         let Some(pending_guard) =
+             self.entity_index
+                 .try_claim_entity_uuid(base_entity.entity_uuid, || {
+-                    self.entities
+-                        .load()
+-                        .iter()
+-                        .any(|e| e.get_entity().entity_uuid == base_entity.entity_uuid)
++                    self.entity_index
++                        .by_uuid(&self.entities.load_full(), base_entity.entity_uuid)
++                        .is_some()
+                         || self
+                             .players
+                             .load()
+@@ -7344,11 +7484,7 @@ impl World {
+         // serialized at once (which would double it on the next reload).
+         self.spawn_state.load().add_entity(self, entity.as_ref());
+         self.entity_tracker.add_entity(&entity, self);
+-        self.entities.rcu(|current_entities| {
+-            let mut new_entities = (**current_entities).clone();
+-            new_entities.push(entity.clone());
+-            new_entities
+-        });
++        self.push_entity(&entity);
+         drop(pending_guard);
+         self.record_tick_spawn(base_entity.entity_id);
+         self.add_pending_riders(&entity);
+@@ -7399,11 +7535,7 @@ impl World {
+ 
+         self.spawn_state.load().remove_entity(self, entity);
+         self.entity_tracker.remove_entity(entity, self);
+-        self.entities.rcu(|current_entities| {
+-            let mut new_entities = (**current_entities).clone();
+-            new_entities.retain(|e| e.get_entity().entity_id != base_entity.entity_id);
+-            new_entities
+-        });
++        self.remove_entities_with_uuid(base_entity.entity_uuid);
+         if let Some(mob) = entity.get_mob() {
+             mob.get_mob_entity().finish_removal(mob);
+         }
+@@ -7462,20 +7594,35 @@ impl World {
+         }
+         let mut entities_to_remove = Vec::new();
+ 
+-        self.entities.rcu(|current_entities| {
+-            entities_to_remove.clear();
+-            let mut new_entities = (**current_entities).clone();
+-            new_entities.retain(|entity| {
+-                let pos = saved_chunk_pos(entity.as_ref());
+-                if chunks_set.contains(&pos) {
+-                    entities_to_remove.push(entity.clone());
+-                    false
+-                } else {
+-                    true
+-                }
+-            });
+-            new_entities
+-        });
++        {
++            // Unloads run on many tasks at once. One at a time, or each lost race copies the
++            // whole list again.
++            let _unload = self
++                .entity_unload
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            let any_leaving = self
++                .entities
++                .load()
++                .iter()
++                .any(|entity| chunks_set.contains(&saved_chunk_pos(entity.as_ref())));
++            if any_leaving {
++                self.entities.rcu(|current_entities| {
++                    entities_to_remove.clear();
++                    let mut new_entities = (**current_entities).clone();
++                    new_entities.retain(|entity| {
++                        let pos = saved_chunk_pos(entity.as_ref());
++                        if chunks_set.contains(&pos) {
++                            entities_to_remove.push(entity.clone());
++                            false
++                        } else {
++                            true
++                        }
++                    });
++                    new_entities
++                });
++            }
++        }
+ 
+         self.save_entities_by_chunk(&entities_to_remove, chunks_set.iter().copied(), true)
+             .await;
+@@ -7739,9 +7886,12 @@ impl World {
+                         true
+                     },
+                 )?;
+-                // Mark chunk dirty if it isn't already
+-                if replaced_block_state_id != block_state_id && !chunk.is_dirty() {
+-                    chunk.mark_dirty(true);
++                if replaced_block_state_id != block_state_id {
++                    self.level.bump_block_epoch();
++                    // Mark chunk dirty if it isn't already
++                    if !chunk.is_dirty() {
++                        chunk.mark_dirty(true);
++                    }
+                 }
+                 Some(BlockChange {
+                     previous: replaced_block_state_id,
+diff --git a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+index 9fb8df1b6..f7f1fc86a 100644
+--- a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
++++ b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+@@ -3,6 +3,7 @@ use crate::entity::EntityBase;
+ use crate::entity::mob::spawn::{EntitySpawnReason, SpawnRuleLevel, finalize_spawn};
+ use crate::entity::r#type::{check_spawn_rules, from_type};
+ use crate::world::World;
++use crate::world::entity_islands::DisjointSets;
+ use arc_swap::ArcSwap;
+ use dashmap::DashMap;
+ use pumpkin_data::biome::Spawner;
+@@ -27,6 +28,7 @@ use pumpkin_world::generation::proto_chunk::GenerationCache;
+ use pumpkin_world::world::BlockAccessor;
+ use rand::seq::IndexedRandom;
+ use rand::{RngExt, rng};
++use rustc_hash::FxHashMap;
+ use std::fmt;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+@@ -540,6 +542,50 @@ pub fn get_filtered_spawning_categories(
+     ret
+ }
+ 
++/// Splits chunks, each with the players near it, into groups that share no player, keeping their
++/// order. Chunks without a player are dropped.
++fn group_by_players<T>(chunks: impl IntoIterator<Item = (Arc<[i32]>, T)>) -> Vec<Vec<T>> {
++    let mut slots: FxHashMap<i32, usize> = FxHashMap::default();
++    let mut sets = DisjointSets::new(0);
++    let mut placed = Vec::new();
++    for (players, chunk) in chunks {
++        let mut first = None;
++        for player in players.iter() {
++            let slot = *slots.entry(*player).or_insert_with(|| sets.push());
++            match first {
++                Some(first) => sets.union(first, slot),
++                None => first = Some(slot),
++            }
++        }
++        if let Some(first) = first {
++            placed.push((first, chunk));
++        }
++    }
++    let mut group_of: FxHashMap<usize, usize> = FxHashMap::default();
++    let mut groups: Vec<Vec<T>> = Vec::new();
++    for (slot, chunk) in placed {
++        let group = *group_of.entry(sets.find(slot)).or_insert_with(|| {
++            groups.push(Vec::new());
++            groups.len() - 1
++        });
++        groups[group].push(chunk);
++    }
++    groups
++}
++
++/// Splits spawning chunks into groups that can spawn at the same time: two chunks under one
++/// player's mob cap stay in the same group, which spawns them in order.
++pub fn spawn_groups<T>(
++    world: &World,
++    state: &SpawnState,
++    chunks: impl IntoIterator<Item = (Vector2<i32>, T)>,
++) -> Vec<Vec<(Vector2<i32>, T)>> {
++    group_by_players(chunks.into_iter().map(|(pos, chunk)| {
++        let players = state.local_mob_cap_calculator.get_players_near(world, pos);
++        (players, (pos, chunk))
++    }))
++}
++
+ pub fn spawn_for_chunk(
+     world: &Arc<World>,
+     chunk_pos: Vector2<i32>,
+@@ -1329,6 +1375,21 @@ fn is_burning_block(block: &Block, state: &BlockState) -> bool {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn chunks_spawn_apart_only_when_they_share_no_player() {
++        let near = |players: &[i32]| -> Arc<[i32]> { players.into() };
++        let groups = group_by_players([
++            (near(&[1]), 'a'),
++            (near(&[2]), 'b'),
++            (near(&[]), 'c'),
++            (near(&[3, 4]), 'd'),
++            (near(&[1]), 'e'),
++            (near(&[4, 2]), 'f'),
++        ]);
++        // `d` and `b` only meet through `f`; nobody is near `c`, so nothing can spawn there.
++        assert_eq!(groups, [vec!['a', 'e'], vec!['b', 'd', 'f']]);
++    }
++
+     #[tokio::test]
+     async fn wolf_pack_uses_first_spawn_biome_before_chunk_load()
+     -> Result<(), Box<dyn std::error::Error>> {
+diff --git a/crates/pumpkin-wasm-host/src/events/world.rs b/crates/pumpkin-wasm-host/src/events/world.rs
+index 0ef6c2847..fdcd9540c 100644
+--- a/crates/pumpkin-wasm-host/src/events/world.rs
++++ b/crates/pumpkin-wasm-host/src/events/world.rs
+@@ -89,6 +89,7 @@ impl ToFromWasmEvent for ChunkLoad {
+             sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
+             preserved_tags: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+             structure_spawn_bounds: pumpkin_world::chunk::StructureSpawnCache::empty(),
++            cold_compressed: std::sync::atomic::AtomicBool::new(false),
+         };
+         Self {
+             world,
+@@ -140,6 +141,7 @@ impl ToFromWasmEvent for ChunkSave {
+             sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
+             preserved_tags: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+             structure_spawn_bounds: pumpkin_world::chunk::StructureSpawnCache::empty(),
++            cold_compressed: std::sync::atomic::AtomicBool::new(false),
+         };
+         Self {
+             world,
+@@ -186,6 +188,7 @@ impl ToFromWasmEvent for ChunkSend {
+             sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
+             preserved_tags: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+             structure_spawn_bounds: pumpkin_world::chunk::StructureSpawnCache::empty(),
++            cold_compressed: std::sync::atomic::AtomicBool::new(false),
+         };
+         Self {
+             world,
+diff --git a/crates/pumpkin-world/src/chunk/format/mod.rs b/crates/pumpkin-world/src/chunk/format/mod.rs
+index 33c8af587..bc3867837 100644
+--- a/crates/pumpkin-world/src/chunk/format/mod.rs
++++ b/crates/pumpkin-world/src/chunk/format/mod.rs
+@@ -317,10 +317,12 @@ where
+ // `repeatFirstLayer`). Pumpkin never writes that shape, so this only matters for imported
+ // vanilla saves whose band has a gap.
+ fn restore_open_sky(sky_lights: &mut [LightContainer]) {
+-    let Some(top) = sky_lights
+-        .iter()
+-        .rposition(|container| matches!(container, LightContainer::Full(_)))
+-    else {
++    let Some(top) = sky_lights.iter().rposition(|container| {
++        matches!(
++            container,
++            LightContainer::Full(_) | LightContainer::Compressed(_)
++        )
++    }) else {
+         return;
+     };
+ 
+@@ -522,7 +524,7 @@ fn read_pump_v4_fluid_table(
+ 
+ /// How one light layer of a section is stored in the Pump format.
+ enum PumpLight<'a> {
+-    Full(&'a [u8]),
++    Full(std::borrow::Cow<'a, [u8]>),
+     /// A single nonzero level, stored as one byte.
+     Uniform(u8),
+     Dark,
+@@ -531,8 +533,11 @@ enum PumpLight<'a> {
+ fn pump_light_payload(container: Option<&LightContainer>) -> PumpLight<'_> {
+     match container {
+         Some(LightContainer::Full(data)) if data.len() == LightContainer::ARRAY_SIZE => {
+-            PumpLight::Full(data)
++            PumpLight::Full(std::borrow::Cow::Borrowed(data))
+         }
++        Some(LightContainer::Compressed(data)) => PumpLight::Full(std::borrow::Cow::Owned(
++            super::lz4_ram::decompress_to_vec(data, LightContainer::ARRAY_SIZE),
++        )),
+         Some(LightContainer::Empty(level)) if *level != 0 => PumpLight::Uniform(*level),
+         _ => PumpLight::Dark,
+     }
+@@ -895,6 +900,7 @@ impl ChunkData {
+             sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
+             preserved_tags: std::sync::Mutex::new(preserved_root_tags(&root_tag)),
+             structure_spawn_bounds: arc_swap::ArcSwapOption::empty(),
++            cold_compressed: AtomicBool::new(false),
+         })
+     }
+ 
+@@ -906,9 +912,14 @@ impl ChunkData {
+     fn to_anvil_bytes(&self, biome_name: impl Fn(u8) -> Option<Box<str>>) -> Bytes {
+         use pumpkin_nbt::tag::NbtTag;
+ 
+-        fn extract_light_ref(light: Option<&LightContainer>) -> Option<&[u8]> {
++        fn extract_light_cow(
++            light: Option<&LightContainer>,
++        ) -> Option<std::borrow::Cow<'_, [u8]>> {
+             match light {
+-                Some(LightContainer::Full(data)) => Some(data.as_ref()),
++                Some(LightContainer::Full(data)) => Some(std::borrow::Cow::Borrowed(data.as_ref())),
++                Some(LightContainer::Compressed(data)) => Some(std::borrow::Cow::Owned(
++                    super::lz4_ram::decompress_to_vec(data, LightContainer::ARRAY_SIZE),
++                )),
+                 _ => None,
+             }
+         }
+@@ -1060,7 +1071,7 @@ impl ChunkData {
+             section_comp.put_compound("biomes", b_comp);
+ 
+             // block_light
+-            if let Some(light_data) = extract_light_ref(light_lock.block_light.get(i)) {
++            if let Some(light_data) = extract_light_cow(light_lock.block_light.get(i)) {
+                 let bytes: Box<[i8]> = light_data.iter().map(|&x| x as i8).collect();
+                 section_comp.put("BlockLight", NbtTag::ByteArray(bytes));
+             }
+@@ -1071,6 +1082,11 @@ impl ChunkData {
+                     let bytes: Box<[i8]> = data.iter().map(|&x| x as i8).collect();
+                     section_comp.put("SkyLight", NbtTag::ByteArray(bytes));
+                 }
++                Some(LightContainer::Compressed(data)) => {
++                    let raw = super::lz4_ram::decompress_to_vec(data, LightContainer::ARRAY_SIZE);
++                    let bytes: Box<[i8]> = raw.iter().map(|&x| x as i8).collect();
++                    section_comp.put("SkyLight", NbtTag::ByteArray(bytes));
++                }
+                 Some(LightContainer::Empty(level))
+                     if top_stored_sky.is_some_and(|top| i == top || (i < top && *level != 0)) =>
+                 {
+@@ -1340,7 +1356,7 @@ impl ChunkData {
+             out.put_u8(light_flags);
+             for payload in [bl, sl] {
+                 match payload {
+-                    PumpLight::Full(data) => out.extend_from_slice(data),
++                    PumpLight::Full(data) => out.extend_from_slice(&data),
+                     PumpLight::Uniform(level) => out.put_u8(level),
+                     PumpLight::Dark => {}
+                 }
+@@ -1865,6 +1881,7 @@ impl ChunkData {
+             sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
+             preserved_tags: std::sync::Mutex::new(preserved_tags),
+             structure_spawn_bounds: arc_swap::ArcSwapOption::empty(),
++            cold_compressed: AtomicBool::new(false),
+         })
+     }
+ 
+@@ -2104,6 +2121,8 @@ pub struct ChunkSectionBlockStates {
+ pub enum LightContainer {
+     Empty(u8),
+     Full(Box<[u8]>),
++    /// LZ4-compressed 2,048-byte nibble array for cold chunks outside simulation distance.
++    Compressed(Box<[u8]>),
+ }
+ 
+ impl LightContainer {
+@@ -2143,7 +2162,7 @@ impl LightContainer {
+     pub const fn uniform_level(&self) -> Option<u8> {
+         match self {
+             Self::Empty(level) => Some(*level),
+-            Self::Full(_) => None,
++            Self::Full(_) | Self::Compressed(_) => None,
+         }
+     }
+ 
+@@ -2160,12 +2179,59 @@ impl LightContainer {
+                 let index = Self::index(x, y, z);
+                 (data[index >> 1] >> (4 * (index & 1))) & 0x0F
+             }
++            Self::Compressed(data) => {
++                let index = Self::index(x, y, z);
++                super::lz4_ram::with_decompressed(data, Self::ARRAY_SIZE, |raw| {
++                    (raw[index >> 1] >> (4 * (index & 1))) & 0x0F
++                })
++            }
+             Self::Empty(default) => *default,
+         }
+     }
+ 
++    /// Returns the uncompressed 2,048-byte nibble slice if this container holds non-uniform data.
++    #[must_use]
++    pub fn uncompressed_bytes(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
++        match self {
++            Self::Full(data) => Some(std::borrow::Cow::Borrowed(data.as_ref())),
++            Self::Compressed(data) => Some(std::borrow::Cow::Owned(
++                super::lz4_ram::decompress_to_vec(data, Self::ARRAY_SIZE),
++            )),
++            Self::Empty(_) => None,
++        }
++    }
++
++    /// Compresses a [`Self::Full`] light array with LZ4 (or collapses it to [`Self::Empty`] if
++    /// uniform). Returns the number of bytes saved.
++    pub fn compress_lz4(&mut self) -> usize {
++        self.compact();
++        let Self::Full(data) = self else {
++            return 0;
++        };
++        let before = data.len();
++        if let Some(compressed) = super::lz4_ram::compress_bytes(data) {
++            let after = compressed.len();
++            *self = Self::Compressed(compressed);
++            return before.saturating_sub(after);
++        }
++        0
++    }
++
++    /// Restores a [`Self::Compressed`] container back to [`Self::Full`].
++    pub fn decompress_lz4(&mut self) -> bool {
++        let Self::Compressed(data) = self else {
++            return false;
++        };
++        let raw = super::lz4_ram::decompress_to_vec(data, Self::ARRAY_SIZE);
++        *self = Self::Full(raw.into_boxed_slice());
++        true
++    }
++
+     #[inline]
+     pub fn set(&mut self, x: usize, y: usize, z: usize, value: u8) {
++        if matches!(self, Self::Compressed(_)) {
++            self.decompress_lz4();
++        }
+         match self {
+             Self::Full(data) => {
+                 let index = Self::index(x, y, z);
+@@ -2179,6 +2245,7 @@ impl LightContainer {
+                     self.set(x, y, z, value);
+                 }
+             }
++            Self::Compressed(_) => unreachable!("decompressed above"),
+         }
+     }
+ 
+@@ -2194,6 +2261,9 @@ impl LightContainer {
+         if y_start >= y_end {
+             return;
+         }
++        if matches!(self, Self::Compressed(_)) {
++            self.decompress_lz4();
++        }
+         match self {
+             Self::Full(data) => {
+                 let shift = 4 * (x & 1);
+@@ -2211,6 +2281,7 @@ impl LightContainer {
+                     self.set_column_y_range(x, z, y_start, y_end, value);
+                 }
+             }
++            Self::Compressed(_) => unreachable!("decompressed above"),
+         }
+     }
+ 
+diff --git a/crates/pumpkin-world/src/chunk/io/converter.rs b/crates/pumpkin-world/src/chunk/io/converter.rs
+index 7ca9f3505..c3abb2894 100644
+--- a/crates/pumpkin-world/src/chunk/io/converter.rs
++++ b/crates/pumpkin-world/src/chunk/io/converter.rs
+@@ -358,14 +358,36 @@ fn discover_dimension_folders(root_folder: &Path) -> Vec<PathBuf> {
+     dim_folders
+ }
+ 
+-/// Upgrades any legacy `PCHK` v1/v2 chunks in `.pump` region files under `root_folder` to v3.
++const PUMP_UPGRADE_MARKER: &str = ".pump-chunk-version";
++
++fn is_pump_folder_current(folder: &Path) -> bool {
++    std::fs::read_to_string(folder.join(PUMP_UPGRADE_MARKER))
++        .ok()
++        .and_then(|s| s.trim().parse::<u8>().ok())
++        .is_some_and(|v| v >= PUMP_CHUNK_VERSION)
++}
++
++fn mark_pump_folder_current(folder: &Path) -> std::io::Result<()> {
++    std::fs::write(
++        folder.join(PUMP_UPGRADE_MARKER),
++        format!("{PUMP_CHUNK_VERSION}\n"),
++    )
++}
++
++/// Upgrades any legacy `PCHK` v1/v2/v3 chunks in `.pump` region files under `root_folder` to the
++/// current [`PUMP_CHUNK_VERSION`]. Folders already stamped with the current version are skipped.
+ pub fn upgrade_pump_world(root_folder: &Path) -> Result<ConversionStats, ChunkConversionError> {
++    let mut folders_to_mark = Vec::new();
+     let mut pump_regions = Vec::new();
+     for dim_folder in discover_dimension_folders(root_folder) {
+         let region_dir = dim_folder.join("region");
++        if is_pump_folder_current(&region_dir) {
++            continue;
++        }
+         let Ok(entries) = std::fs::read_dir(&region_dir) else {
+             continue;
+         };
++        let mut found_in_dir = false;
+         for entry in entries {
+             let entry = entry?;
+             let file_name = entry.file_name();
+@@ -373,8 +395,12 @@ pub fn upgrade_pump_world(root_folder: &Path) -> Result<ConversionStats, ChunkCo
+                 && let Some((region, RegionFormat::Pump)) = parse_region_file_name(name_str)
+             {
+                 pump_regions.push((entry.path(), region));
++                found_in_dir = true;
+             }
+         }
++        if found_in_dir {
++            folders_to_mark.push(region_dir);
++        }
+     }
+ 
+     if pump_regions.is_empty() {
+@@ -387,6 +413,10 @@ pub fn upgrade_pump_world(root_folder: &Path) -> Result<ConversionStats, ChunkCo
+         .collect();
+     let counts = counts?;
+ 
++    for region_dir in folders_to_mark {
++        mark_pump_folder_current(&region_dir)?;
++    }
++
+     Ok(ConversionStats {
+         regions_converted: counts.iter().filter(|&&c| c > 0).count(),
+         chunks_converted: counts.into_iter().sum(),
+@@ -544,6 +574,7 @@ pub fn convert_folder(
+     };
+ 
+     let target_format = RegionFormat::from_config(target);
++    let skip_pump_upgrade = target_format == RegionFormat::Pump && is_pump_folder_current(folder);
+     let mut to_convert: Vec<(PathBuf, Vector2<i32>, RegionFormat)> = Vec::new();
+     let mut to_upgrade: Vec<(PathBuf, Vector2<i32>)> = Vec::new();
+     for entry in entries {
+@@ -555,13 +586,14 @@ pub fn convert_folder(
+         if let Some((region, format)) = parse_region_file_name(name_str) {
+             if format != target_format {
+                 to_convert.push((entry.path(), region, format));
+-            } else if format == RegionFormat::Pump {
++            } else if format == RegionFormat::Pump && !skip_pump_upgrade {
+                 to_upgrade.push((entry.path(), region));
+             }
+         }
+     }
+ 
+     let mut total = ConversionStats::default();
++    let had_pump_work = !to_upgrade.is_empty() || !to_convert.is_empty();
+ 
+     if !to_convert.is_empty() {
+         let results: Result<Vec<usize>, ChunkConversionError> = to_convert
+@@ -589,6 +621,10 @@ pub fn convert_folder(
+         });
+     }
+ 
++    if target_format == RegionFormat::Pump && !skip_pump_upgrade && had_pump_work {
++        mark_pump_folder_current(folder)?;
++    }
++
+     Ok(total)
+ }
+ 
+@@ -745,6 +781,7 @@ mod tests {
+             sky_light_height_cache: AtomicU32::new(0),
+             preserved_tags: Mutex::new(NbtCompound::default()),
+             structure_spawn_bounds: arc_swap::ArcSwapOption::empty(),
++            cold_compressed: AtomicBool::new(false),
+         };
+         chunk.set_custom_data("test_ns", "flag", NbtTag::Int(99));
+         // A root tag Pumpkin does not model, like vanilla's `carving_mask`.
+@@ -948,8 +985,13 @@ mod tests {
+         assert_eq!(parsed.fluid_ticks.to_vec().len(), 1);
+         drop(reopened);
+ 
+-        // Second run is a no-op.
++        // Second run is a no-op and uses the version marker without re-reading region files.
++        assert!(is_pump_folder_current(&region_dir));
+         let second = upgrade_pump_world(dir.path()).unwrap();
+         assert_eq!(second, ConversionStats::default());
++
++        // convert_folder also honors the marker and skips re-scanning .pump files.
++        let third = convert_folder(&region_dir, &ChunkConfig::Pump, true).unwrap();
++        assert_eq!(third, ConversionStats::default());
+     }
+ }
+diff --git a/crates/pumpkin-world/src/chunk/io/file_manager.rs b/crates/pumpkin-world/src/chunk/io/file_manager.rs
+index 436b632c8..9789b4e36 100644
+--- a/crates/pumpkin-world/src/chunk/io/file_manager.rs
++++ b/crates/pumpkin-world/src/chunk/io/file_manager.rs
+@@ -50,7 +50,7 @@ struct RegionEntry<R, D> {
+     path: PathBuf,
+     region: Vector2<i32>,
+     pending: Mutex<FxHashMap<usize, Arc<D>>>,
+-    save_lock: tokio::sync::Mutex<()>,
++    save_lock: tokio::sync::RwLock<()>,
+     state: OnceCell<RwLock<RegionState<R>>>,
+     /// xxh64 of the NBT last read or staged for each chunk, 0 when unknown. Saving a chunk whose
+     /// NBT hashes the same is skipped, which catches chunks marked dirty without a real change.
+@@ -65,7 +65,7 @@ impl<R: RegionFile, D> RegionEntry<R, D> {
+             path,
+             region,
+             pending: Mutex::new(FxHashMap::default()),
+-            save_lock: tokio::sync::Mutex::new(()),
++            save_lock: tokio::sync::RwLock::new(()),
+             state: OnceCell::new(),
+             hashes: (0..CHUNK_COUNT).map(|_| AtomicU64::new(0)).collect(),
+             last_used: AtomicU64::new(now),
+@@ -188,7 +188,7 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
+     }
+ 
+     async fn save_pending(self: &Arc<Self>, config: R::Config) -> Result<(), ChunkWritingError> {
+-        let _save = self.save_lock.lock().await;
++        let _save = self.save_lock.write().await;
+         if self
+             .pending
+             .lock()
+@@ -469,7 +469,7 @@ where
+             async move {
+                 let path = D::file_path(folder, &R::file_name(region));
+                 let entry = self.entry(region, path.clone());
+-                let save = entry.save_lock.lock().await;
++                let save = entry.save_lock.read().await;
+                 let mut disk_chunks = chunks;
+                 for loaded in entry.read_pending(&mut disk_chunks).await {
+                     if stream.send(loaded).await.is_err() {
+@@ -617,7 +617,7 @@ where
+             self.entry(region, path)
+         };
+ 
+-        let _save = entry.save_lock.lock().await;
++        let _save = entry.save_lock.read().await;
+         if entry
+             .pending
+             .lock()
+@@ -659,7 +659,7 @@ where
+             self.entry(region, path.clone())
+         };
+ 
+-        let _save = entry.save_lock.lock().await;
++        let _save = entry.save_lock.write().await;
+         let removed_pending = entry
+             .pending
+             .lock()
+diff --git a/crates/pumpkin-world/src/chunk/lz4_ram.rs b/crates/pumpkin-world/src/chunk/lz4_ram.rs
+new file mode 100644
+index 000000000..744018f6a
+--- /dev/null
++++ b/crates/pumpkin-world/src/chunk/lz4_ram.rs
+@@ -0,0 +1,74 @@
++use std::{
++    cell::RefCell,
++    io::{Read, Write},
++};
++
++thread_local! {
++    static LZ4_SCRATCH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
++}
++
++/// Compresses a byte slice with LZ4 block framing if it saves at least 25% space.
++///
++/// Returns `None` when the input is too small or incompressible.
++#[must_use]
++pub(crate) fn compress_bytes(input: &[u8]) -> Option<Box<[u8]>> {
++    if input.len() < 64 {
++        return None;
++    }
++    let mut out = Vec::with_capacity(input.len() / 2);
++    let block_size = input.len().clamp(64, 4096);
++    {
++        let mut encoder = lz4_java_wrc::Lz4BlockOutput::with_context(
++            &mut out,
++            lz4_java_wrc::Context::default(),
++            block_size,
++        )
++        .ok()?;
++        encoder.write_all(input).ok()?;
++    }
++    if out.len() * 4 < input.len() * 3 {
++        Some(out.into_boxed_slice())
++    } else {
++        None
++    }
++}
++
++/// Decompresses an LZ4 block buffer produced by [`compress_bytes`] into a new `Vec<u8>`.
++#[must_use]
++pub(crate) fn decompress_to_vec(compressed: &[u8], expected_len: usize) -> Vec<u8> {
++    let mut out = Vec::with_capacity(expected_len);
++    let mut decoder = lz4_java_wrc::Lz4BlockInput::new(compressed);
++    decoder
++        .read_to_end(&mut out)
++        .expect("in-memory LZ4 block produced by compress_bytes must decompress");
++    debug_assert_eq!(out.len(), expected_len);
++    out
++}
++
++/// Decompresses an LZ4 block buffer into a thread-local scratch buffer (zero heap allocations
++/// on steady-state reads) and passes the slice to `f`.
++pub(crate) fn with_decompressed<R>(
++    compressed: &[u8],
++    expected_len: usize,
++    f: impl FnOnce(&[u8]) -> R,
++) -> R {
++    LZ4_SCRATCH.with(|cell| {
++        if let Ok(mut scratch) = cell.try_borrow_mut() {
++            scratch.clear();
++            let cap = scratch.capacity();
++            if cap < expected_len {
++                scratch.reserve(expected_len - cap);
++            }
++            let mut decoder = lz4_java_wrc::Lz4BlockInput::new(compressed);
++            decoder
++                .read_to_end(&mut scratch)
++                .expect("in-memory LZ4 block produced by compress_bytes must decompress");
++            debug_assert_eq!(scratch.len(), expected_len);
++            f(&scratch)
++        } else {
++            // Re-entrant fallback: allocate locally instead of panicking on borrow conflict.
++            let buf = decompress_to_vec(compressed, expected_len);
++            f(&buf)
++        }
++    })
++}
+diff --git a/crates/pumpkin-world/src/chunk/mod.rs b/crates/pumpkin-world/src/chunk/mod.rs
+index a50f47364..2f81bdb07 100644
+--- a/crates/pumpkin-world/src/chunk/mod.rs
++++ b/crates/pumpkin-world/src/chunk/mod.rs
+@@ -18,6 +18,7 @@ use thiserror::Error;
+ 
+ pub mod format;
+ pub mod io;
++pub(crate) mod lz4_ram;
+ pub mod palette;
+ 
+ // TODO
+@@ -180,6 +181,77 @@ pub struct ChunkData {
+     /// map data that nothing here can regenerate.
+     pub preserved_tags: std::sync::Mutex<NbtCompound>,
+     pub structure_spawn_bounds: StructureSpawnCache,
++    /// True once block/light sections have been LZ4-compressed in RAM while outside
++    /// simulation distance. Cleared on hot decompression.
++    pub cold_compressed: AtomicBool,
++}
++
++impl ChunkData {
++    /// Compresses heterogeneous block palettes and non-uniform light sections in RAM with LZ4
++    /// for chunks outside simulation distance. Safe to call concurrently; returns bytes saved.
++    pub fn compress_cold(&self) -> usize {
++        if self
++            .cold_compressed
++            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
++            .is_err()
++        {
++            return 0;
++        }
++        let mut saved = 0usize;
++        {
++            let mut blocks = self
++                .section
++                .block_sections
++                .write()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            for section in blocks.iter_mut() {
++                saved += section.compress_lz4();
++            }
++        }
++        {
++            let mut light = self
++                .light_engine
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            for section in &mut light.sky_light {
++                saved += section.compress_lz4();
++            }
++            for section in &mut light.block_light {
++                saved += section.compress_lz4();
++            }
++        }
++        saved
++    }
++
++    /// Restores LZ4-compressed block palettes and light sections back to their hot in-RAM
++    /// representation when a chunk enters simulation distance.
++    pub fn decompress_hot(&self) {
++        if !self.cold_compressed.swap(false, Ordering::AcqRel) {
++            return;
++        }
++        {
++            let mut blocks = self
++                .section
++                .block_sections
++                .write()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            for section in blocks.iter_mut() {
++                section.decompress_lz4();
++            }
++        }
++        {
++            let mut light = self
++                .light_engine
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            for section in &mut light.sky_light {
++                section.decompress_lz4();
++            }
++            for section in &mut light.block_light {
++                section.decompress_lz4();
++            }
++        }
++    }
+ }
+ 
+ pub struct ChunkEntityData {
+@@ -894,6 +966,7 @@ impl ChunkData {
+             sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
+             preserved_tags: std::sync::Mutex::new(NbtCompound::new()),
+             structure_spawn_bounds: arc_swap::ArcSwapOption::empty(),
++            cold_compressed: AtomicBool::new(false),
+         }
+     }
+ 
+diff --git a/crates/pumpkin-world/src/chunk/palette.rs b/crates/pumpkin-world/src/chunk/palette.rs
+index 9050f111a..de0eaffac 100644
+--- a/crates/pumpkin-world/src/chunk/palette.rs
++++ b/crates/pumpkin-world/src/chunk/palette.rs
+@@ -9,7 +9,41 @@ use pumpkin_util::encompassing_bits;
+ use rustc_hash::FxHashMap;
+ use tracing::warn;
+ 
+-use super::format::{ChunkSectionBiomes, ChunkSectionBlockStates};
++use super::{
++    format::{ChunkSectionBiomes, ChunkSectionBlockStates},
++    lz4_ram,
++};
++
++#[inline]
++const fn nibble_get(bytes: &[u8], flat_idx: usize) -> u8 {
++    (bytes[flat_idx >> 1] >> ((flat_idx & 1) << 2)) & 0x0F
++}
++
++#[inline]
++fn nibble_set(bytes: &mut [u8], flat_idx: usize, val: u8) {
++    let shift = (flat_idx & 1) << 2;
++    let slot = &mut bytes[flat_idx >> 1];
++    *slot = (*slot & !(0x0F << shift)) | ((val & 0x0F) << shift);
++}
++
++fn pack_nibbles_from_bytes(indices: &[u8]) -> Box<[u8]> {
++    let mut out = vec![0u8; indices.len() / 2].into_boxed_slice();
++    for (pair_idx, pair) in indices.chunks_exact(2).enumerate() {
++        out[pair_idx] = (pair[0] & 0x0F) | ((pair[1] & 0x0F) << 4);
++    }
++    out
++}
++
++fn unpack_nibbles_to_cube<const DIM: usize>(nibbles: &[u8]) -> Box<AbstractCube<u8, DIM>> {
++    let mut cube = Box::new([[[0u8; DIM]; DIM]; DIM]);
++    let flat = cube.as_flattened_mut().as_flattened_mut();
++    for (pair_idx, &byte) in nibbles.iter().enumerate() {
++        let base = pair_idx << 1;
++        flat[base] = byte & 0x0F;
++        flat[base + 1] = byte >> 4;
++    }
++    cube
++}
+ 
+ fn bedrock_palette_bits(palette_len: usize) -> u8 {
+     match encompassing_bits(palette_len) {
+@@ -53,9 +87,85 @@ pub struct HeterogeneousPaletteData<V: Hash + Eq + Copy, const DIM: usize> {
+ enum PaletteStorage<V, const DIM: usize> {
+     Dense(Box<AbstractCube<V, DIM>>),
+     Indexed(Box<AbstractCube<u8, DIM>>),
++    /// 4-bit packed palette indices (`DIM * DIM * DIM / 2` bytes) for sections with `<= 16`
++    /// distinct values and even volume (e.g. `DIM == 16`: 2,048 bytes instead of 4,096).
++    Nibble(Box<[u8]>),
++    /// LZ4-compressed `Nibble` (`is_nibble == true`) or `Indexed` (`is_nibble == false`) indices
++    /// for cold chunks outside simulation distance.
++    CompressedLz4 { data: Box<[u8]>, is_nibble: bool },
+ }
+ 
+ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V, DIM> {
++    const VOLUME: usize = DIM * DIM * DIM;
++
++    #[inline]
++    fn can_use_nibble(palette_len: usize) -> bool {
++        palette_len <= 16 && Self::VOLUME.is_multiple_of(2) && std::mem::size_of::<V>() > 1
++    }
++
++    fn decompress_in_place(&mut self) -> bool {
++        let PaletteStorage::CompressedLz4 { data, is_nibble } = &self.storage else {
++            return false;
++        };
++        if *is_nibble {
++            let raw = lz4_ram::decompress_to_vec(data, Self::VOLUME / 2);
++            self.storage = PaletteStorage::Nibble(raw.into_boxed_slice());
++        } else {
++            let raw = lz4_ram::decompress_to_vec(data, Self::VOLUME);
++            let mut cube = Box::new([[[0u8; DIM]; DIM]; DIM]);
++            cube.as_flattened_mut()
++                .as_flattened_mut()
++                .copy_from_slice(&raw);
++            self.storage = PaletteStorage::Indexed(cube);
++        }
++        true
++    }
++
++    fn compress_lz4(&mut self) -> usize {
++        match &self.storage {
++            PaletteStorage::Nibble(nibbles) => {
++                let before = nibbles.len();
++                if let Some(compressed) = lz4_ram::compress_bytes(nibbles) {
++                    let after = compressed.len();
++                    self.storage = PaletteStorage::CompressedLz4 {
++                        data: compressed,
++                        is_nibble: true,
++                    };
++                    return before.saturating_sub(after);
++                }
++                0
++            }
++            PaletteStorage::Indexed(indices) => {
++                let flat = indices.as_flattened().as_flattened();
++                let before = flat.len();
++                if Self::can_use_nibble(self.palette.len()) {
++                    let nibbles = pack_nibbles_from_bytes(flat);
++                    if let Some(compressed) = lz4_ram::compress_bytes(&nibbles) {
++                        let after = compressed.len();
++                        self.storage = PaletteStorage::CompressedLz4 {
++                            data: compressed,
++                            is_nibble: true,
++                        };
++                        return before.saturating_sub(after);
++                    }
++                    let after = nibbles.len();
++                    self.storage = PaletteStorage::Nibble(nibbles);
++                    return before.saturating_sub(after);
++                }
++                if let Some(compressed) = lz4_ram::compress_bytes(flat) {
++                    let after = compressed.len();
++                    self.storage = PaletteStorage::CompressedLz4 {
++                        data: compressed,
++                        is_nibble: false,
++                    };
++                    return before.saturating_sub(after);
++                }
++                0
++            }
++            PaletteStorage::Dense(_) | PaletteStorage::CompressedLz4 { .. } => 0,
++        }
++    }
++
+     fn get(&self, x: usize, y: usize, z: usize) -> V {
+         debug_assert!(x < DIM);
+         debug_assert!(y < DIM);
+@@ -64,6 +174,26 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
+         match &self.storage {
+             PaletteStorage::Dense(cube) => cube[y][z][x],
+             PaletteStorage::Indexed(indices) => self.palette[indices[y][z][x] as usize],
++            PaletteStorage::Nibble(nibbles) => {
++                let flat = (y * DIM + z) * DIM + x;
++                self.palette[nibble_get(nibbles, flat) as usize]
++            }
++            PaletteStorage::CompressedLz4 { data, is_nibble } => {
++                let flat = (y * DIM + z) * DIM + x;
++                let expected = if *is_nibble {
++                    Self::VOLUME / 2
++                } else {
++                    Self::VOLUME
++                };
++                let idx = lz4_ram::with_decompressed(data, expected, |raw| {
++                    if *is_nibble {
++                        nibble_get(raw, flat)
++                    } else {
++                        raw[flat]
++                    }
++                });
++                self.palette[idx as usize]
++            }
+         }
+     }
+ 
+@@ -73,6 +203,10 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
+         debug_assert!(y < DIM);
+         debug_assert!(z < DIM);
+ 
++        if matches!(self.storage, PaletteStorage::CompressedLz4 { .. }) {
++            self.decompress_in_place();
++        }
++
+         let original = self.get(x, y, z);
+         if original == value {
+             return original;
+@@ -100,6 +234,17 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
+             PaletteStorage::Dense(cube) => {
+                 cube[y][z][x] = value;
+             }
++            PaletteStorage::Nibble(nibbles) => {
++                let flat = (y * DIM + z) * DIM + x;
++                if new_index < 16 {
++                    nibble_set(nibbles, flat, new_index as u8);
++                } else {
++                    // Upgrade Nibble -> Indexed (palette grew past 16 entries)
++                    let mut indices = unpack_nibbles_to_cube::<DIM>(nibbles);
++                    indices[y][z][x] = new_index as u8;
++                    self.storage = PaletteStorage::Indexed(indices);
++                }
++            }
+             PaletteStorage::Indexed(indices) => {
+                 if new_index <= 255 {
+                     indices[y][z][x] = new_index as u8;
+@@ -122,6 +267,9 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
+                     upgraded = true;
+                 }
+             }
++            PaletteStorage::CompressedLz4 { .. } => {
++                unreachable!("decompressed at top of set");
++            }
+         }
+ 
+         self.counts[original_index] -= 1;
+@@ -137,16 +285,37 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
+                 self.counts.shrink_to_fit();
+             }
+ 
+-            // If we are indexed, we need to update all indices because swap_remove changed indices
+-            if !upgraded && let PaletteStorage::Indexed(indices) = &mut self.storage {
+-                for row in indices.iter_mut() {
+-                    for col in row.iter_mut() {
+-                        for idx in col.iter_mut() {
+-                            if *idx as usize == last_index {
+-                                *idx = original_index as u8;
++            // If we are indexed or nibble-packed, update any references to `last_index`
++            // because swap_remove moved it into `original_index`.
++            if !upgraded {
++                match &mut self.storage {
++                    PaletteStorage::Indexed(indices) => {
++                        for row in indices.iter_mut() {
++                            for col in row.iter_mut() {
++                                for idx in col.iter_mut() {
++                                    if *idx as usize == last_index {
++                                        *idx = original_index as u8;
++                                    }
++                                }
+                             }
+                         }
+                     }
++                    PaletteStorage::Nibble(nibbles) => {
++                        let last = last_index as u8;
++                        let orig = original_index as u8;
++                        for byte in nibbles.iter_mut() {
++                            let mut lo = *byte & 0x0F;
++                            let mut hi = *byte >> 4;
++                            if lo == last {
++                                lo = orig;
++                            }
++                            if hi == last {
++                                hi = orig;
++                            }
++                            *byte = lo | (hi << 4);
++                        }
++                    }
++                    PaletteStorage::Dense(_) | PaletteStorage::CompressedLz4 { .. } => {}
+                 }
+             }
+         }
+@@ -188,7 +357,18 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+             Self::Homogeneous(palette[0])
+         } else {
+             // Heterogeneous cube, store the full data
+-            if palette.len() <= 256 && std::mem::size_of::<V>() > 1 {
++            if HeterogeneousPaletteData::<V, DIM>::can_use_nibble(palette.len()) {
++                let mut nibbles = vec![0u8; Self::VOLUME / 2].into_boxed_slice();
++                for (i, v) in cube.as_flattened().as_flattened().iter().enumerate() {
++                    let idx = palette.iter().position(|p| p == v).unwrap_or(0) as u8;
++                    nibble_set(&mut nibbles, i, idx);
++                }
++                Self::Heterogeneous(Box::new(HeterogeneousPaletteData {
++                    storage: PaletteStorage::Nibble(nibbles),
++                    palette,
++                    counts,
++                }))
++            } else if palette.len() <= 256 && std::mem::size_of::<V>() > 1 {
+                 let mut indices = Box::new([[[0u8; DIM]; DIM]; DIM]);
+                 for (i, v) in cube.as_flattened().as_flattened().iter().enumerate() {
+                     let idx = palette.iter().position(|p| p == v).unwrap_or(0);
+@@ -344,7 +524,15 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+             }
+         }
+ 
+-        let storage = dense_cube.map_or(PaletteStorage::Indexed(indices), PaletteStorage::Dense);
++        let storage = if let Some(cube) = dense_cube {
++            PaletteStorage::Dense(cube)
++        } else if HeterogeneousPaletteData::<V, DIM>::can_use_nibble(palette.len()) {
++            PaletteStorage::Nibble(pack_nibbles_from_bytes(
++                indices.as_flattened().as_flattened(),
++            ))
++        } else {
++            PaletteStorage::Indexed(indices)
++        };
+         Self::Heterogeneous(Box::new(HeterogeneousPaletteData {
+             storage,
+             palette,
+@@ -401,6 +589,55 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+                             })
+                         })
+                         .collect(),
++                    PaletteStorage::Nibble(nibbles) => {
++                        let bpe = usize::from(blocks_per_i64);
++                        let word_count = Self::VOLUME.div_ceil(bpe);
++                        let mut out = Vec::with_capacity(word_count);
++                        for word_idx in 0..word_count {
++                            let start = word_idx * bpe;
++                            let end = (start + bpe).min(Self::VOLUME);
++                            let mut acc = 0i64;
++                            for (index, flat) in (start..end).enumerate() {
++                                let key_index = nibble_get(nibbles, flat) as usize;
++                                debug_assert!((1 << bits_per_entry) > key_index);
++                                let packed_offset_index =
++                                    (key_index as u64) << (bits_per_entry as u64 * index as u64);
++                                acc |= packed_offset_index as i64;
++                            }
++                            out.push(acc);
++                        }
++                        out.into_boxed_slice()
++                    }
++                    PaletteStorage::CompressedLz4 { data, is_nibble } => {
++                        let expected = if *is_nibble {
++                            Self::VOLUME / 2
++                        } else {
++                            Self::VOLUME
++                        };
++                        let bpe = usize::from(blocks_per_i64);
++                        let word_count = Self::VOLUME.div_ceil(bpe);
++                        lz4_ram::with_decompressed(data, expected, |raw| {
++                            let mut out = Vec::with_capacity(word_count);
++                            for word_idx in 0..word_count {
++                                let start = word_idx * bpe;
++                                let end = (start + bpe).min(Self::VOLUME);
++                                let mut acc = 0i64;
++                                for (index, flat) in (start..end).enumerate() {
++                                    let key_index = if *is_nibble {
++                                        nibble_get(raw, flat) as usize
++                                    } else {
++                                        raw[flat] as usize
++                                    };
++                                    debug_assert!((1 << bits_per_entry) > key_index);
++                                    let packed_offset_index =
++                                        (key_index as u64) << (bits_per_entry as u64 * index as u64);
++                                    acc |= packed_offset_index as i64;
++                                }
++                                out.push(acc);
++                            }
++                            out.into_boxed_slice()
++                        })
++                    }
+                 };
+ 
+                 (data.palette.clone().into_boxed_slice(), packed_indices)
+@@ -427,7 +664,41 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+         let index_mask = (1 << bits_per_key) - 1;
+         let keys_per_i64 = 64 / bits_per_key;
+ 
+-        // Optimized path for indexed storage if palette is small enough
++        // Optimized path for nibble or indexed storage if palette is small enough
++        if HeterogeneousPaletteData::<V, DIM>::can_use_nibble(palette.len()) {
++            let mut nibbles = vec![0u8; Self::VOLUME / 2].into_boxed_slice();
++            let mut counts = vec![0u16; palette.len()];
++
++            let mut packed_data_iter = packed_data.iter();
++            let mut current_packed_word = *packed_data_iter.next().unwrap_or(&0);
++
++            for i in 0..Self::VOLUME {
++                let bit_index_in_word = i % keys_per_i64 as usize;
++                if bit_index_in_word == 0 && i > 0 {
++                    current_packed_word = *packed_data_iter.next().unwrap_or(&0);
++                }
++
++                let lookup_index = ((current_packed_word as u64)
++                    >> (bit_index_in_word as u64 * bits_per_key as u64))
++                    & index_mask;
++
++                let idx = lookup_index as usize;
++                if idx < palette.len() {
++                    nibble_set(&mut nibbles, i, idx as u8);
++                    counts[idx] += 1;
++                } else {
++                    warn!("Lookup index out of bounds! Defaulting...");
++                    counts[0] += 1;
++                }
++            }
++
++            return Self::Heterogeneous(Box::new(HeterogeneousPaletteData {
++                storage: PaletteStorage::Nibble(nibbles),
++                palette: palette.to_vec(),
++                counts,
++            }));
++        }
++
+         if palette.len() <= 256 && std::mem::size_of::<V>() > 1 {
+             let mut indices = Box::new([[[0u8; DIM]; DIM]; DIM]);
+             let mut counts = vec![0u16; palette.len()];
+@@ -577,10 +848,59 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+                         .iter()
+                         .map(|&idx| data.palette[idx as usize]),
+                 ),
++                PaletteStorage::Nibble(nibbles) => Box::new(
++                    (0..Self::VOLUME).map(|i| data.palette[nibble_get(nibbles, i) as usize]),
++                ),
++                PaletteStorage::CompressedLz4 {
++                    data: comp,
++                    is_nibble,
++                } => {
++                    let expected = if *is_nibble {
++                        Self::VOLUME / 2
++                    } else {
++                        Self::VOLUME
++                    };
++                    let raw = lz4_ram::decompress_to_vec(comp, expected);
++                    let is_nibble = *is_nibble;
++                    Box::new((0..Self::VOLUME).map(move |i| {
++                        let idx = if is_nibble {
++                            nibble_get(&raw, i)
++                        } else {
++                            raw[i]
++                        };
++                        data.palette[idx as usize]
++                    }))
++                }
+             },
+         }
+     }
+ 
++    /// Compresses this section's indices in RAM with LZ4 if it saves at least 25%.
++    /// Returns the number of bytes saved.
++    pub fn compress_lz4(&mut self) -> usize {
++        match self {
++            Self::Homogeneous(_) => 0,
++            Self::Heterogeneous(data) => data.compress_lz4(),
++        }
++    }
++
++    /// Restores an LZ4-compressed section back to its hot in-RAM representation.
++    pub fn decompress_lz4(&mut self) -> bool {
++        match self {
++            Self::Homogeneous(_) => false,
++            Self::Heterogeneous(data) => data.decompress_in_place(),
++        }
++    }
++
++    #[must_use]
++    pub const fn is_lz4_compressed(&self) -> bool {
++        matches!(
++            self,
++            Self::Heterogeneous(data)
++                if matches!(data.storage, PaletteStorage::CompressedLz4 { .. })
++        )
++    }
++
+     pub fn is_empty(&self) -> bool {
+         match self {
+             Self::Homogeneous(value) => *value == V::default(),
+@@ -596,24 +916,7 @@ impl<'a, V: Hash + Eq + Copy + Default, const DIM: usize> IntoIterator
+     type IntoIter = Box<dyn Iterator<Item = Self::Item> + 'a>;
+ 
+     fn into_iter(self) -> Self::IntoIter {
+-        match self {
+-            PalettedContainer::Homogeneous(registry_id) => Box::new(std::iter::repeat_n(
+-                *registry_id,
+-                PalettedContainer::<V, DIM>::VOLUME,
+-            )),
+-            PalettedContainer::Heterogeneous(data) => match &data.storage {
+-                PaletteStorage::Dense(cube) => {
+-                    Box::new(cube.as_flattened().as_flattened().iter().copied())
+-                }
+-                PaletteStorage::Indexed(indices) => Box::new(
+-                    indices
+-                        .as_flattened()
+-                        .as_flattened()
+-                        .iter()
+-                        .map(|&idx| data.palette[idx as usize]),
+-                ),
+-            },
+-        }
++        self.iter()
+     }
+ }
+ 
+@@ -1106,6 +1409,44 @@ impl BlockPalette {
+                     }
+                     out.extend_from_slice(indices.as_flattened().as_flattened());
+                 }
++                PaletteStorage::Nibble(nibbles) => {
++                    out.put_u8(1);
++                    out.put_u16(data.palette.len() as u16);
++                    for (&id, &count) in data.palette.iter().zip(&data.counts) {
++                        out.put_u16(id.as_u16());
++                        out.put_u16(count);
++                    }
++                    for &byte in nibbles {
++                        out.put_u8(byte & 0x0F);
++                        out.put_u8(byte >> 4);
++                    }
++                }
++                PaletteStorage::CompressedLz4 {
++                    data: comp,
++                    is_nibble,
++                } => {
++                    out.put_u8(1);
++                    out.put_u16(data.palette.len() as u16);
++                    for (&id, &count) in data.palette.iter().zip(&data.counts) {
++                        out.put_u16(id.as_u16());
++                        out.put_u16(count);
++                    }
++                    let expected = if *is_nibble {
++                        Self::VOLUME / 2
++                    } else {
++                        Self::VOLUME
++                    };
++                    lz4_ram::with_decompressed(comp, expected, |raw| {
++                        if *is_nibble {
++                            for &byte in raw {
++                                out.put_u8(byte & 0x0F);
++                                out.put_u8(byte >> 4);
++                            }
++                        } else {
++                            out.extend_from_slice(raw);
++                        }
++                    });
++                }
+                 PaletteStorage::Dense(cube) => {
+                     out.put_u8(2);
+                     for &id in cube.as_flattened().as_flattened() {
+@@ -1132,7 +1473,9 @@ impl BlockPalette {
+         match self {
+             Self::Homogeneous(id) => insert(*id),
+             Self::Heterogeneous(data) => match &data.storage {
+-                PaletteStorage::Indexed(_) => {
++                PaletteStorage::Indexed(_)
++                | PaletteStorage::Nibble(_)
++                | PaletteStorage::CompressedLz4 { .. } => {
+                     for &id in &data.palette {
+                         insert(id);
+                     }
+@@ -1168,6 +1511,42 @@ impl BlockPalette {
+                     }
+                     out.extend_from_slice(indices.as_flattened().as_flattened());
+                 }
++                PaletteStorage::Nibble(nibbles) => {
++                    out.put_u8(1);
++                    out.put_u16(data.palette.len() as u16);
++                    for &id in &data.palette {
++                        out.put_u16(idx_of(id));
++                    }
++                    for &byte in nibbles {
++                        out.put_u8(byte & 0x0F);
++                        out.put_u8(byte >> 4);
++                    }
++                }
++                PaletteStorage::CompressedLz4 {
++                    data: comp,
++                    is_nibble,
++                } => {
++                    out.put_u8(1);
++                    out.put_u16(data.palette.len() as u16);
++                    for &id in &data.palette {
++                        out.put_u16(idx_of(id));
++                    }
++                    let expected = if *is_nibble {
++                        Self::VOLUME / 2
++                    } else {
++                        Self::VOLUME
++                    };
++                    lz4_ram::with_decompressed(comp, expected, |raw| {
++                        if *is_nibble {
++                            for &byte in raw {
++                                out.put_u8(byte & 0x0F);
++                                out.put_u8(byte >> 4);
++                            }
++                        } else {
++                            out.extend_from_slice(raw);
++                        }
++                    });
++                }
+                 PaletteStorage::Dense(cube) => {
+                     out.put_u8(2);
+                     for &id in cube.as_flattened().as_flattened() {
+@@ -1244,8 +1623,15 @@ impl BlockPalette {
+                     }
+                     counts[*idx as usize] += 1;
+                 }
++                let storage = if HeterogeneousPaletteData::<BlockStateId, 16>::can_use_nibble(
++                    palette_len,
++                ) {
++                    PaletteStorage::Nibble(pack_nibbles_from_bytes(flat))
++                } else {
++                    PaletteStorage::Indexed(indices)
++                };
+                 Ok(Self::Heterogeneous(Box::new(HeterogeneousPaletteData {
+-                    storage: PaletteStorage::Indexed(indices),
++                    storage,
+                     palette,
+                     counts,
+                 })))
+@@ -1321,8 +1707,15 @@ impl BlockPalette {
+                     }
+                     counts[*idx as usize] += 1;
+                 }
++                let storage = if HeterogeneousPaletteData::<BlockStateId, 16>::can_use_nibble(
++                    palette_len,
++                ) {
++                    PaletteStorage::Nibble(pack_nibbles_from_bytes(flat))
++                } else {
++                    PaletteStorage::Indexed(indices)
++                };
+                 Ok(Self::Heterogeneous(Box::new(HeterogeneousPaletteData {
+-                    storage: PaletteStorage::Indexed(indices),
++                    storage,
+                     palette,
+                     counts,
+                 })))
+@@ -1373,6 +1766,46 @@ impl BiomePalette {
+                             out.put_u8(data.palette.get(idx as usize).copied().unwrap_or(0));
+                         }
+                     }
++                    PaletteStorage::Nibble(nibbles) => {
++                        for &byte in nibbles {
++                            out.put_u8(data.palette.get((byte & 0x0F) as usize).copied().unwrap_or(0));
++                            out.put_u8(data.palette.get((byte >> 4) as usize).copied().unwrap_or(0));
++                        }
++                    }
++                    PaletteStorage::CompressedLz4 {
++                        data: comp,
++                        is_nibble,
++                    } => {
++                        let expected = if *is_nibble {
++                            Self::VOLUME / 2
++                        } else {
++                            Self::VOLUME
++                        };
++                        lz4_ram::with_decompressed(comp, expected, |raw| {
++                            if *is_nibble {
++                                for &byte in raw {
++                                    out.put_u8(
++                                        data.palette
++                                            .get((byte & 0x0F) as usize)
++                                            .copied()
++                                            .unwrap_or(0),
++                                    );
++                                    out.put_u8(
++                                        data.palette
++                                            .get((byte >> 4) as usize)
++                                            .copied()
++                                            .unwrap_or(0),
++                                    );
++                                }
++                            } else {
++                                for &idx in raw {
++                                    out.put_u8(
++                                        data.palette.get(idx as usize).copied().unwrap_or(0),
++                                    );
++                                }
++                            }
++                        });
++                    }
+                 }
+             }
+         }
+@@ -1425,6 +1858,32 @@ impl BiomePalette {
+                     PaletteStorage::Indexed(indices) => {
+                         out.extend_from_slice(indices.as_flattened().as_flattened());
+                     }
++                    PaletteStorage::Nibble(nibbles) => {
++                        for &byte in nibbles {
++                            out.put_u8(byte & 0x0F);
++                            out.put_u8(byte >> 4);
++                        }
++                    }
++                    PaletteStorage::CompressedLz4 {
++                        data: comp,
++                        is_nibble,
++                    } => {
++                        let expected = if *is_nibble {
++                            Self::VOLUME / 2
++                        } else {
++                            Self::VOLUME
++                        };
++                        lz4_ram::with_decompressed(comp, expected, |raw| {
++                            if *is_nibble {
++                                for &byte in raw {
++                                    out.put_u8(byte & 0x0F);
++                                    out.put_u8(byte >> 4);
++                                }
++                            } else {
++                                out.extend_from_slice(raw);
++                            }
++                        });
++                    }
+                     PaletteStorage::Dense(cube) => {
+                         for &id in cube.as_flattened().as_flattened() {
+                             let local_idx =
+@@ -1852,4 +2311,66 @@ mod tests {
+             1
+         );
+     }
++
++    #[test]
++    fn nibble_and_lz4_palette_round_trip() {
++        use super::PaletteStorage;
++        let states = [
++            Block::AIR.default_state.id,
++            Block::STONE.default_state.id,
++            Block::WATER.default_state.id,
++            Block::DIRT.default_state.id,
++        ];
++        let mut palette = BlockPalette::from_fn(|_x, y, _z| states[(y / 4) % states.len()]);
++        assert!(matches!(
++            &palette,
++            PalettedContainer::Heterogeneous(d) if matches!(d.storage, PaletteStorage::Nibble(_))
++        ));
++
++        let saved = palette.compress_lz4();
++        assert!(
++            saved > 1000,
++            "expected LZ4 to save >1KB on layered section, saved {saved}"
++        );
++        assert!(palette.is_lz4_compressed());
++
++        for y in 0..16 {
++            for z in 0..16 {
++                for x in 0..16 {
++                    assert_eq!(palette.get(x, y, z), states[(y / 4) % states.len()]);
++                }
++            }
++        }
++        let net_while_cold = palette.convert_network();
++        assert!(palette.is_lz4_compressed());
++
++        let old = palette.set(3, 5, 7, Block::LAVA.default_state.id);
++        assert_eq!(old, states[1]);
++        assert!(!palette.is_lz4_compressed());
++        assert_eq!(palette.get(3, 5, 7), Block::LAVA.default_state.id);
++        assert_eq!(palette.get(0, 0, 0), states[0]);
++
++        let _ = palette.set(3, 5, 7, states[1]);
++        let net_hot = palette.convert_network();
++        assert_eq!(net_while_cold.packed_data, net_hot.packed_data);
++
++        for i in 0..20u16 {
++            palette.set(
++                i as usize % 16,
++                0,
++                i as usize / 16,
++                BlockStateId::new_or_air(i + 1),
++            );
++        }
++        assert!(matches!(
++            &palette,
++            PalettedContainer::Heterogeneous(d) if matches!(d.storage, PaletteStorage::Indexed(_))
++        ));
++        for i in 0..20u16 {
++            assert_eq!(
++                palette.get(i as usize % 16, 0, i as usize / 16),
++                BlockStateId::new_or_air(i + 1)
++            );
++        }
++    }
+ }
+diff --git a/crates/pumpkin-world/src/chunk_system/chunk_state.rs b/crates/pumpkin-world/src/chunk_system/chunk_state.rs
+index a485ca401..0d8e3ee9f 100644
+--- a/crates/pumpkin-world/src/chunk_system/chunk_state.rs
++++ b/crates/pumpkin-world/src/chunk_system/chunk_state.rs
+@@ -307,6 +307,7 @@ impl Chunk {
+                 sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
+                 preserved_tags: Mutex::new(NbtCompound::new()),
+                 structure_spawn_bounds: arc_swap::ArcSwapOption::empty(),
++                cold_compressed: AtomicBool::new(false),
+             })),
+         ) {
+             Self::Proto(proto) => proto,
+@@ -395,6 +396,7 @@ impl Chunk {
+             sky_light_height_cache: std::sync::atomic::AtomicU32::new(proto_chunk.sky_light_height),
+             preserved_tags: Mutex::new(proto_chunk.preserved_tags),
+             structure_spawn_bounds,
++            cold_compressed: AtomicBool::new(false),
+         };
+ 
+         // Worldgen already computed the cut -> persist it right away so the
+diff --git a/crates/pumpkin-world/src/chunk_system/schedule.rs b/crates/pumpkin-world/src/chunk_system/schedule.rs
+index 07ad1dece..3f5147611 100644
+--- a/crates/pumpkin-world/src/chunk_system/schedule.rs
++++ b/crates/pumpkin-world/src/chunk_system/schedule.rs
+@@ -27,6 +27,10 @@ use tracing::{debug, error, info, trace, warn};
+ /// Minimum time between the dependency garbage collections that level changes cause. Level
+ /// changes arrive per ticket change, so this batches them to one tick.
+ const DEPENDENCY_GC_INTERVAL: Duration = Duration::from_millis(50);
++/// Re-sorting the queue and cleaning up dependencies both walk everything pending, so with many
++/// players they could take the whole thread and leave the generation pool without tasks. Each waits
++/// this many times the duration of its last run before running again.
++const MAINTENANCE_SPACING: u32 = 4;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+ pub(crate) struct TaskPriority {
+@@ -90,6 +94,9 @@ pub struct GenerationSchedule {
+     running_gen_count: u16,
+     max_in_flight: u16,
+     queue_dirty: bool,
++    last_sort: Instant,
++    last_sort_cost: Duration,
++    last_dependency_gc_cost: Duration,
+     /// A level change lowered a target stage, so some dependencies may no longer be needed.
+     dependency_gc_pending: bool,
+     last_dependency_gc: Instant,
+@@ -154,7 +161,9 @@ impl GenerationSchedule {
+         ));
+ 
+         let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+-        let gen_threads = (cpus / 2).clamp(2, 16);
++        // All cores: the tick, network and IO threads sleep most of the time, and a flying player
++        // asks for far more chunks than half the cores can build (C2ME-like throughput).
++        let gen_threads = cpus.clamp(2, 32);
+         let generation_pool = Arc::new(
+             rayon::ThreadPoolBuilder::new()
+                 .num_threads(gen_threads)
+@@ -185,6 +194,9 @@ impl GenerationSchedule {
+                     running_gen_count: 0,
+                     max_in_flight,
+                     queue_dirty: false,
++                    last_sort: Instant::now(),
++                    last_sort_cost: Duration::ZERO,
++                    last_dependency_gc_cost: Duration::ZERO,
+                     dependency_gc_pending: false,
+                     last_dependency_gc: Instant::now(),
+                     recv_chunk,
+@@ -298,6 +310,23 @@ impl GenerationSchedule {
+         }
+     }
+ 
++    fn sort_queue_if_due(&mut self) {
++        if !self.queue_dirty || self.last_sort.elapsed() < self.last_sort_cost * MAINTENANCE_SPACING {
++            return;
++        }
++        let started = Instant::now();
++        self.sort_queue();
++        self.last_sort = Instant::now();
++        self.last_sort_cost = started.elapsed();
++        self.queue_dirty = false;
++    }
++
++    fn dependency_gc_due(&self) -> bool {
++        self.dependency_gc_pending
++            && self.last_dependency_gc.elapsed()
++                >= DEPENDENCY_GC_INTERVAL.max(self.last_dependency_gc_cost * MAINTENANCE_SPACING)
++    }
++
+     fn sort_queue(&mut self) {
+         if self.queue.is_empty() {
+             return;
+@@ -950,6 +979,9 @@ impl GenerationSchedule {
+                 holder.occupied_by = EdgeKey::null();
+             }
+         }
++        // `last_dependency_gc` marks the end of the run: the spacing starts from there.
++        self.last_dependency_gc_cost = self.last_dependency_gc.elapsed();
++        self.last_dependency_gc = Instant::now();
+     }
+ 
+     fn process_unload_queue(&mut self, level: &Level) {
+@@ -1591,9 +1623,7 @@ impl GenerationSchedule {
+             if self.resort_work(self.send_level.get()) {
+                 self.check_waiting_tasks();
+             }
+-            if self.dependency_gc_pending
+-                && self.last_dependency_gc.elapsed() >= DEPENDENCY_GC_INTERVAL
+-            {
++            if self.dependency_gc_due() {
+                 self.garbage_collect_dependencies();
+                 self.check_waiting_tasks();
+             }
+@@ -1616,10 +1646,7 @@ impl GenerationSchedule {
+             }
+ 
+             // 3. Re-sort if world state changed or new tasks added
+-            if self.queue_dirty {
+-                self.sort_queue();
+-                self.queue_dirty = false;
+-            }
++            self.sort_queue_if_due();
+ 
+             // 4. Process ready tasks in the queue (up to max_in_flight)
+             let mut io_batch = Vec::with_capacity(16);
+@@ -1648,7 +1675,7 @@ impl GenerationSchedule {
+ 
+                 // Cap total in-flight (CPU + IO) tasks so IO reads remain bounded while not
+                 // starving the CPU generation pool.
+-                if self.running_task_count >= self.max_in_flight + 64 {
++                if self.running_task_count >= self.max_in_flight + 128 {
+                     self.queue.push(task);
+                     break 'out2;
+                 }
+@@ -1730,7 +1757,7 @@ impl GenerationSchedule {
+                         holder.occupied = occupy;
+ 
+                         io_batch.push(node.pos);
+-                        if io_batch.len() >= 4
++                        if io_batch.len() >= 16
+                             && self
+                                 .io_read
+                                 .blocking_send(std::mem::take(&mut io_batch))
+@@ -1926,10 +1953,7 @@ impl GenerationSchedule {
+                                 "Restored {restored} stranded ready chunk tasks to generation queue"
+                             );
+                         }
+-                        if self.queue_dirty {
+-                            self.sort_queue();
+-                            self.queue_dirty = false;
+-                        }
++                        self.sort_queue_if_due();
+                         continue;
+                     }
+                     if self.blocked_stages.is_empty() {
+@@ -1944,12 +1968,9 @@ impl GenerationSchedule {
+                         self.check_waiting_tasks();
+                     }
+                 }
+-                if self.queue_dirty {
+-                    self.sort_queue();
+-                    self.queue_dirty = false;
+-                }
++                self.sort_queue_if_due();
+             } else if self.running_gen_count >= self.max_in_flight
+-                || self.running_task_count >= self.max_in_flight + 64
++                || self.running_task_count >= self.max_in_flight + 128
+             {
+                 // Queue has tasks, but we are at maximum in-flight capacity.
+                 // Wait for an in-flight worker to finish instead of busy-spinning.
+@@ -1967,10 +1988,7 @@ impl GenerationSchedule {
+                     }
+                     Err(crossbeam::channel::RecvTimeoutError::Disconnected) => break,
+                 }
+-                if self.queue_dirty {
+-                    self.sort_queue();
+-                    self.queue_dirty = false;
+-                }
++                self.sort_queue_if_due();
+             }
+         }
+         info!(
+diff --git a/crates/pumpkin-world/src/chunk_system/worker_logic.rs b/crates/pumpkin-world/src/chunk_system/worker_logic.rs
+index edaf26116..e9f06569c 100644
+--- a/crates/pumpkin-world/src/chunk_system/worker_logic.rs
++++ b/crates/pumpkin-world/src/chunk_system/worker_logic.rs
+@@ -55,9 +55,11 @@ fn needs_relighting(chunk: &crate::chunk::ChunkData, config: LightingEngineConfi
+     // Scan for any complex lighting data
+     let has_complex_light = engine.sky_light.iter().any(|lc| match lc {
+         LightContainer::Full(data) => data.iter().any(|&b| b != 0x00 && b != 0xFF),
++        LightContainer::Compressed(_) => true,
+         LightContainer::Empty(val) => *val != 0 && *val != 15,
+     }) || engine.block_light.iter().any(|lc| match lc {
+         LightContainer::Full(data) => data.iter().any(|&b| b != 0x00 && b != 0xFF),
++        LightContainer::Compressed(_) => true,
+         LightContainer::Empty(val) => *val != 0 && *val != 15,
+     });
+ 
+@@ -114,6 +116,9 @@ fn process_loaded_chunk(chunk: Arc<crate::chunk::ChunkData>, level: &Level) -> C
+             Chunk::Proto(Box::new(proto))
+         } else {
+             refresh_heightmaps(&chunk);
++            if crate::level::eager_structure_bounds() {
++                level.populate_structure_spawn_bounds(&chunk);
++            }
+             Chunk::Level(chunk)
+         }
+     } else {
+@@ -167,6 +172,7 @@ pub async fn io_read_work(
+                 .await;
+         });
+ 
++        let mut pending_cpu = Vec::with_capacity(batch_len);
+         for _ in 0..batch_len {
+             let Some(data) = t_recv.recv().await else {
+                 break;
+@@ -176,18 +182,19 @@ pub async fn io_read_work(
+                 Loaded(chunk) => {
+                     let pos = ChunkPos::new(chunk.x, chunk.z);
+                     let level = level.clone();
+-                    let result = run_cpu(move || process_loaded_chunk(chunk, &level)).await;
+-                    let received = match result {
+-                        Ok(processed) => RecvChunk::IO(processed),
+-                        Err(err) => RecvChunk::GenerationFailure {
+-                            pos,
+-                            stage: StagedChunkEnum::Empty,
+-                            error: err.to_string(),
+-                        },
+-                    };
+-                    if send.send((pos, received)).is_err() {
+-                        break;
+-                    }
++                    let send = send.clone();
++                    pending_cpu.push(tokio::spawn(async move {
++                        let result = run_cpu(move || process_loaded_chunk(chunk, &level)).await;
++                        let received = match result {
++                            Ok(processed) => RecvChunk::IO(processed),
++                            Err(err) => RecvChunk::GenerationFailure {
++                                pos,
++                                stage: StagedChunkEnum::Empty,
++                                error: err.to_string(),
++                            },
++                        };
++                        let _ = send.send((pos, received));
++                    }));
+                 }
+                 LoadedData::Error((
+                     pos,
+@@ -231,6 +238,9 @@ pub async fn io_read_work(
+                 }
+             }
+         }
++        for task in pending_cpu {
++            let _ = task.await;
++        }
+         let _ = fetch_task.await;
+     }
+     debug!("io read thread stop");
+diff --git a/crates/pumpkin-world/src/generation/block_state_provider.rs b/crates/pumpkin-world/src/generation/block_state_provider.rs
+index d6268edd3..3f7e48c2c 100644
+--- a/crates/pumpkin-world/src/generation/block_state_provider.rs
++++ b/crates/pumpkin-world/src/generation/block_state_provider.rs
+@@ -1,3 +1,6 @@
++use std::cell::RefCell;
++use std::rc::Rc;
++
+ use pumpkin_data::{Block, BlockState};
+ use pumpkin_util::{
+     DoublePerlinNoiseParametersCodec,
+@@ -15,6 +18,37 @@ use crate::generation::block_predicate::BlockPredicate;
+ use crate::generation::proto_chunk::GenerationCache;
+ use crate::world::{BlockAccessor, WorldPortalExt};
+ 
++/// The noise of a provider, built once per thread: shuffling its octaves takes thousands of random draws,
++/// and a provider is asked for one block at a time.
++fn sampler_of(seed: i64, noise: &DoublePerlinNoiseParametersCodec) -> Rc<DoublePerlinNoiseSampler> {
++    type Built = (i64, i32, Vec<f64>, Rc<DoublePerlinNoiseSampler>);
++    /// Far more than the providers there are, unless the features are loaded again and again.
++    const KEPT: usize = 128;
++    thread_local! {
++        static BUILT: RefCell<Vec<Built>> = const { RefCell::new(Vec::new()) };
++    }
++    BUILT.with_borrow_mut(|built| {
++        let known = built.iter().find(|(of, first, amplitudes, _)| {
++            *of == seed && *first == noise.first_octave && *amplitudes == noise.amplitudes
++        });
++        if let Some((.., sampler)) = known {
++            return Rc::clone(sampler);
++        }
++        let sampler = Rc::new(DoublePerlinNoiseSampler::new(
++            &mut RandomGenerator::Legacy(LegacyRand::from_seed(seed as u64)),
++            noise.first_octave,
++            &noise.amplitudes,
++            false,
++        ));
++        if built.len() == KEPT {
++            built.clear();
++        }
++        let amplitudes = noise.amplitudes.clone();
++        built.push((seed, noise.first_octave, amplitudes, Rc::clone(&sampler)));
++        sampler
++    })
++}
++
+ pub enum BlockStateProvider {
+     Simple(SimpleStateProvider),
+     Weighted(WeightedBlockStateProvider),
+@@ -285,12 +319,7 @@ pub struct DualNoiseBlockStateProvider {
+ impl DualNoiseBlockStateProvider {
+     #[must_use]
+     pub fn get(&self, pos: BlockPos) -> &'static BlockState {
+-        let sampler = DoublePerlinNoiseSampler::new(
+-            &mut RandomGenerator::Legacy(LegacyRand::from_seed(self.base.base.seed as u64)),
+-            self.slow_noise.first_octave,
+-            &self.slow_noise.amplitudes,
+-            false,
+-        );
++        let sampler = sampler_of(self.base.base.seed, &self.slow_noise);
+         let slow_noise =
+             self.get_slow_noise(pos.0.x as f64, pos.0.y as f64, pos.0.z as f64, &sampler);
+         let mapped = clamped_map(
+@@ -358,12 +387,7 @@ pub struct NoiseBlockStateProviderBase {
+ impl NoiseBlockStateProviderBase {
+     #[must_use]
+     pub fn get_noise(&self, pos: BlockPos) -> f64 {
+-        let sampler = DoublePerlinNoiseSampler::new(
+-            &mut RandomGenerator::Legacy(LegacyRand::from_seed(self.seed as u64)),
+-            self.noise.first_octave,
+-            &self.noise.amplitudes,
+-            false,
+-        );
++        let sampler = sampler_of(self.seed, &self.noise);
+         f64::from(sampler.sample(
+             pos.0.x as f64 * f64::from(self.scale),
+             pos.0.y as f64 * f64::from(self.scale),
+@@ -412,3 +436,36 @@ impl NoiseThresholdBlockStateProvider {
+         self.default_state
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_kept_noise_is_the_one_a_fresh_one_would_be() {
++        let bases = [(5, -4), (5, -6), (77, -4)].map(|(seed, first_octave)| {
++            let amplitudes = vec![1.375, 1.0, 1.5];
++            NoiseBlockStateProviderBase {
++                seed,
++                noise: DoublePerlinNoiseParametersCodec {
++                    first_octave,
++                    amplitudes,
++                },
++                scale: 0.5,
++            }
++        });
++        for at in 0..60 {
++            let pos = BlockPos::new(at * 7 - 200, at, 31 - at * 5);
++            for base in &bases {
++                let fresh = DoublePerlinNoiseSampler::new(
++                    &mut RandomGenerator::Legacy(LegacyRand::from_seed(base.seed as u64)),
++                    base.noise.first_octave,
++                    &base.noise.amplitudes,
++                    false,
++                );
++                let [x, y, z] = [pos.0.x, pos.0.y, pos.0.z].map(|v| f64::from(v) * 0.5);
++                assert_eq!(base.get_noise(pos), f64::from(fresh.sample(x, y, z)));
++            }
++        }
++    }
++}
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk.rs b/crates/pumpkin-world/src/generation/proto_chunk.rs
+index 9ad0fcd0e..7c3d06627 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk.rs
+@@ -693,6 +693,18 @@ impl ProtoChunk {
+ 
+         let height = i32::from(self.height());
+         let y_offset = section_data.min_y - i32::from(self.bottom_y());
++        // Sized once for the highest section with blocks: growing it section by section
++        // reallocates and copies the whole map each time.
++        let top_local_y = block_sections_guard
++            .iter()
++            .rposition(|palette| {
++                !matches!(palette, BlockPalette::Homogeneous(id) if *id == BlockStateId::AIR)
++            })
++            .map(|section_idx| (section_idx as i32 * 16 + 15 + y_offset).min(height - 1))
++            .filter(|local_y| *local_y >= 0);
++        if let Some(local_y) = top_local_y {
++            self.reserve_block_section(local_y);
++        }
+         for (section_idx, block_palette) in block_sections_guard.iter().enumerate() {
+             let section_base_y = section_idx as i32 * 16;
+ 
+diff --git a/crates/pumpkin-world/src/level.rs b/crates/pumpkin-world/src/level.rs
+index b9472e062..da8d6f16a 100644
+--- a/crates/pumpkin-world/src/level.rs
++++ b/crates/pumpkin-world/src/level.rs
+@@ -30,6 +30,7 @@ use pumpkin_data::dimension::Dimension;
+ use pumpkin_data::{Block, BlockStateId, block_properties::has_random_ticks, fluid::Fluid};
+ use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
+ use pumpkin_util::world_seed::Seed;
++use rayon::prelude::*;
+ use rustc_hash::{FxBuildHasher, FxHashSet};
+ use std::hash::Hash;
+ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+@@ -53,6 +54,23 @@ use tokio::{
+ };
+ use tokio_util::task::TaskTracker;
+ 
++/// Chunks one task samples for random ticks.
++const RANDOM_TICK_CHUNKS_PER_TASK: usize = 128;
++
++/// When enabled, chunks loaded from disk compute their `structure_spawn_bounds`
++/// in parallel on the chunk IO CPU pool before being published, avoiding main-thread
++/// stalls on `ChunkSend`.
++static EAGER_STRUCTURE_BOUNDS: AtomicBool = AtomicBool::new(false);
++
++pub fn set_eager_structure_bounds(enabled: bool) {
++    EAGER_STRUCTURE_BOUNDS.store(enabled, Ordering::Release);
++}
++
++#[must_use]
++pub fn eager_structure_bounds() -> bool {
++    EAGER_STRUCTURE_BOUNDS.load(Ordering::Acquire)
++}
++
+ pub type SyncChunk = Arc<ChunkData>;
+ pub type SyncEntityChunk = Arc<ChunkEntityData>;
+ 
+@@ -103,6 +121,8 @@ pub struct Level {
+     /// How many scheduled tick dispatches are running. Collecting a tick takes it out of its
+     /// chunk, so no chunk may unload until the tick ran. Vanilla unloads only between ticks.
+     tick_dispatches: Mutex<usize>,
++    /// Bumped by every block state write, so caches of block reads can tell they went stale.
++    block_epoch: AtomicU64,
+     loaded_entity_chunks: Arc<DashMap<Vector2<i32>, SyncEntityChunk, FxBuildHasher>>,
+     /// Chunks that may hold scheduled ticks. A plain set: iterating a `DashSet` allocates
+     /// per shard, every tick. Lock order: `loaded_chunks` shard, this set, then a scheduler.
+@@ -459,6 +479,7 @@ impl Level {
+             loaded_chunk_changes: Arc::new(SegQueue::new()),
+             finishing_veins: Mutex::default(),
+             tick_dispatches: Mutex::default(),
++            block_epoch: AtomicU64::new(0),
+             loaded_entity_chunks: Arc::default(),
+             scheduled_chunks: Mutex::default(),
+             entity_tick_updates: Mutex::default(),
+@@ -481,7 +502,7 @@ impl Level {
+         });
+ 
+         GenerationSchedule::create(
+-            4,
++            8,
+             level_ref.clone(),
+             level_channel,
+             listener,
+@@ -760,6 +781,99 @@ impl Level {
+         });
+     }
+ 
++    /// Decompresses any active (simulated) chunks that were previously LZ4-compressed while cold,
++    /// and compresses up to `max_compress` cold chunks outside `active_chunks` in RAM with LZ4.
++    pub fn maintain_cold_chunk_compression(
++        &self,
++        active_chunks: &rustc_hash::FxHashSet<Vector2<i32>>,
++        max_compress: usize,
++    ) {
++        // Hot path: ensure chunks inside simulation distance are decompressed.
++        for &pos in active_chunks {
++            if let Some(entry) = self.loaded_chunks.get(&pos) {
++                let chunk = entry.value();
++                if chunk.cold_compressed.load(Ordering::Relaxed) {
++                    chunk.decompress_hot();
++                }
++            }
++        }
++
++        if max_compress == 0 {
++            return;
++        }
++
++        let mut compressed = 0usize;
++        for entry in self.loaded_chunks.iter() {
++            if compressed >= max_compress {
++                break;
++            }
++            let pos = *entry.key();
++            if active_chunks.contains(&pos) {
++                continue;
++            }
++            let chunk = entry.value();
++            if chunk.cold_compressed.load(Ordering::Relaxed) {
++                continue;
++            }
++            chunk.compress_cold();
++            compressed += 1;
++        }
++    }
++
++    /// Adds the random tick samples of one chunk to `samples`.
++    fn sample_random_ticks(
++        &self,
++        pos: Vector2<i32>,
++        samples_per_section: i64,
++        samples: &mut Vec<RandomTickSample>,
++    ) {
++        let Some(chunk) = self.loaded_chunks.get(&pos) else {
++            return;
++        };
++        let chunk = chunk.value();
++        let chunk_x_base = chunk.x * 16;
++        let chunk_z_base = chunk.z * 16;
++
++        // Use the bitmask to skip sections
++        let mask = chunk.section.randomly_ticking_mask.load();
++        if mask.iter().all(|&word| word == 0) {
++            return;
++        }
++        let sections = chunk
++            .section
++            .block_sections
++            .read()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        let min_y = chunk.section.min_y;
++
++        for i in crate::chunk::iter_random_tick_sections(mask)
++            .take_while(|&i| i < chunk.section.count.min(sections.len()))
++        {
++            let y_base = min_y + (i as i32 * 16);
++            for _ in 0..samples_per_section {
++                let r = rand::random::<u32>();
++                let x_offset = (r & 0xF) as usize;
++                let z_offset = (r >> 8 & 0xF) as usize;
++                let y_in_section = ((r >> 4) & 0xF) as usize;
++
++                let block_state_id = sections[i].get(x_offset, y_in_section, z_offset);
++                let tick_block = has_random_ticks(block_state_id);
++                let tick_fluid = has_random_ticking_fluid(block_state_id);
++                if tick_block || tick_fluid {
++                    samples.push(RandomTickSample {
++                        position: BlockPos::new(
++                            chunk_x_base + x_offset as i32,
++                            y_base + y_in_section as i32,
++                            chunk_z_base + z_offset as i32,
++                        ),
++                        tick_block,
++                        tick_fluid,
++                    });
++                }
++            }
++        }
++    }
++
+     /// Advances the level tick and fills `ticks` (cleared first) with the due random and block
+     /// ticks. The fluid ticks come from `collect_fluid_ticks` once the block ticks ran.
+     pub fn get_tick_data(
+@@ -774,53 +888,20 @@ impl Level {
+         self.tick_clock.fetch_add(1, Ordering::Relaxed);
+         self.apply_entity_tick_updates(ticks);
+ 
+-        // 1. Process active chunks (random ticks, block entities)
+-        for pos in active_chunks {
+-            if let Some(chunk) = self.loaded_chunks.get(pos) {
+-                let chunk = chunk.value();
+-                let chunk_x_base = chunk.x * 16;
+-                let chunk_z_base = chunk.z * 16;
+-                let section_count = chunk.section.count;
+-
+-                // Use the bitmask to skip sections
+-                let mask = chunk.section.randomly_ticking_mask.load();
+-                if mask.iter().any(|&word| word != 0) {
+-                    let sections = chunk
+-                        .section
+-                        .block_sections
+-                        .read()
+-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+-                    let min_y = chunk.section.min_y;
+-
+-                    for i in crate::chunk::iter_random_tick_sections(mask)
+-                        .take_while(|&i| i < section_count.min(sections.len()))
+-                    {
+-                        let y_base = min_y + (i as i32 * 16);
+-                        for _ in 0..samples_per_section {
+-                            let r = rand::random::<u32>();
+-                            let x_offset = (r & 0xF) as usize;
+-                            let z_offset = (r >> 8 & 0xF) as usize;
+-                            let y_in_section = ((r >> 4) & 0xF) as usize;
+-
+-                            let block_state_id = sections[i].get(x_offset, y_in_section, z_offset);
+-                            let tick_block = has_random_ticks(block_state_id);
+-                            let tick_fluid = has_random_ticking_fluid(block_state_id);
+-                            if tick_block || tick_fluid {
+-                                ticks.random_ticks.push(RandomTickSample {
+-                                    position: BlockPos::new(
+-                                        chunk_x_base + x_offset as i32,
+-                                        y_base + y_in_section as i32,
+-                                        chunk_z_base + z_offset as i32,
+-                                    ),
+-                                    tick_block,
+-                                    tick_fluid,
+-                                });
+-                            }
+-                        }
++        // 1. Process active chunks (random ticks, block entities). Each sample reads a block
++        // somewhere else in memory, so with many active chunks it is worth several threads.
++        let positions: Vec<_> = active_chunks.iter().copied().collect();
++        ticks.random_ticks.par_extend(
++            positions
++                .par_chunks(RANDOM_TICK_CHUNKS_PER_TASK)
++                .flat_map_iter(|batch| {
++                    let mut samples = Vec::new();
++                    for pos in batch {
++                        self.sample_random_ticks(*pos, samples_per_section, &mut samples);
+                     }
+-                }
+-            }
+-        }
++                    samples
++                }),
++        );
+ 
+         // 2. Scheduled block ticks. Fluid ticks follow in `collect_fluid_ticks`.
+         self.snapshot_scheduled_chunks(ticks);
+@@ -1381,6 +1462,7 @@ impl Level {
+             );
+             if replaced_block_state_id != block_state_id {
+                 chunk.mark_dirty(true);
++                self.bump_block_epoch();
+             }
+             replaced_block_state_id
+         })
+@@ -1434,6 +1516,17 @@ impl Level {
+         self.entity_saver.sync_regions(positions).await
+     }
+ 
++    /// Changes whenever a block state is written anywhere in this level.
++    #[must_use]
++    pub fn block_epoch(&self) -> u64 {
++        self.block_epoch.load(Ordering::Acquire)
++    }
++
++    /// Marks block reads cached before this point as stale. Every block write calls it.
++    pub fn bump_block_epoch(&self) {
++        self.block_epoch.fetch_add(1, Ordering::AcqRel);
++    }
++
+     pub async fn write_chunks(&self, chunks_to_write: Vec<(Vector2<i32>, SyncChunk)>) {
+         if chunks_to_write.is_empty() {
+             return;
+@@ -1602,13 +1695,12 @@ impl Level {
+         self.try_get_biome(position).unwrap_or(&Biome::THE_VOID)
+     }
+ 
+-    pub fn with_structure_spawn_bounds<R>(
++    /// The structure boxes of `chunk`, worked out now if they are missing or came from another
++    /// generator.
++    pub fn populate_structure_spawn_bounds(
+         &self,
+-        position: &BlockPos,
+-        f: impl FnOnce(&[crate::chunk::ChunkStructureBounds]) -> R,
+-    ) -> Option<R> {
+-        let chunk_pos = position.chunk_position();
+-        let chunk = self.loaded_chunks.get(&chunk_pos)?.value().clone();
++        chunk: &ChunkData,
++    ) -> Arc<crate::chunk::StructureSpawnBounds> {
+         let world_gen = self.world_gen.load();
+         if let Some(cached) = chunk.structure_spawn_bounds.load().as_ref()
+             && cached
+@@ -1616,7 +1708,7 @@ impl Level {
+                 .as_ref()
+                 .is_none_or(|source| std::ptr::eq(source.as_ptr(), Arc::as_ptr(&world_gen)))
+         {
+-            return Some(f(&cached.bounds));
++            return cached.clone();
+         }
+         let mut failed = false;
+         let bounds = world_gen
+@@ -1645,7 +1737,17 @@ impl Level {
+         if !failed {
+             chunk.structure_spawn_bounds.store(Some(cached.clone()));
+         }
+-        Some(f(&cached.bounds))
++        cached
++    }
++
++    pub fn with_structure_spawn_bounds<R>(
++        &self,
++        position: &BlockPos,
++        f: impl FnOnce(&[crate::chunk::ChunkStructureBounds]) -> R,
++    ) -> Option<R> {
++        let chunk_pos = position.chunk_position();
++        let chunk = self.loaded_chunks.get(&chunk_pos)?.value().clone();
++        Some(f(&self.populate_structure_spawn_bounds(&chunk).bounds))
+     }
+ 
+     pub fn get_entity_chunk_sync(&self, pos: &Vector2<i32>) -> Option<SyncEntityChunk> {
+diff --git a/crates/pumpkin-world/src/poi/mod.rs b/crates/pumpkin-world/src/poi/mod.rs
+index 7c389827e..0976182e2 100644
+--- a/crates/pumpkin-world/src/poi/mod.rs
++++ b/crates/pumpkin-world/src/poi/mod.rs
+@@ -488,36 +488,15 @@ fn sort_records(records: &mut [PoiRecord], center: BlockPos) {
+     });
+ }
+ 
+-fn sections_at_distance(section: SectionPos, distance: i32) -> Vec<SectionPos> {
+-    if distance == 0 {
+-        return vec![section];
+-    }
+-
+-    let mut result = Vec::new();
+-    for dx in -distance..=distance {
+-        let dx_abs = dx.abs();
+-        for dy in -distance..=distance {
+-            let remaining = distance - dx_abs - dy.abs();
+-            if remaining < 0 {
+-                continue;
+-            }
+-            if remaining == 0 {
+-                result.push(SectionPos::new(section.x + dx, section.y + dy, section.z));
+-            } else {
+-                result.push(SectionPos::new(
+-                    section.x + dx,
+-                    section.y + dy,
+-                    section.z + remaining,
+-                ));
+-                result.push(SectionPos::new(
+-                    section.x + dx,
+-                    section.y + dy,
+-                    section.z - remaining,
+-                ));
+-            }
+-        }
+-    }
+-    result
++fn is_village_center(entries: &FxHashMap<(i32, i32, i32), PoiEntry>) -> bool {
++    entries.values().any(|entry| {
++        typed_record(entry).is_some_and(|record| {
++            record
++                .poi_type
++                .has_tag(&PointOfInterestType::MINECRAFT_VILLAGE)
++                && record.is_occupied()
++        })
++    })
+ }
+ 
+ /// Region-based POI storage using MCA format
+@@ -543,13 +522,15 @@ impl PoiStorage {
+         (chunk_x >> 5, chunk_z >> 5)
+     }
+ 
+-    fn region_path(&self, rx: i32, rz: i32) -> PathBuf {
+-        self.folder.join(format!("r.{rx}.{rz}.mca"))
++    fn region_path(folder: &Path, rx: i32, rz: i32) -> PathBuf {
++        folder.join(format!("r.{rx}.{rz}.mca"))
+     }
+ 
+     fn get_or_load_region(&mut self, rx: i32, rz: i32) -> &mut PoiRegion {
+-        let path = self.region_path(rx, rz);
++        let folder = &self.folder;
+         self.regions.entry((rx, rz)).or_insert_with(|| {
++            // Built only on a miss: this runs for every point of interest lookup.
++            let path = Self::region_path(folder, rx, rz);
+             PoiRegion::load(&path).unwrap_or_else(|e| {
+                 if path.exists() {
+                     warn!("Failed to load POI region {}: {}", path.display(), e);
+@@ -605,20 +586,6 @@ impl PoiStorage {
+         records
+     }
+ 
+-    fn is_village_center(&mut self, section: SectionPos) -> bool {
+-        let region = self.get_or_load_region(section.x >> 5, section.z >> 5);
+-        region.section_entries(section).is_some_and(|entries| {
+-            entries.values().any(|entry| {
+-                typed_record(entry).is_some_and(|record| {
+-                    record
+-                        .poi_type
+-                        .has_tag(&PointOfInterestType::MINECRAFT_VILLAGE)
+-                        && record.is_occupied()
+-                })
+-            })
+-        })
+-    }
+-
+     pub fn add(&mut self, pos: BlockPos, poi_type: &str) {
+         self.add_with_free_tickets(pos, poi_type, 0);
+     }
+@@ -811,16 +778,26 @@ impl PoiStorage {
+ 
+     pub const MAX_VILLAGE_DISTANCE: i32 = 6;
+ 
++    /// Distance in sections to the closest village section, or one past `MAX_VILLAGE_DISTANCE`.
++    ///
++    /// Mobs ask this often, so it walks the sections that hold points of interest instead of
++    /// probing every position in reach, most of which hold none.
+     pub fn sections_to_village(&mut self, section: SectionPos) -> i32 {
+-        for distance in 0..=Self::MAX_VILLAGE_DISTANCE {
+-            if sections_at_distance(section, distance)
+-                .into_iter()
+-                .any(|candidate| self.is_village_center(candidate))
+-            {
+-                return distance;
++        const REACH: i32 = PoiStorage::MAX_VILLAGE_DISTANCE;
++        let mut closest = REACH + 1;
++        for rx in ((section.x - REACH) >> 5)..=((section.x + REACH) >> 5) {
++            for rz in ((section.z - REACH) >> 5)..=((section.z + REACH) >> 5) {
++                for (candidate, entries) in &self.get_or_load_region(rx, rz).sections {
++                    let distance = (candidate.x - section.x).abs()
++                        + (candidate.y - section.y).abs()
++                        + (candidate.z - section.z).abs();
++                    if distance < closest && is_village_center(entries) {
++                        closest = distance;
++                    }
++                }
+             }
+         }
+-        Self::MAX_VILLAGE_DISTANCE + 1
++        closest
+     }
+ 
+     pub fn refresh_section(&mut self, section: SectionPos, found: &[(BlockPos, PoiType)]) {
+@@ -1193,6 +1170,11 @@ mod tests {
+             storage.sections_to_village(SectionPos::new(origin.x + 3, origin.y, origin.z)),
+             3
+         );
++        // Asked from the neighbouring region.
++        assert_eq!(
++            storage.sections_to_village(SectionPos::new(origin.x - 2, origin.y + 1, origin.z - 1)),
++            4
++        );
+         assert_eq!(
+             storage.sections_to_village(SectionPos::new(origin.x, origin.y, origin.z + 6)),
+             6

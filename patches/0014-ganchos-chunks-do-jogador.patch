@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 14:02:21 -0300
+Subject: [PATCH 14/14] ganchos: chunks do jogador
+
+- feat(hooks): a plugin hears which chunks each player's client holds
+---
+ crates/pumpkin-core/src/entity/player.rs    | 28 ++++++++++
+ crates/pumpkin-core/src/hooks.rs            | 33 +++++++++++
+ crates/pumpkin-core/src/net/chunk_sender.rs | 62 ++++++++++++++++++---
+ 3 files changed, 116 insertions(+), 7 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index dadaea348..6df3e9b32 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -1604,6 +1604,33 @@ impl Player {
+         }
+     }
+ 
++    /// Hands `hooks::CHUNK_WATCH` what changed about the chunks the client holds.
++    fn tell_chunk_watchers(&self, world: &World, player_chunk: Vector2<i32>) {
++        if !crate::hooks::watches_chunks()
++            || matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
++        {
++            return;
++        }
++        // Right after a reconnect this can be the new connection's player.
++        let Some(player) = world
++            .get_player_by_uuid(self.gameprofile.id)
++            .filter(|player| std::ptr::eq(Arc::as_ptr(player), self))
++        else {
++            return;
++        };
++        // The hook runs with the lock released: it may ask what the client holds.
++        let Ok(changes) = self
++            .chunk_sender
++            .try_lock()
++            .map(|mut sender| sender.take_watch_log(player_chunk))
++        else {
++            return;
++        };
++        if !changes.is_empty() {
++            crate::hooks::chunks_watched(&player, &changes);
++        }
++    }
++
+     /// Takes a place in the client's queue for the chunks this tick sends and has them built off
+     /// the tick. What changes in a chunk from here on is queued behind it, so whichever state of
+     /// it is sent, the client ends up with the last one.
+@@ -4047,6 +4074,7 @@ impl Player {
+             self.follow_distance_limits(&server, &world);
+         }
+         let player_chunk = self.get_entity().chunk_pos.load();
++        self.tell_chunk_watchers(&world, player_chunk);
+         let epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
+         let version = match self.client.as_ref() {
+             ClientPlatform::Java(java_client) => java_client.version.load(),
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index b34041e01..bfa87cc19 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -3,6 +3,7 @@
+ //! The server only asks; every rule lives in the caller. Each hook is off until something is
+ //! installed, and off costs one atomic load, so the common path stays as it was.
+ 
++use pumpkin_util::math::vector2::Vector2;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+@@ -273,6 +274,38 @@ pub static PRESENCE: Slot<EntityPresence> = Slot::new();
+ pub fn entity_presence(world: &World, entity: &Arc<dyn EntityBase>, present: bool) {
+     PRESENCE.with(|hook| hook(world, entity, present));
+ }
++
++/// What changed about the chunks a player's client holds.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ChunkWatch {
++    /// The chunk reached the client (again, when it is re-sent).
++    Watch(Vector2<i32>),
++    /// The client no longer holds it.
++    Unwatch(Vector2<i32>),
++    /// The player is in this chunk now.
++    Center(Vector2<i32>),
++    /// The client threw its whole world away (another world): it holds no chunk, and none of the
++    /// entities that were sent to it.
++    Reset,
++}
++
++/// Told from the player's tick, in the order they happened, the changes of the chunks `player`'s
++/// client holds, so that whoever draws things for them does it when the chunk arrives instead of
++/// asking where every player is. A player who leaves is not told anything more.
++pub type ChunkWatched = dyn Fn(&Arc<Player>, &[ChunkWatch]) + Send + Sync;
++
++pub static CHUNK_WATCH: Slot<ChunkWatched> = Slot::new();
++
++/// `true` while somebody listens: nothing is noted down otherwise.
++#[must_use]
++pub fn watches_chunks() -> bool {
++    CHUNK_WATCH.is_set()
++}
++
++/// Tells the chunk watch hook, if one is installed, of `changes`.
++pub fn chunks_watched(player: &Arc<Player>, changes: &[ChunkWatch]) {
++    CHUNK_WATCH.with(|hook| hook(player, changes));
++}
+ pub static EQUIPMENT: Slot<EquipmentChanged> = Slot::new();
+ pub static TICKED: Slot<EntityTicked> = Slot::new();
+ 
+diff --git a/crates/pumpkin-core/src/net/chunk_sender.rs b/crates/pumpkin-core/src/net/chunk_sender.rs
+index 4845ea5f5..642ef4be3 100644
+--- a/crates/pumpkin-core/src/net/chunk_sender.rs
++++ b/crates/pumpkin-core/src/net/chunk_sender.rs
+@@ -23,6 +23,7 @@ use pumpkin_world::chunk::ChunkData;
+ use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
+ use pumpkin_world::level::{Level, SyncChunk};
+ 
++use crate::hooks::{self, ChunkWatch};
+ use crate::net::ClientPlatform;
+ use crate::net::java::{ChunkSlot, Enqueued, JavaClient};
+ 
+@@ -412,6 +413,10 @@ pub struct ChunkSender {
+     pub desired_rate: f32,
+     pub send_quota: f32,
+     pub max_in_flight: u16,
++    /// What `hooks::CHUNK_WATCH` has not been told yet; stays empty while nobody listens.
++    watch_log: Vec<ChunkWatch>,
++    /// The player's chunk as last told.
++    told_center: Option<Vector2<i32>>,
+ }
+ 
+ impl ChunkSender {
+@@ -431,6 +436,8 @@ impl ChunkSender {
+             desired_rate: INITIAL_CHUNKS_PER_TICK,
+             send_quota: 0.0,
+             max_in_flight: 1,
++            watch_log: Vec::new(),
++            told_center: None,
+         }
+     }
+ 
+@@ -444,6 +451,26 @@ impl ChunkSender {
+         self.sender_state = Arc::new(());
+         self.in_flight_batches = 0;
+         self.send_quota = 0.0;
++        // What was not told yet is of chunks that are gone.
++        self.watch_log.clear();
++        self.told_center = None;
++        self.note(ChunkWatch::Reset);
++    }
++
++    fn note(&mut self, change: ChunkWatch) {
++        if hooks::watches_chunks() {
++            self.watch_log.push(change);
++        }
++    }
++
++    /// The changes since the last call, for `hooks::CHUNK_WATCH`; `center` is the chunk the player
++    /// is in.
++    pub fn take_watch_log(&mut self, center: Vector2<i32>) -> Vec<ChunkWatch> {
++        if self.told_center != Some(center) {
++            self.told_center = Some(center);
++            self.note(ChunkWatch::Center(center));
++        }
++        std::mem::take(&mut self.watch_log)
+     }
+ 
+     #[must_use]
+@@ -470,6 +497,7 @@ impl ChunkSender {
+                 self.awaiting_delivery.remove(&pos);
+                 self.encode_failures.remove(&pos);
+                 delivered.push(pos);
++                self.note(ChunkWatch::Watch(pos));
+             } else if let Some(i) = awaiting.earlier.iter().position(|&t| t == token) {
+                 // A superseded dispatch queued the chunk, so the client holds a copy now
+                 awaiting.earlier.swap_remove(i);
+@@ -546,8 +574,9 @@ impl ChunkSender {
+                 self.awaiting_delivery.remove(&pos);
+                 if held_before {
+                     ready.push(pos);
+-                } else {
+-                    self.sent_chunks.remove(&pos);
++                    self.note(ChunkWatch::Watch(pos));
++                } else if self.sent_chunks.remove(&pos) {
++                    self.note(ChunkWatch::Unwatch(pos));
+                 }
+             }
+ 
+@@ -598,6 +627,7 @@ impl ChunkSender {
+         self.awaiting_delivery.remove(&pos);
+         self.encode_failures.remove(&pos);
+         self.sent_chunks.insert(pos);
++        self.note(ChunkWatch::Watch(pos));
+     }
+ 
+     pub const fn on_batch_acknowledged(&mut self, client_requested_rate: f32) -> bool {
+@@ -632,11 +662,13 @@ impl ChunkSender {
+         self.awaiting_delivery.remove(&pos);
+         self.encode_failures.remove(&pos);
+         self.parked_chunks.remove(&pos);
+-        if self.sent_chunks.remove(&pos)
+-            && let ClientPlatform::Java(java_client) = client
+-            && !java_client.is_closed()
+-        {
+-            java_client.try_send_packet(&CUnloadChunk::new(pos.x, pos.y));
++        if self.sent_chunks.remove(&pos) {
++            self.note(ChunkWatch::Unwatch(pos));
++            if let ClientPlatform::Java(java_client) = client
++                && !java_client.is_closed()
++            {
++                java_client.try_send_packet(&CUnloadChunk::new(pos.x, pos.y));
++            }
+         }
+     }
+ 
+@@ -910,6 +942,22 @@ mod tests {
+         CachedChunkBiomeResolver::new(chunk, &DashMap::default(), 0).fill_sections()
+     }
+ 
++    #[test]
++    fn the_watch_log_tells_what_the_client_holds_in_order() {
++        let listener = |_: &Arc<crate::entity::player::Player>, _: &[ChunkWatch]| {};
++        hooks::CHUNK_WATCH.set(Some(Arc::new(listener) as Arc<hooks::ChunkWatched>));
++        let (a, b) = (Vector2::new(1, 2), Vector2::new(3, 4));
++        let mut sender = ChunkSender::new();
++        sender.mark_sent_out_of_band(a);
++        assert_eq!(sender.take_watch_log(b), [ChunkWatch::Watch(a), ChunkWatch::Center(b)]);
++        // The same chunk as before: nothing to tell.
++        assert_eq!(sender.take_watch_log(b), []);
++        sender.mark_sent_out_of_band(a);
++        sender.reset();
++        // What was not told yet went with the reset, and the centre is told again.
++        assert_eq!(sender.take_watch_log(b), [ChunkWatch::Reset, ChunkWatch::Center(b)]);
++    }
++
+     #[test]
+     fn reused_encode_buffers_carry_nothing_over_to_the_next_chunk() {
+         let large = ChunkData::empty_sync(0, 0);

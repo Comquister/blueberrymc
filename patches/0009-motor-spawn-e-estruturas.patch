@@ -1,0 +1,1017 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 14:02:18 -0300
+Subject: [PATCH 09/14] motor: spawn e estruturas
+
+- feat(spawn): natural spawning asks a plugin before each mob (type, position, reason)
+- perf: cache natural terrain biomes, lock-free player team name, and cap thread pools
+- feat(worldgen): a layer can refuse a structure where the ground does not suit it
+- feat(worldgen): a layer can refuse a vanilla structure by where its pieces lie
+---
+ crates/pumpkin-core/src/entity/player.rs      |  72 ++++++---
+ crates/pumpkin-core/src/plugin/spawn_hook.rs  |  32 ++++
+ crates/pumpkin-core/src/server/mod.rs         |   8 +-
+ .../pumpkin-core/src/world/scoreboard/mod.rs  |  28 +++-
+ .../src/world/spawner/natural_spawner.rs      |  17 +++
+ crates/pumpkin-world/src/chunk/io/pool.rs     |   8 +-
+ .../src/chunk_system/generation_cache.rs      |  17 +++
+ .../src/chunk_system/schedule.rs              |   7 +-
+ .../src/generation/generator/mod.rs           | 144 ++++++++++++++++--
+ crates/pumpkin-world/src/generation/layer.rs  |  24 ++-
+ .../src/generation/proto_chunk_test/layer.rs  | 116 +++++++++++++-
+ .../src/generation/structure/extra.rs         |  16 +-
+ .../src/generation/structure/mod.rs           |   7 +-
+ .../generation/structure/structures/mod.rs    |  12 ++
+ crates/pumpkin/src/main.rs                    |  13 +-
+ 15 files changed, 476 insertions(+), 45 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index d15ec7ca3..698c7b6a2 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -63,6 +63,11 @@ pub enum CustomScoreboard {
+     Bedrock(BedrockScoreboard),
+ }
+ 
++struct CachedTeam {
++    version: u64,
++    name: Option<String>,
++}
++
+ impl From<Scoreboard> for CustomScoreboard {
+     fn from(sb: Scoreboard) -> Self {
+         Self::Java(sb)
+@@ -111,6 +116,7 @@ impl JavaPlayer<'_> {
+             Some(CustomScoreboard::Java(board)) => board,
+             Some(CustomScoreboard::Bedrock(_)) if scoreboard.is_none() => {
+                 *custom = None;
++                crate::world::scoreboard::bump_team_version();
+                 return;
+             }
+             None if scoreboard.is_none() => return,
+@@ -124,6 +130,7 @@ impl JavaPlayer<'_> {
+                 .send_to_player(player);
+         }
+         *custom = scoreboard.map(CustomScoreboard::Java);
++        crate::world::scoreboard::bump_team_version();
+     }
+ 
+     pub fn reset_scoreboard(&self) {
+@@ -176,6 +183,7 @@ impl BedrockPlayer<'_> {
+             }
+             Some(CustomScoreboard::Java(_)) if scoreboard.is_none() => {
+                 *custom = None;
++                crate::world::scoreboard::bump_team_version();
+                 return;
+             }
+             None if scoreboard.is_none() => return,
+@@ -186,6 +194,7 @@ impl BedrockPlayer<'_> {
+             }
+         }
+         *custom = scoreboard.map(CustomScoreboard::Bedrock);
++        crate::world::scoreboard::bump_team_version();
+         if ready {
+             match custom.as_ref() {
+                 Some(CustomScoreboard::Bedrock(board)) => board.send_to_player(player),
+@@ -836,6 +845,7 @@ pub struct Player {
+     pub per_player_time: AtomicCell<Option<(u64, bool)>>,
+     pub per_player_weather: AtomicCell<Option<PlayerWeather>>,
+     pub custom_scoreboard: std::sync::Mutex<Option<CustomScoreboard>>,
++    cached_team: ArcSwap<CachedTeam>,
+     pub compass_target: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
+     pub respawn_location: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
+     pub hidden_players: Mutex<std::collections::HashSet<uuid::Uuid>>,
+@@ -1197,6 +1207,10 @@ impl Player {
+             per_player_time: AtomicCell::new(None),
+             per_player_weather: AtomicCell::new(None),
+             custom_scoreboard: std::sync::Mutex::new(None),
++            cached_team: ArcSwap::from_pointee(CachedTeam {
++                version: 0,
++                name: None,
++            }),
+             compass_target: AtomicCell::new(None),
+             respawn_location: AtomicCell::new(None),
+             hidden_players: Mutex::new(std::collections::HashSet::new()),
+@@ -5174,6 +5188,7 @@ impl Player {
+             .custom_scoreboard
+             .lock()
+             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
++        crate::world::scoreboard::bump_team_version();
+         self.send_scoreboard();
+     }
+ 
+@@ -5245,6 +5260,7 @@ impl Player {
+                 }
+             }
+             *custom = Some(board);
++            crate::world::scoreboard::bump_team_version();
+         }
+         custom
+     }
+@@ -5332,27 +5348,41 @@ impl Player {
+     }
+ 
+     pub fn get_team_name(&self) -> Option<String> {
+-        let guard = self
+-            .custom_scoreboard
+-            .lock()
+-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+-        if let Some(CustomScoreboard::Java(sb)) = guard.as_ref()
+-            && !sb.get_teams().is_empty()
+-            && let Some(team) = sb.get_entity_team(&self.gameprofile.name)
+-        {
+-            return Some(team.name.clone());
+-        }
+-        drop(guard);
+-        let world = self.world();
+-        let sb = world
+-            .scoreboard
+-            .lock()
+-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+-        if sb.get_teams().is_empty() {
+-            return None;
+-        }
+-        sb.get_entity_team(&self.gameprofile.name)
+-            .map(|team| team.name.clone())
++        let current_version = crate::world::scoreboard::team_version();
++        let cached = self.cached_team.load();
++        if cached.version == current_version {
++            return cached.name.clone();
++        }
++        let team_name = {
++            let guard = self
++                .custom_scoreboard
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            if let Some(CustomScoreboard::Java(sb)) = guard.as_ref()
++                && !sb.get_teams().is_empty()
++                && let Some(team) = sb.get_entity_team(&self.gameprofile.name)
++            {
++                Some(team.name.clone())
++            } else {
++                drop(guard);
++                let world = self.world();
++                let sb = world
++                    .scoreboard
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner);
++                if sb.get_teams().is_empty() {
++                    None
++                } else {
++                    sb.get_entity_team(&self.gameprofile.name)
++                        .map(|team| team.name.clone())
++                }
++            }
++        };
++        self.cached_team.store(Arc::new(CachedTeam {
++            version: current_version,
++            name: team_name.clone(),
++        }));
++        team_name
+     }
+ 
+     pub fn set_compass_target(&self, pos: pumpkin_util::math::position::BlockPos) {
+diff --git a/crates/pumpkin-core/src/plugin/spawn_hook.rs b/crates/pumpkin-core/src/plugin/spawn_hook.rs
+index d755847ea..55f07e380 100644
+--- a/crates/pumpkin-core/src/plugin/spawn_hook.rs
++++ b/crates/pumpkin-core/src/plugin/spawn_hook.rs
+@@ -3,8 +3,11 @@
+ 
+ use std::sync::{Arc, OnceLock};
+ 
++use pumpkin_data::entity::EntityType;
+ use pumpkin_util::math::position::BlockPos;
++use pumpkin_util::math::vector3::Vector3;
+ 
++use crate::entity::mob::spawn::EntitySpawnReason;
+ use crate::entity::player::Player;
+ use crate::world::World;
+ 
+@@ -28,9 +31,12 @@ impl Default for PlayerSpawnRules {
+ 
+ type PlayerHook = Box<dyn Fn(&Arc<Player>) -> PlayerSpawnRules + Send + Sync>;
+ type PositionHook = Box<dyn Fn(&Arc<World>, BlockPos) -> bool + Send + Sync>;
++type NaturalHook =
++    Box<dyn Fn(&Arc<World>, &'static EntityType, Vector3<f64>, EntitySpawnReason) -> bool + Send + Sync>;
+ 
+ static PLAYER_HOOK: OnceLock<PlayerHook> = OnceLock::new();
+ static POSITION_HOOK: OnceLock<PositionHook> = OnceLock::new();
++static NATURAL_HOOK: OnceLock<NaturalHook> = OnceLock::new();
+ 
+ /// Installs the per player rules (first call wins). Asked for every player each spawning tick.
+ pub fn set_player_spawn_rules_hook(
+@@ -47,6 +53,21 @@ pub fn set_monster_position_hook(
+     POSITION_HOOK.set(Box::new(hook)).is_ok()
+ }
+ 
++/// Installs the natural spawn check (first call wins). Asked for every mob that natural spawning
++/// (`EntitySpawnReason::Natural`) or chunk generation (`EntitySpawnReason::ChunkGeneration`) is about
++/// to create, before the entity is built: `false` makes the server drop that mob (it counts as
++/// handled, no retry), so a plugin that wants to put a mob of its own there can do it by itself.
++/// Asked from worker threads: answer fast and never spawn or touch the world from inside, schedule
++/// it instead.
++pub fn set_natural_spawn_hook(
++    hook: impl Fn(&Arc<World>, &'static EntityType, Vector3<f64>, EntitySpawnReason) -> bool
++    + Send
++    + Sync
++    + 'static,
++) -> bool {
++    NATURAL_HOOK.set(Box::new(hook)).is_ok()
++}
++
+ pub(crate) fn rules_for(player: &Arc<Player>) -> PlayerSpawnRules {
+     PLAYER_HOOK
+         .get()
+@@ -56,3 +77,14 @@ pub(crate) fn rules_for(player: &Arc<Player>) -> PlayerSpawnRules {
+ pub(crate) fn monster_allowed_at(world: &Arc<World>, pos: BlockPos) -> bool {
+     POSITION_HOOK.get().is_none_or(|hook| hook(world, pos))
+ }
++
++pub(crate) fn natural_spawn_allowed(
++    world: &Arc<World>,
++    entity_type: &'static EntityType,
++    pos: Vector3<f64>,
++    reason: EntitySpawnReason,
++) -> bool {
++    NATURAL_HOOK
++        .get()
++        .is_none_or(|hook| hook(world, entity_type, pos, reason))
++}
+diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
+index 654748961..908f3444b 100644
+--- a/crates/pumpkin-core/src/server/mod.rs
++++ b/crates/pumpkin-core/src/server/mod.rs
+@@ -390,7 +390,13 @@ impl Server {
+             management_settings,
+         ));
+ 
+-        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
++        let detected_cpus =
++            std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
++        let cpus = std::env::var("BLUEBERRY_CPUS")
++            .ok()
++            .and_then(|v| v.parse::<usize>().ok())
++            .filter(|&v| v >= 1)
++            .map_or(detected_cpus, |cap| detected_cpus.min(cap));
+         let sim_threads = (cpus * 2 / 3).clamp(2, 16);
+         let simulation_pool = Arc::new(
+             rayon::ThreadPoolBuilder::new()
+diff --git a/crates/pumpkin-core/src/world/scoreboard/mod.rs b/crates/pumpkin-core/src/world/scoreboard/mod.rs
+index fc164429c..ec38c922d 100644
+--- a/crates/pumpkin-core/src/world/scoreboard/mod.rs
++++ b/crates/pumpkin-core/src/world/scoreboard/mod.rs
+@@ -1,5 +1,20 @@
+ use rustc_hash::{FxHashMap, FxHashSet};
+ use std::hash::{DefaultHasher, Hash, Hasher};
++use std::sync::atomic::{AtomicU64, Ordering};
++
++/// Monotonic generation counter bumped whenever any scoreboard's teams or team memberships
++/// change, allowing `Player::get_team_name()` to serve cached answers lock-free.
++static TEAM_VERSION: AtomicU64 = AtomicU64::new(1);
++
++#[inline]
++pub(crate) fn team_version() -> u64 {
++    TEAM_VERSION.load(Ordering::Acquire)
++}
++
++#[inline]
++pub(crate) fn bump_team_version() {
++    TEAM_VERSION.fetch_add(1, Ordering::Release);
++}
+ 
+ use pumpkin_data::scoreboard::ScoreboardDisplaySlot;
+ use pumpkin_protocol::{
+@@ -218,7 +233,11 @@ impl Scoreboard {
+     }
+ 
+     pub fn get_team_mut(&mut self, name: &str) -> Option<&mut Team> {
+-        self.teams.get_mut(name)
++        let team = self.teams.get_mut(name);
++        if team.is_some() {
++            bump_team_version();
++        }
++        team
+     }
+ 
+     #[must_use]
+@@ -551,6 +570,7 @@ impl Scoreboard {
+         });
+ 
+         self.teams.insert(team.name.clone(), team);
++        bump_team_version();
+     }
+ 
+     pub fn create_team(&mut self, target: &impl ScoreboardTarget, team: Team) {
+@@ -581,6 +601,7 @@ impl Scoreboard {
+         });
+ 
+         self.teams.insert(team.name.clone(), team);
++        bump_team_version();
+     }
+ 
+     pub fn remove_team(&mut self, target: &impl ScoreboardTarget, name: &str) {
+@@ -597,6 +618,7 @@ impl Scoreboard {
+         });
+ 
+         self.teams.remove(name);
++        bump_team_version();
+     }
+ 
+     pub fn add_player_to_team(
+@@ -620,6 +642,7 @@ impl Scoreboard {
+ 
+         if let Some(team) = self.teams.get_mut(team_name) {
+             team.players.push(player.clone());
++            bump_team_version();
+             target.send_je(&CSetPlayerTeam {
+                 team_name: team_name.to_string(),
+                 method: TeamMethod::AddPlayers,
+@@ -655,6 +678,7 @@ impl Scoreboard {
+         });
+ 
+         team.players.retain(|p| p != player);
++        bump_team_version();
+     }
+ 
+     pub fn clear_team_players(&mut self, target: &impl ScoreboardTarget, team_name: &str) {
+@@ -679,6 +703,7 @@ impl Scoreboard {
+         });
+ 
+         team.players.clear();
++        bump_team_version();
+     }
+ 
+     pub(crate) fn remove_from_java_player(&self, player: &Player) {
+@@ -1428,6 +1453,7 @@ impl ScoreboardBuilder {
+     #[must_use]
+     pub fn team(mut self, team: Team) -> Self {
+         self.scoreboard.teams.insert(team.name.clone(), team);
++        bump_team_version();
+         self
+     }
+ 
+diff --git a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+index a6ba4505b..19d9d14e5 100644
+--- a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
++++ b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+@@ -796,6 +796,17 @@ pub fn spawn_mobs_for_chunk_generation(
+                         continue;
+                     }
+ 
++                    if !spawn_hook::natural_spawn_allowed(
++                        world,
++                        entity_type,
++                        spawn_pos_f64,
++                        reason,
++                    ) {
++                        // A plugin took this mob over: it counts as spawned, no retry.
++                        success = true;
++                        continue;
++                    }
++
+                     let entity = from_type(entity_type, spawn_pos_f64, world, Uuid::new_v4());
+                     entity
+                         .get_entity()
+@@ -986,6 +997,12 @@ pub fn spawn_category_for_position(
+                 ) && spawn_state.can_spawn(entity_type, &check_pos, world)
+                     && (category.id != MobCategory::MONSTER.id
+                         || spawn_hook::monster_allowed_at(world, check_pos))
++                    && spawn_hook::natural_spawn_allowed(
++                        world,
++                        entity_type,
++                        Vector3::new(xx, f64::from(y_start), zz),
++                        crate::entity::mob::spawn::EntitySpawnReason::Natural,
++                    )
+                 {
+                     let spawn_pos_f64 = Vector3::new(xx, f64::from(y_start), zz);
+                     let entity = from_type(entity_type, spawn_pos_f64, world, Uuid::new_v4());
+diff --git a/crates/pumpkin-world/src/chunk/io/pool.rs b/crates/pumpkin-world/src/chunk/io/pool.rs
+index dbca0cb40..c92a77538 100644
+--- a/crates/pumpkin-world/src/chunk/io/pool.rs
++++ b/crates/pumpkin-world/src/chunk/io/pool.rs
+@@ -45,7 +45,13 @@ pub fn init_io_pool(threads: usize) {
+ 
+ fn build_io_pool(threads: usize) -> Option<ThreadPool> {
+     let threads = if threads == 0 {
+-        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
++        let detected_cpus =
++            std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
++        let cpus = std::env::var("BLUEBERRY_CPUS")
++            .ok()
++            .and_then(|v| v.parse::<usize>().ok())
++            .filter(|&v| v >= 1)
++            .map_or(detected_cpus, |cap| detected_cpus.min(cap));
+         cpus.clamp(MIN_IO_THREADS, MAX_IO_THREADS)
+     } else {
+         threads
+diff --git a/crates/pumpkin-world/src/chunk_system/generation_cache.rs b/crates/pumpkin-world/src/chunk_system/generation_cache.rs
+index f9634c753..9ac43a279 100644
+--- a/crates/pumpkin-world/src/chunk_system/generation_cache.rs
++++ b/crates/pumpkin-world/src/chunk_system/generation_cache.rs
+@@ -125,6 +125,23 @@ impl SurfaceBiomeNeighborhood {
+         self.push_palette(SurfaceBiomePalette::from_proto(chunk))
+     }
+ 
++    pub(crate) fn push_biomes(
++        &mut self,
++        chunk_x: i32,
++        chunk_z: i32,
++        bottom_quart_y: i32,
++        height_quarts: usize,
++        biomes: Box<[u8]>,
++    ) -> bool {
++        self.push_palette(SurfaceBiomePalette {
++            chunk_x,
++            chunk_z,
++            bottom_quart_y,
++            height_quarts,
++            biomes,
++        })
++    }
++
+     fn push_palette(&mut self, palette: SurfaceBiomePalette) -> bool {
+         let dx = palette.chunk_x - self.center_x;
+         let dz = palette.chunk_z - self.center_z;
+diff --git a/crates/pumpkin-world/src/chunk_system/schedule.rs b/crates/pumpkin-world/src/chunk_system/schedule.rs
+index d6a334696..2ea881281 100644
+--- a/crates/pumpkin-world/src/chunk_system/schedule.rs
++++ b/crates/pumpkin-world/src/chunk_system/schedule.rs
+@@ -39,7 +39,12 @@ static GENERATION_POOL: OnceLock<Arc<rayon::ThreadPool>> = OnceLock::new();
+ fn shared_generation_pool() -> Arc<rayon::ThreadPool> {
+     GENERATION_POOL
+         .get_or_init(|| {
+-            let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
++            let detected_cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
++            let cpus = std::env::var("BLUEBERRY_CPUS")
++                .ok()
++                .and_then(|v| v.parse::<usize>().ok())
++                .filter(|&v| v >= 1)
++                .map_or(detected_cpus, |cap| detected_cpus.min(cap));
+             // Single shared pool across all dimensions: sleeps at 0% CPU on pre-generated worlds
+             // and leaves half the CPU cores free for Simulation, Tokio network, and the tick thread.
+             let gen_threads = std::env::var("BLUEBERRY_CHUNKGEN_THREADS")
+diff --git a/crates/pumpkin-world/src/generation/generator/mod.rs b/crates/pumpkin-world/src/generation/generator/mod.rs
+index 8b8e24c02..e41559f4e 100644
+--- a/crates/pumpkin-world/src/generation/generator/mod.rs
++++ b/crates/pumpkin-world/src/generation/generator/mod.rs
+@@ -26,7 +26,64 @@ pub trait GeneratorInit {
+ use pumpkin_data::structures::{StructureKeys, StructurePlacementCalculator, StructureSet};
+ use rustc_hash::{FxHashMap, FxHashSet};
+ 
+-use std::sync::Arc;
++use std::collections::VecDeque;
++use std::sync::{Arc, Mutex};
++
++const NATURAL_BIOME_CACHE_CAP: usize = 4096;
++
++/// Bounded per-generator cache of chunk biome grids (`flat_biome_map`) used by
++/// `WorldGenerator::generate_natural_terrain` so neighboring chunks do not recompute
++/// `step_to_biomes` from scratch on every call.
++pub(crate) struct NaturalBiomeCache {
++    inner: Mutex<NaturalBiomeCacheInner>,
++}
++
++struct NaturalBiomeCacheInner {
++    map: FxHashMap<(i32, i32), Arc<[u8]>>,
++    order: VecDeque<(i32, i32)>,
++}
++
++impl Default for NaturalBiomeCache {
++    fn default() -> Self {
++        Self {
++            inner: Mutex::new(NaturalBiomeCacheInner {
++                map: FxHashMap::default(),
++                order: VecDeque::new(),
++            }),
++        }
++    }
++}
++
++impl NaturalBiomeCache {
++    fn get(&self, chunk_x: i32, chunk_z: i32) -> Option<Arc<[u8]>> {
++        self.inner
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .map
++            .get(&(chunk_x, chunk_z))
++            .cloned()
++    }
++
++    fn insert(&self, chunk_x: i32, chunk_z: i32, biomes: Arc<[u8]>) {
++        let mut inner = self
++            .inner
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        let key = (chunk_x, chunk_z);
++        if inner.map.contains_key(&key) {
++            return;
++        }
++        while inner.map.len() >= NATURAL_BIOME_CACHE_CAP {
++            let Some(oldest) = inner.order.pop_front() else {
++                inner.map.clear();
++                break;
++            };
++            inner.map.remove(&oldest);
++        }
++        inner.order.push_back(key);
++        inner.map.insert(key, biomes);
++    }
++}
+ 
+ use crate::chunk_system::StagedChunkEnum;
+ use crate::generation::proto_chunk::ProtoChunk;
+@@ -304,6 +361,7 @@ pub struct HybridChunkGenerator {
+     next_overlay_id: u32,
+     /// Starts found on this base's terrain and biomes. A new base gets an empty cache.
+     structure_starts: Arc<StructureStartCache>,
++    natural_biome_cache: Arc<NaturalBiomeCache>,
+ }
+ 
+ impl HybridChunkGenerator {
+@@ -320,6 +378,7 @@ impl HybridChunkGenerator {
+             overlays: Vec::new(),
+             next_overlay_id: 0,
+             structure_starts: Arc::default(),
++            natural_biome_cache: Arc::default(),
+         }
+     }
+ 
+@@ -365,6 +424,7 @@ impl HybridChunkGenerator {
+             overlays: self.overlays.clone(),
+             next_overlay_id: self.next_overlay_id,
+             structure_starts: Arc::default(),
++            natural_biome_cache: Arc::default(),
+         }
+     }
+ 
+@@ -380,6 +440,9 @@ impl HybridChunkGenerator {
+         let id = self.next_overlay_id;
+         let mut next = self.clone();
+         next.next_overlay_id = id.wrapping_add(1);
++        if phases.biomes {
++            next.natural_biome_cache = Arc::default();
++        }
+         next.overlays.push(WorldgenOverlay {
+             id,
+             priority,
+@@ -399,7 +462,20 @@ impl HybridChunkGenerator {
+             return None;
+         }
+         let mut next = self.clone();
+-        next.overlays.retain(|overlay| !remove(overlay));
++        let mut biomes_changed = false;
++        next.overlays.retain(|overlay| {
++            if remove(overlay) {
++                if overlay.phases.biomes {
++                    biomes_changed = true;
++                }
++                false
++            } else {
++                true
++            }
++        });
++        if biomes_changed {
++            next.natural_biome_cache = Arc::default();
++        }
+         Some(next)
+     }
+ 
+@@ -885,13 +961,26 @@ impl WorldGenerator {
+     #[must_use]
+     pub fn generate_natural_terrain(&self, chunk_x: i32, chunk_z: i32) -> Option<ProtoChunk> {
+         use crate::chunk_system::generation_cache::SurfaceBiomeNeighborhood;
++        use crate::generation::biome_coords;
+ 
+         match self {
+             Self::Noise(vanilla) => {
+                 let mut proto = ProtoChunk::new(chunk_x, chunk_z, self);
+-                proto.step_to_biomes(vanilla);
++                if let Some(cached) = vanilla.natural_biome_cache.get(chunk_x, chunk_z)
++                    && cached.len() == proto.flat_biome_map.len()
++                {
++                    proto.flat_biome_map.copy_from_slice(&cached);
++                    proto.stage = StagedChunkEnum::Biomes;
++                } else {
++                    proto.step_to_biomes(vanilla);
++                    vanilla
++                        .natural_biome_cache
++                        .insert(chunk_x, chunk_z, Arc::from(&*proto.flat_biome_map));
++                }
+                 proto.stage = StagedChunkEnum::StructureReferences;
+                 proto.step_to_noise(vanilla);
++                let bottom_quart_y = biome_coords::from_block(proto.bottom_y() as i32);
++                let height_quarts = proto.height() as usize >> 2;
+                 let mut surface_biomes = SurfaceBiomeNeighborhood::new(chunk_x, chunk_z);
+                 surface_biomes.push_proto(&proto);
+                 for dx in -1..=1 {
+@@ -899,9 +988,24 @@ impl WorldGenerator {
+                         if dx == 0 && dz == 0 {
+                             continue;
+                         }
+-                        let mut neighbor = ProtoChunk::new(chunk_x + dx, chunk_z + dz, self);
+-                        neighbor.step_to_biomes(vanilla);
+-                        surface_biomes.push_proto(&neighbor);
++                        let nx = chunk_x + dx;
++                        let nz = chunk_z + dz;
++                        if let Some(cached) = vanilla.natural_biome_cache.get(nx, nz) {
++                            surface_biomes.push_biomes(
++                                nx,
++                                nz,
++                                bottom_quart_y,
++                                height_quarts,
++                                Box::from(&*cached),
++                            );
++                        } else {
++                            let mut neighbor = ProtoChunk::new(nx, nz, self);
++                            neighbor.step_to_biomes(vanilla);
++                            vanilla
++                                .natural_biome_cache
++                                .insert(nx, nz, Arc::from(&*neighbor.flat_biome_map));
++                            surface_biomes.push_proto(&neighbor);
++                        }
+                     }
+                 }
+                 proto.step_to_surface(vanilla, &surface_biomes);
+@@ -911,8 +1015,13 @@ impl WorldGenerator {
+             Self::Hybrid(hybrid) => {
+                 let mut proto = ProtoChunk::new(chunk_x, chunk_z, self);
+                 hybrid.run_biomes(&mut proto);
++                hybrid
++                    .natural_biome_cache
++                    .insert(chunk_x, chunk_z, Arc::from(&*proto.flat_biome_map));
+                 proto.stage = StagedChunkEnum::StructureReferences;
+                 hybrid.run_noise(&mut proto);
++                let bottom_quart_y = biome_coords::from_block(proto.bottom_y() as i32);
++                let height_quarts = proto.height() as usize >> 2;
+                 let mut surface_biomes = SurfaceBiomeNeighborhood::new(chunk_x, chunk_z);
+                 surface_biomes.push_proto(&proto);
+                 for dx in -1..=1 {
+@@ -920,9 +1029,24 @@ impl WorldGenerator {
+                         if dx == 0 && dz == 0 {
+                             continue;
+                         }
+-                        let mut neighbor = ProtoChunk::new(chunk_x + dx, chunk_z + dz, self);
+-                        hybrid.run_biomes(&mut neighbor);
+-                        surface_biomes.push_proto(&neighbor);
++                        let nx = chunk_x + dx;
++                        let nz = chunk_z + dz;
++                        if let Some(cached) = hybrid.natural_biome_cache.get(nx, nz) {
++                            surface_biomes.push_biomes(
++                                nx,
++                                nz,
++                                bottom_quart_y,
++                                height_quarts,
++                                Box::from(&*cached),
++                            );
++                        } else {
++                            let mut neighbor = ProtoChunk::new(nx, nz, self);
++                            hybrid.run_biomes(&mut neighbor);
++                            hybrid
++                                .natural_biome_cache
++                                .insert(nx, nz, Arc::from(&*neighbor.flat_biome_map));
++                            surface_biomes.push_proto(&neighbor);
++                        }
+                     }
+                 }
+                 hybrid.run_surface(&mut proto, &surface_biomes);
+@@ -968,6 +1092,7 @@ pub struct VanillaGenerator {
+     pub possible_biomes: FxHashSet<u16>,
+     /// Plugin hooks over vanilla generation. `None` is the plain vanilla generator.
+     pub layer: Option<Arc<dyn crate::generation::layer::WorldgenLayer>>,
++    pub(crate) natural_biome_cache: NaturalBiomeCache,
+ }
+ 
+ /// Whether one of the `possible` biomes of a world is in `wanted`, a list of vanilla ids where an
+@@ -1245,6 +1370,7 @@ impl VanillaGenerator {
+             uniform_carvers,
+             possible_biomes,
+             layer,
++            natural_biome_cache: NaturalBiomeCache::default(),
+         }
+     }
+ }
+diff --git a/crates/pumpkin-world/src/generation/layer.rs b/crates/pumpkin-world/src/generation/layer.rs
+index c90322425..b299c6bec 100644
+--- a/crates/pumpkin-world/src/generation/layer.rs
++++ b/crates/pumpkin-world/src/generation/layer.rs
+@@ -14,7 +14,7 @@ use pumpkin_data::{
+     material_rule::MaterialRule, noise_router::BaseNoiseRouters, noise_settings::NoiseSettings,
+     structures::StructureKeys,
+ };
+-use pumpkin_util::math::position::BlockPos;
++use pumpkin_util::math::{block_box::BlockBox, position::BlockPos};
+ 
+ use super::proto_chunk::ProtoChunk;
+ use super::structure::extra::{ExtraStructure, ExtraStructureSet};
+@@ -209,6 +209,19 @@ pub trait WorldgenLayer: Send + Sync {
+         StructureStart::Engine
+     }
+ 
++    /// Whether structure `index` of [`extra_structures`](Self::extra_structures) stays where it came
++    /// out. `pieces` are the boxes of its pieces, the start first; `ground` gives the first free
++    /// block over a column, water included, as the noise has it (what the heightmap rules use).
++    /// Asked once per start. The next structure of the set is tried when it may not stay.
++    fn structure_fits(
++        &self,
++        _index: usize,
++        _pieces: &[BlockBox],
++        _ground: &mut dyn FnMut(i32, i32) -> i32,
++    ) -> bool {
++        true
++    }
++
+     /// Whether the vanilla structure `key` may start in `biome`, the extra biome this layer has at
+     /// the start (from [`climate_biomes`](Self::climate_biomes) or [`biome_at`](Self::biome_at)).
+     /// Asked in every dimension, by generation and by `/locate`, once the structure fits there by
+@@ -217,6 +230,15 @@ pub trait WorldgenLayer: Send + Sync {
+     fn allows_vanilla_structure(&self, _key: StructureKeys, _biome: u8) -> bool {
+         true
+     }
++
++    /// Whether the vanilla structure `key` stays where it came out. `pieces` are the boxes of its
++    /// pieces, which can lie far from the start and in other biomes. Asked wherever a structure
++    /// starts, after the vanilla rules and
++    /// [`allows_vanilla_structure`](Self::allows_vanilla_structure). The next structure of the set
++    /// is tried when it may not.
++    fn vanilla_structure_fits(&self, _key: StructureKeys, _pieces: &[BlockBox]) -> bool {
++        true
++    }
+ }
+ 
+ /// A layer that changes nothing. Used to prove the hook costs nothing and alters nothing.
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs b/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
+index ce0390b39..179912bec 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
+@@ -3,7 +3,7 @@
+ //! The worldgen layer hook must leave vanilla generation untouched when absent or empty, and
+ //! must be able to rewrite biomes when it is not.
+ 
+-use std::sync::{Arc, LazyLock};
++use std::sync::{Arc, LazyLock, Mutex};
+ 
+ use pumpkin_data::Block;
+ use pumpkin_data::biome_extra::{self, ExtraBiome, OwnedSpawnGroups};
+@@ -285,6 +285,63 @@ fn start_at_77(_index: usize, chunk_x: i32, chunk_z: i32) -> StructureStart {
+     StructureStart::At(BlockPos::new(chunk_x << 4, 77, chunk_z << 4))
+ }
+ 
++/// The first structure never stays where it came out.
++struct Picky(OwnStructures);
++
++impl WorldgenLayer for Picky {
++    fn climate_biomes(&self) -> Vec<(String, [(f32, f32); 7])> {
++        self.0.climate_biomes()
++    }
++
++    fn extra_structures(&self) -> &[ExtraStructure] {
++        self.0.extra_structures()
++    }
++
++    fn extra_structure_sets(&self) -> &[ExtraStructureSet] {
++        self.0.extra_structure_sets()
++    }
++
++    fn structure_fits(
++        &self,
++        index: usize,
++        pieces: &[BlockBox],
++        ground: &mut dyn FnMut(i32, i32) -> i32,
++    ) -> bool {
++        // The height rules put the start on the ground under its middle.
++        let start = pieces[0];
++        let middle = |low: i32, high: i32| i32::midpoint(low, high);
++        let under = ground(
++            middle(start.min.x, start.max.x),
++            middle(start.min.z, start.max.z),
++        );
++        assert_eq!(start.min.y, under - 1, "{start:?}");
++        index != 0
++    }
++}
++
++/// Keeps the pieces of the structure `key` off a chunk, however far away it starts, and lists the
++/// pieces it was asked about.
++struct Fenced {
++    key: StructureKeys,
++    chunk: Option<(i32, i32)>,
++    asked: Mutex<Vec<BlockBox>>,
++}
++
++impl WorldgenLayer for Fenced {
++    fn vanilla_structure_fits(&self, key: StructureKeys, pieces: &[BlockBox]) -> bool {
++        if key != self.key {
++            return true;
++        }
++        self.asked.lock().unwrap().extend(pieces);
++        self.chunk.is_none_or(|(x, z)| {
++            let (x, z) = (x << 4, z << 4);
++            !pieces
++                .iter()
++                .any(|piece| piece.intersects_raw_xz(x, z, x + 15, z + 15))
++        })
++    }
++}
++
+ /// Both [`ash`], which refuses the fortress, and the warped forest fit where the temperature is
+ /// between -0.3 and 0.3.
+ struct Overlapping(OwnStructures);
+@@ -736,6 +793,49 @@ fn locate_skips_a_start_the_layer_refused() {
+     });
+ }
+ 
++#[test]
++fn a_layer_keeps_the_pieces_of_a_vanilla_structure_off_its_land() {
++    let key = StructureKeys::Mineshaft;
++    let fenced = |chunk| {
++        let asked = Mutex::default();
++        Arc::new(Fenced { key, chunk, asked })
++    };
++    let world = |layer: &Arc<Fenced>| world_gen_of(Dimension::OVERWORLD, Some(layer.clone()));
++
++    let open = fenced(None);
++    let set = &StructureSet::MINESHAFTS;
++    let (found, _) = find_nearest_structure_start(BlockPos::ZERO, set, &[key], 100, &world(&open))
++        .expect("a mineshaft");
++    let start = (found.0.x >> 4, found.0.z >> 4);
++    open.asked.lock().unwrap().clear();
++    assert!(starts_in(&world(&open), key, start.0, start.1));
++
++    let far = |b: &BlockBox| {
++        (b.min.x >> 4, b.min.z >> 4) != start && (b.max.x >> 4, b.max.z >> 4) != start
++    };
++    let reached = *open
++        .asked
++        .lock()
++        .unwrap()
++        .iter()
++        .find(|b| far(b))
++        .expect("a far piece");
++    let there = (reached.min.x >> 4, reached.min.z >> 4);
++    assert!(!starts_in(
++        &world(&fenced(Some(there))),
++        key,
++        start.0,
++        start.1
++    ));
++    let elsewhere = (start.0 + 100, start.1);
++    assert!(starts_in(
++        &world(&fenced(Some(elsewhere))),
++        key,
++        start.0,
++        start.1
++    ));
++}
++
+ #[test]
+ fn locate_skips_a_stronghold_the_layer_refused() {
+     assert_locate_skips_a_refused_start(StructureKeys::Stronghold, nearest_stronghold);
+@@ -798,6 +898,20 @@ fn starts_do_not_depend_on_the_biome_looked_up_before() {
+     assert_eq!(own, other_own);
+ }
+ 
++#[test]
++fn a_structure_that_does_not_fit_leaves_its_place_to_the_next() {
++    let own = || OwnStructures::new(ash(), |_, _, _| StructureStart::Engine);
++    let engine = layered(Dimension::THE_NETHER, own());
++    let picky = layered(Dimension::THE_NETHER, Picky(own()));
++    let count = |world_gen, id| extra_starts(world_gen, id).len();
++    assert!(count(&engine, OWN[0]) > 0);
++    assert_eq!(count(&picky, OWN[0]), 0);
++    assert_eq!(
++        count(&picky, OWN[1]),
++        count(&engine, OWN[0]) + count(&engine, OWN[1])
++    );
++}
++
+ #[test]
+ fn a_layer_chooses_or_refuses_where_its_structure_starts() {
+     let starts = |start| {
+diff --git a/crates/pumpkin-world/src/generation/structure/extra.rs b/crates/pumpkin-world/src/generation/structure/extra.rs
+index cf8f1fdf6..0ad324f19 100644
+--- a/crates/pumpkin-world/src/generation/structure/extra.rs
++++ b/crates/pumpkin-world/src/generation/structure/extra.rs
+@@ -12,7 +12,7 @@ use pumpkin_data::structures::{
+     StructurePlacementType, TerrainAdaptation,
+ };
+ use pumpkin_util::HeightMap;
+-use pumpkin_util::math::position::BlockPos;
++use pumpkin_util::math::{block_box::BlockBox, position::BlockPos};
+ use pumpkin_util::random::{RandomDeriverImpl, RandomImpl};
+ 
+ use crate::biome::BiomeSupplier;
+@@ -31,7 +31,7 @@ use crate::generation::structure::structures::jigsaw_placement::{
+     DimensionPadding, JigsawPlacement, LiquidSettings, MaxDistance, PoolAliasLookup,
+ };
+ use crate::generation::structure::structures::{
+-    StructureGeneratorContext, StructurePiecesCollector, StructurePosition, create_chunk_random,
++    HeightSampler, StructureGeneratorContext, StructurePiecesCollector, StructurePosition, create_chunk_random,
+ };
+ 
+ /// Registry of extra placed features referenced by `feature_pool_element`s inside jigsaw
+@@ -161,7 +161,7 @@ impl ExtraStructure {
+ 
+     /// The bounding box that reaches a chunk: the pieces, plus the 12 blocks around them whose
+     /// terrain the structure adapts.
+-    fn reach(&self, start: &StructurePosition) -> pumpkin_util::math::block_box::BlockBox {
++    fn reach(&self, start: &StructurePosition) -> BlockBox {
+         let bounds = start.get_bounding_box();
+         if self.jigsaw.terrain_adaptation == TerrainAdaptation::None {
+             bounds
+@@ -345,16 +345,20 @@ impl<'a> StartFinder<'a> {
+                     sea_level: generator.settings.sea_level,
+                     min_y: self.min_y,
+                     height: self.height,
+-                    height_sampler: Some(height_sampler),
++                    height_sampler: Some(&mut *height_sampler),
+                     structure_key: None,
+                 };
+-                generate_extra_jigsaw_position(
++                let start = generate_extra_jigsaw_position(
+                     structure,
+                     context,
+                     &generator.biome_supplier,
+                     noise_sampler,
+                     at,
+-                )
++                )?;
++                let mut ground = |x, z| height_sampler.estimate_height(x, z);
++                self.layer
++                    .structure_fits(index, &start.piece_boxes(), &mut ground)
++                    .then_some(start)
+             });
+             if let Some(start) = start {
+                 return Some((entry.structure_index, start));
+diff --git a/crates/pumpkin-world/src/generation/structure/mod.rs b/crates/pumpkin-world/src/generation/structure/mod.rs
+index fa502ab69..bec4de8c2 100644
+--- a/crates/pumpkin-world/src/generation/structure/mod.rs
++++ b/crates/pumpkin-world/src/generation/structure/mod.rs
+@@ -277,7 +277,7 @@ pub fn lazily_generate_structure(
+         }
+     }
+ 
+-    generate_structure_position_checked(*key, structure, context, |start_pos| {
++    let start = generate_structure_position_checked(*key, structure, context, |start_pos| {
+         let biome_x = biome_coords::from_block(start_pos.0.x);
+         let biome_y = biome_coords::from_block(start_pos.0.y);
+         let biome_z = biome_coords::from_block(start_pos.0.z);
+@@ -294,5 +294,8 @@ pub fn lazily_generate_structure(
+             pumpkin_data::biome_extra::behaviour_id(placed).is_none()
+                 || layer.allows_vanilla_structure(*key, placed)
+         })
+-    })
++    })?;
++    layer
++        .is_none_or(|layer| layer.vanilla_structure_fits(*key, &start.piece_boxes()))
++        .then_some(start)
+ }
+diff --git a/crates/pumpkin-world/src/generation/structure/structures/mod.rs b/crates/pumpkin-world/src/generation/structure/structures/mod.rs
+index 43f007a44..7e65dda36 100644
+--- a/crates/pumpkin-world/src/generation/structure/structures/mod.rs
++++ b/crates/pumpkin-world/src/generation/structure/structures/mod.rs
+@@ -869,6 +869,18 @@ impl StructurePosition {
+             .get_bounding_box()
+     }
+ 
++    /// The boxes of the pieces, the start first.
++    #[must_use]
++    pub fn piece_boxes(&self) -> Vec<BlockBox> {
++        self.collector
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .pieces
++            .iter()
++            .map(|piece| piece.get_structure_piece().bounding_box)
++            .collect()
++    }
++
+     #[must_use]
+     pub fn get_adjusted_bounding_box(
+         &self,
+diff --git a/crates/pumpkin/src/main.rs b/crates/pumpkin/src/main.rs
+index cf403a27a..0e44f6a0d 100644
+--- a/crates/pumpkin/src/main.rs
++++ b/crates/pumpkin/src/main.rs
+@@ -56,10 +56,21 @@ fn main() {
+         Err(error) => error.exit(),
+     };
+ 
+-    let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
++    let detected_cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
++    let cpus = std::env::var("BLUEBERRY_CPUS")
++        .ok()
++        .and_then(|v| v.parse::<usize>().ok())
++        .filter(|&v| v >= 1)
++        .map_or(detected_cpus, |cap| detected_cpus.min(cap));
+     let tokio_threads = (cpus / 3).clamp(2, 8);
++    let max_blocking_threads = std::env::var("TOKIO_MAX_BLOCKING_THREADS")
++        .ok()
++        .and_then(|v| v.parse::<usize>().ok())
++        .filter(|&v| v >= 1)
++        .unwrap_or_else(|| (cpus * 4).clamp(32, 64));
+     let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+         .worker_threads(tokio_threads)
++        .max_blocking_threads(max_blocking_threads)
+         .enable_all()
+         .build()
+     else {

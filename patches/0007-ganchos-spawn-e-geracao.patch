@@ -1,0 +1,2191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 14:02:17 -0300
+Subject: [PATCH 07/14] ganchos: spawn e geracao
+
+- feat(server): let plugins cut mob spawning and slow far mobs
+- feat(server): let plugins decide who brings monsters and where they appear
+- feat(worldgen): a layer can take any dimension, its climate and its height
+- feat(worldgen): a layer places its own structures and vetoes vanilla ones
+- feat(light): a hook for the block light a chunk packet carries
+- feat(world): let whoever changes a chunk hook drop the packets already built
+---
+ crates/pumpkin-core/src/entity/mob/mod.rs     | 109 ++++
+ crates/pumpkin-core/src/hooks.rs              |  14 +
+ .../src/net/java/chunk_data/light.rs          |  53 +-
+ crates/pumpkin-core/src/plugin/mod.rs         |   1 +
+ crates/pumpkin-core/src/plugin/spawn_hook.rs  |  58 ++
+ crates/pumpkin-core/src/server/mod.rs         |   5 +-
+ crates/pumpkin-core/src/world/mob_limits.rs   | 173 ++++++
+ crates/pumpkin-core/src/world/mod.rs          |  52 +-
+ .../src/world/spawner/natural_spawner.rs      | 100 ++-
+ .../src/world/spawner/phantom_spawner.rs      |   6 +-
+ .../src/generation/carver/mod.rs              |  47 +-
+ .../src/generation/generator/mod.rs           |  51 +-
+ .../generation/generator/structure_finder.rs  |  16 +-
+ crates/pumpkin-world/src/generation/layer.rs  |  93 ++-
+ crates/pumpkin-world/src/generation/mod.rs    |   8 +-
+ .../src/generation/proto_chunk.rs             |  10 +-
+ .../src/generation/proto_chunk_test/layer.rs  | 585 +++++++++++++++++-
+ crates/pumpkin-world/src/generation/relief.rs |   2 +-
+ .../src/generation/structure/extra.rs         |  64 +-
+ .../src/generation/structure/mod.rs           |  16 +-
+ 20 files changed, 1348 insertions(+), 115 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/plugin/spawn_hook.rs
+ create mode 100644 crates/pumpkin-core/src/world/mob_limits.rs
+
+diff --git a/crates/pumpkin-core/src/entity/mob/mod.rs b/crates/pumpkin-core/src/entity/mob/mod.rs
+index 0c200fd8a..576df5889 100644
+--- a/crates/pumpkin-core/src/entity/mob/mod.rs
++++ b/crates/pumpkin-core/src/entity/mob/mod.rs
+@@ -1557,6 +1557,49 @@ impl MobEntity {
+         None
+     }
+ 
++    /// Whether this mob can skip a tick: it stands or swims and nothing is happening to it.
++    /// Falling, flying, fighting, burning and carrying mobs keep their full rate.
++    #[must_use]
++    pub fn can_idle(&self) -> bool {
++        let living = &self.living_entity;
++        let entity = &living.entity;
++        (entity.on_ground.load(Relaxed) || entity.touching_water.load(Relaxed))
++            && living.hurt_cooldown.load(Relaxed) <= 0
++            && living.health.load() > 0.0
++            && entity.fire_ticks.load(Relaxed) <= 0
++            && !entity.has_vehicle()
++            && !entity.has_passengers()
++            && !entity.is_leashed()
++            && entity.entity_type != &EntityType::ENDER_DRAGON
++            && entity.entity_type != &EntityType::WITHER
++            && self
++                .target
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .as_ref()
++                .is_none_or(|target| target.strong_count() == 0)
++            && living
++                .active_effects
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .is_empty()
++    }
++
++    /// What still happens on a skipped tick: despawning, and the ages that follow real ticks.
++    pub fn idle_tick(&self, mob: &dyn Mob) {
++        self.check_despawn(mob);
++        if self.living_entity.entity.is_removed() {
++            return;
++        }
++        self.living_entity.no_action_time.fetch_add(1, Relaxed);
++        let _ = self
++            .breeding_cooldown
++            .fetch_update(Relaxed, Relaxed, |ticks| (ticks > 0).then(|| ticks - 1));
++        if let Some(ageable) = mob.as_ageable() {
++            ageable.ageable_ai_step();
++        }
++    }
++
+     pub fn check_despawn(&self, mob: &dyn Mob) {
+         let entity = &self.living_entity.entity;
+ 
+@@ -5013,6 +5056,72 @@ mod lifecycle_tests {
+         Ok(())
+     }
+ 
++    #[tokio::test]
++    async fn only_a_mob_with_nothing_happening_can_skip_a_tick()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let world = world(&folder);
++        let new_cow = || {
++            CowEntity::new(Entity::new(
++                world.clone(),
++                Vector3::new(0.5, 64.0, 0.5),
++                &EntityType::COW,
++            ))
++        };
++        let cow = new_cow();
++        let mob = cow.get_mob_entity();
++        let entity = cow.get_entity();
++
++        let falling = mob.can_idle();
++        entity.on_ground.store(true, Relaxed);
++        let standing = mob.can_idle();
++        entity.on_ground.store(false, Relaxed);
++        entity.touching_water.store(true, Relaxed);
++        let swimming = mob.can_idle();
++        mob.living_entity.hurt_cooldown.store(10, Relaxed);
++        let hurt = mob.can_idle();
++        mob.living_entity.hurt_cooldown.store(0, Relaxed);
++        entity.fire_ticks.store(40, Relaxed);
++        let burning = mob.can_idle();
++        entity.fire_ticks.store(0, Relaxed);
++        let other: Arc<dyn EntityBase> = new_cow();
++        mob.set_target(Some(other.clone()));
++        let hunting = mob.can_idle();
++
++        world.level.shutdown().await;
++        assert!(!falling);
++        assert!(standing);
++        assert!(swimming);
++        assert!(!hurt);
++        assert!(!burning);
++        assert!(!hunting);
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn skipped_ticks_still_count_toward_growing_up() -> Result<(), Box<dyn std::error::Error>>
++    {
++        use crate::entity::ageable::AgeableMob;
++
++        let folder = tempfile::tempdir()?;
++        let world = world(&folder);
++        let cow = CowEntity::new(Entity::new(
++            world.clone(),
++            Vector3::new(0.5, 64.0, 0.5),
++            &EntityType::COW,
++        ));
++        cow.set_age(-100);
++        cow.get_mob_entity().breeding_cooldown.store(5, Relaxed);
++        cow.get_mob_entity().idle_tick(cow.as_ref());
++        let age = cow.get_age();
++        let cooldown = cow.get_mob_entity().breeding_cooldown.load(Relaxed);
++
++        world.level.shutdown().await;
++        assert_eq!(age, -99);
++        assert_eq!(cooldown, 4);
++        Ok(())
++    }
++
+     #[tokio::test]
+     async fn animal_server_ai_step_clears_love_when_age_is_nonzero()
+     -> Result<(), Box<dyn std::error::Error>> {
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index c509b6092..4468dff0b 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -10,6 +10,7 @@ use pumpkin_data::BlockStateId;
+ use pumpkin_util::math::position::BlockPos;
+ use pumpkin_util::math::vector3::Vector3;
+ use pumpkin_world::chunk::ChunkData;
++use pumpkin_world::chunk::format::LightContainer;
+ use pumpkin_world::chunk::palette::BlockPalette;
+ 
+ use crate::entity::EntityBase;
+@@ -21,6 +22,10 @@ use crate::world::World;
+ /// must not ask for it again.
+ pub type SectionRewrite =
+     dyn Fn(&ChunkData, &[BlockPalette], usize) -> Option<BlockPalette> + Send + Sync;
++/// The block light of section `index` as it goes into a chunk packet, if it should differ from
++/// `light`. The caller holds the chunk's light lock: the hook must not ask for it again.
++pub type BlockLightRewrite =
++    dyn Fn(&ChunkData, usize, &LightContainer) -> Option<LightContainer> + Send + Sync;
+ /// Whether the block entity at a position stays out of a chunk packet.
+ pub type BlockEntityGate = dyn Fn(&ChunkData, &BlockPos) -> bool + Send + Sync;
+ /// Whether `player` may be shown `entity`.
+@@ -75,6 +80,7 @@ impl<T: ?Sized> Default for Slot<T> {
+ }
+ 
+ pub static SECTION: Slot<SectionRewrite> = Slot::new();
++pub static BLOCK_LIGHT: Slot<BlockLightRewrite> = Slot::new();
+ pub static BLOCK_ENTITY: Slot<BlockEntityGate> = Slot::new();
+ pub static ENTITY: Slot<EntityGate> = Slot::new();
+ pub static BLOCK: Slot<BlockView> = Slot::new();
+@@ -104,6 +110,14 @@ pub fn rewrite_section(
+     SECTION.get().and_then(|hook| hook(chunk, sections, index))
+ }
+ 
++pub fn rewrite_block_light(
++    chunk: &ChunkData,
++    index: usize,
++    light: &LightContainer,
++) -> Option<LightContainer> {
++    BLOCK_LIGHT.with(|hook| hook(chunk, index, light)).flatten()
++}
++
+ pub fn block_changed(world: &World, pos: &BlockPos, old: BlockStateId, new: BlockStateId) {
+     if let Some(hook) = BLOCK_CHANGED.get() {
+         hook(world, pos, old, new);
+diff --git a/crates/pumpkin-core/src/net/java/chunk_data/light.rs b/crates/pumpkin-core/src/net/java/chunk_data/light.rs
+index 42d7c1a3a..14fe0f76a 100644
+--- a/crates/pumpkin-core/src/net/java/chunk_data/light.rs
++++ b/crates/pumpkin-core/src/net/java/chunk_data/light.rs
+@@ -34,7 +34,9 @@ pub fn light_data_from_chunk(
+         .lock()
+         .map_err(|_| WritingError::Message("light_engine lock poisoned".into()))?;
+     let sky = sky_light_masks(&light.sky_light, has_skylight);
+-    let block = block_light_masks(&light.block_light);
++    let block = block_light_masks(&light.block_light, |index, container| {
++        crate::hooks::rewrite_block_light(chunk, index, container)
++    });
+     Ok(LightData {
+         trust_edges: true,
+         sky_light_mask: sky.mask,
+@@ -58,7 +60,9 @@ pub(super) fn write_chunk_light(
+         .lock()
+         .map_err(|_| WritingError::Message("light_engine lock poisoned".into()))?;
+     let sky = sky_light_masks(&light.sky_light, has_skylight);
+-    let block = block_light_masks(&light.block_light);
++    let block = block_light_masks(&light.block_light, |index, container| {
++        crate::hooks::rewrite_block_light(chunk, index, container)
++    });
+     LightData {
+         trust_edges: true,
+         sky_light_mask: sky.mask,
+@@ -90,6 +94,20 @@ impl<'a> LayerMasks<'a> {
+         self.empty_mask.set_bit(bit, true);
+     }
+ 
++    /// Like `section`, for a container that does not outlive the call.
++    fn replaced(&mut self, bit: usize, container: LightContainer) {
++        match container {
++            LightContainer::Full(data) => self.data(bit, Cow::Owned(data.into_vec())),
++            LightContainer::Empty(0) => self.empty(bit),
++            LightContainer::Empty(level) => self.data(bit, Cow::Borrowed(filled_array(level))),
++            compressed @ LightContainer::Compressed { .. } => {
++                if let Some(bytes) = compressed.uncompressed_bytes() {
++                    self.data(bit, Cow::Owned(bytes.into_owned()));
++                }
++            }
++        }
++    }
++
+     /// The client turns an empty-mask bit into `new DataLayer()`, which reads 0 everywhere, so
+     /// only an all-dark section may go there (vanilla `DataLayer::isEmpty`). A uniform nonzero
+     /// section needs a real array.
+@@ -151,12 +169,19 @@ fn sky_light_masks(sky: &[LightContainer], has_skylight: bool) -> LayerMasks<'_>
+     out
+ }
+ 
+-/// Block light: the client reads absent and empty sections alike as 0.
+-fn block_light_masks(block: &[LightContainer]) -> LayerMasks<'_> {
++/// Block light: the client reads absent and empty sections alike as 0. `shown` answers for the
++/// sections that go out as something else than what they hold.
++fn block_light_masks(
++    block: &[LightContainer],
++    shown: impl Fn(usize, &LightContainer) -> Option<LightContainer>,
++) -> LayerMasks<'_> {
+     let mut out = LayerMasks::default();
+     out.empty(0);
+     for (index, container) in block.iter().enumerate() {
+-        out.section(index + 1, container);
++        match shown(index, container) {
++            Some(other) => out.replaced(index + 1, other),
++            None => out.section(index + 1, container),
++        }
+     }
+     out.empty(block.len() + 1);
+     out
+@@ -231,12 +256,28 @@ mod tests {
+             1 => LightContainer::Empty(9),
+             _ => LightContainer::Empty(0),
+         });
+-        let masks = block_light_masks(&block);
++        let masks = block_light_masks(&block, |_, _| None);
+         assert_eq!(masks.mask.as_u64(), 1 << 2);
+         assert_eq!(masks.empty_mask.as_u64(), ((1u64 << 26) - 1) & !(1 << 2));
+         assert!(masks.arrays[0].iter().all(|&b| b == 0x99));
+     }
+ 
++    #[test]
++    fn a_section_goes_out_with_the_block_light_it_is_given() {
++        let block = column(|i| match i {
++            1 | 2 => LightContainer::new_filled(9),
++            _ => LightContainer::Empty(0),
++        });
++        let masks = block_light_masks(&block, |index, _| match index {
++            1 => Some(LightContainer::Empty(0)),
++            2 => Some(LightContainer::new_filled(3)),
++            _ => None,
++        });
++        assert_eq!(masks.mask.as_u64(), 1 << 3);
++        assert_eq!(masks.empty_mask.as_u64(), ((1u64 << 26) - 1) & !(1 << 3));
++        assert!(masks.arrays[0].iter().all(|&b| b == 0x33));
++    }
++
+     #[test]
+     fn chunk_light_matches_update_with_and_without_skylight()
+     -> Result<(), Box<dyn std::error::Error>> {
+diff --git a/crates/pumpkin-core/src/plugin/mod.rs b/crates/pumpkin-core/src/plugin/mod.rs
+index c05908407..0206b435d 100644
+--- a/crates/pumpkin-core/src/plugin/mod.rs
++++ b/crates/pumpkin-core/src/plugin/mod.rs
+@@ -26,6 +26,7 @@ use tracing::{error, info, warn};
+ pub mod api;
+ pub mod cache;
+ pub mod loader;
++pub mod spawn_hook;
+ pub mod time_hook;
+ /// Constants for plugin permissions.
+ ///
+diff --git a/crates/pumpkin-core/src/plugin/spawn_hook.rs b/crates/pumpkin-core/src/plugin/spawn_hook.rs
+new file mode 100644
+index 000000000..d755847ea
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/spawn_hook.rs
+@@ -0,0 +1,58 @@
++//! Synchronous hooks asked by natural monster spawning, so a plugin can cut the monsters that come
++//! for a player and keep them out of places. Both are asked inside the tick, so they must be cheap.
++
++use std::sync::{Arc, OnceLock};
++
++use pumpkin_util::math::position::BlockPos;
++
++use crate::entity::player::Player;
++use crate::world::World;
++
++/// What natural spawning may do on one player's account.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct PlayerSpawnRules {
++    /// Percent of the per player monster cap this player brings; 0 spawns no monster for them.
++    pub monster_percent: u8,
++    /// Whether phantoms come for this player.
++    pub phantoms: bool,
++}
++
++impl Default for PlayerSpawnRules {
++    fn default() -> Self {
++        Self {
++            monster_percent: 100,
++            phantoms: true,
++        }
++    }
++}
++
++type PlayerHook = Box<dyn Fn(&Arc<Player>) -> PlayerSpawnRules + Send + Sync>;
++type PositionHook = Box<dyn Fn(&Arc<World>, BlockPos) -> bool + Send + Sync>;
++
++static PLAYER_HOOK: OnceLock<PlayerHook> = OnceLock::new();
++static POSITION_HOOK: OnceLock<PositionHook> = OnceLock::new();
++
++/// Installs the per player rules (first call wins). Asked for every player each spawning tick.
++pub fn set_player_spawn_rules_hook(
++    hook: impl Fn(&Arc<Player>) -> PlayerSpawnRules + Send + Sync + 'static,
++) -> bool {
++    PLAYER_HOOK.set(Box::new(hook)).is_ok()
++}
++
++/// Installs the position check (first call wins): `false` keeps natural monsters from appearing
++/// there. Asked from worker threads for each monster about to spawn.
++pub fn set_monster_position_hook(
++    hook: impl Fn(&Arc<World>, BlockPos) -> bool + Send + Sync + 'static,
++) -> bool {
++    POSITION_HOOK.set(Box::new(hook)).is_ok()
++}
++
++pub(crate) fn rules_for(player: &Arc<Player>) -> PlayerSpawnRules {
++    PLAYER_HOOK
++        .get()
++        .map_or_else(PlayerSpawnRules::default, |hook| hook(player))
++}
++
++pub(crate) fn monster_allowed_at(world: &Arc<World>, pos: BlockPos) -> bool {
++    POSITION_HOOK.get().is_none_or(|hook| hook(world, pos))
++}
+diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
+index e4f6ebb2f..654748961 100644
+--- a/crates/pumpkin-core/src/server/mod.rs
++++ b/crates/pumpkin-core/src/server/mod.rs
+@@ -114,6 +114,8 @@ pub struct Server {
+     pub advanced_config: AdvancedConfiguration,
+     /// Lower view and simulation distances in force while the server cannot keep up.
+     pub distance_limits: crate::world::chunker::DistanceLimits,
++    /// How far below vanilla mobs spawn and tick while the server cannot keep up.
++    pub mob_limits: crossbeam::atomic::AtomicCell<crate::world::mob_limits::MobLimits>,
+     pub telemetry_config: TelemetryConfig,
+     /// Tracks active and completed player session durations for anonymous telemetry.
+     pub telemetry_sessions: crate::telemetry::TelemetrySessionTracker,
+@@ -411,7 +413,8 @@ impl Server {
+             resource_packs,
+             basic_config,
+             advanced_config,
+-            distance_limits: Default::default(),
++            distance_limits: crate::world::chunker::DistanceLimits::default(),
++            mob_limits: crossbeam::atomic::AtomicCell::default(),
+             telemetry_config,
+             telemetry_sessions: crate::telemetry::TelemetrySessionTracker::default(),
+             data: vanilla_data,
+diff --git a/crates/pumpkin-core/src/world/mob_limits.rs b/crates/pumpkin-core/src/world/mob_limits.rs
+new file mode 100644
+index 000000000..a48bddd60
+--- /dev/null
++++ b/crates/pumpkin-core/src/world/mob_limits.rs
+@@ -0,0 +1,173 @@
++//! Fewer natural spawns and slower mobs far from players, for servers that cannot afford vanilla.
++
++use pumpkin_data::chunk_view_lut::get_chebyshev_square;
++use pumpkin_util::math::vector2::Vector2;
++use rustc_hash::FxHashSet;
++
++/// How far below vanilla mob spawning and ticking run. The default is vanilla.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct MobLimits {
++    /// Natural spawn caps, as a percentage of the vanilla ones.
++    pub cap_percent: u8,
++    /// A chunk tries to spawn hostile and water mobs once in this many ticks.
++    pub spawn_interval: u8,
++    /// Chunks around a player's chunk where mobs tick every tick.
++    pub active_radius: u8,
++    /// Mobs outside `active_radius` tick once in this many ticks. 1 ticks all of them every tick.
++    pub idle_interval: u8,
++}
++
++impl Default for MobLimits {
++    fn default() -> Self {
++        Self {
++            cap_percent: 100,
++            spawn_interval: 1,
++            active_radius: 0,
++            idle_interval: 1,
++        }
++    }
++}
++
++impl MobLimits {
++    /// The cap in force for a category whose vanilla cap is `vanilla`.
++    #[must_use]
++    pub fn category_cap(self, vanilla: i32) -> i32 {
++        if self.cap_percent == 0 {
++            0
++        } else if self.cap_percent >= 100 {
++            vanilla
++        } else {
++            (vanilla * i32::from(self.cap_percent) / 100).max(1)
++        }
++    }
++
++    /// Whether `chunk` takes its spawning turn at game time `tick`.
++    #[must_use]
++    pub fn spawns_in(self, chunk: Vector2<i32>, tick: i64) -> bool {
++        let interval = i64::from(self.spawn_interval.max(1));
++        // The factor keeps one turn's chunks apart instead of in a stripe.
++        let slot = i64::from(chunk.x) + 3 * i64::from(chunk.y);
++        slot.rem_euclid(interval) == tick.rem_euclid(interval)
++    }
++}
++
++/// The chunks where mobs tick every tick, while far ones are slowed down.
++pub struct ActiveMobChunks {
++    chunks: FxHashSet<Vector2<i32>>,
++    idle_interval: i32,
++}
++
++impl ActiveMobChunks {
++    /// `None` when `limits` tick every mob every tick.
++    #[must_use]
++    pub fn new(
++        limits: MobLimits,
++        player_chunks: impl Iterator<Item = Vector2<i32>>,
++    ) -> Option<Self> {
++        if limits.idle_interval <= 1 {
++            return None;
++        }
++        let offsets = get_chebyshev_square(limits.active_radius);
++        let mut chunks = FxHashSet::default();
++        for center in player_chunks {
++            chunks.extend(
++                offsets
++                    .iter()
++                    .map(|&(x, z)| center.add_raw(i32::from(x), i32::from(z))),
++            );
++        }
++        Some(Self {
++            chunks,
++            idle_interval: i32::from(limits.idle_interval),
++        })
++    }
++
++    /// Whether the mob in `chunk` does its whole tick now. Idle mobs take turns by `entity_id`.
++    #[must_use]
++    pub fn ticks(&self, chunk: Vector2<i32>, entity_id: i32, tick_count: i32) -> bool {
++        self.chunks.contains(&chunk)
++            || entity_id
++                .wrapping_add(tick_count)
++                .rem_euclid(self.idle_interval)
++                == 0
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn limits(cap_percent: u8, spawn_interval: u8) -> MobLimits {
++        MobLimits {
++            cap_percent,
++            spawn_interval,
++            ..MobLimits::default()
++        }
++    }
++
++    #[test]
++    fn caps_scale_and_only_zero_percent_empties_a_category() {
++        assert_eq!(limits(100, 1).category_cap(70), 70);
++        assert_eq!(limits(60, 1).category_cap(70), 42);
++        assert_eq!(limits(10, 1).category_cap(5), 1);
++        assert_eq!(limits(0, 1).category_cap(70), 0);
++    }
++
++    #[test]
++    fn every_chunk_gets_one_spawning_turn_per_interval() {
++        for x in -9..9 {
++            for z in -9..9 {
++                for start in [0, 397, 400] {
++                    let turns = (start..start + 4)
++                        .filter(|tick| limits(100, 4).spawns_in(Vector2::new(x, z), *tick))
++                        .count();
++                    assert_eq!(turns, 1, "chunk {x},{z} from tick {start}");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn a_tick_spawns_in_an_even_share_of_the_chunks() {
++        let spawning = (0..16)
++            .flat_map(|x| (0..16).map(move |z| Vector2::new(x, z)))
++            .filter(|chunk| limits(100, 4).spawns_in(*chunk, 7))
++            .count();
++        assert_eq!(spawning, 64);
++    }
++
++    #[test]
++    fn mobs_near_a_player_tick_every_tick_and_far_ones_once_per_interval() {
++        let slowed = MobLimits {
++            active_radius: 2,
++            idle_interval: 4,
++            ..MobLimits::default()
++        };
++        let players = [Vector2::new(0, 0), Vector2::new(100, -100)];
++        let active = ActiveMobChunks::new(slowed, players.into_iter()).unwrap();
++        let turns = |chunk, entity_id| {
++            (1000..1004)
++                .filter(|tick| active.ticks(chunk, entity_id, *tick))
++                .count()
++        };
++
++        assert_eq!(turns(Vector2::new(2, -2), 5), 4);
++        assert_eq!(turns(Vector2::new(102, -98), 5), 4);
++        assert_eq!(turns(Vector2::new(3, 0), 5), 1);
++        assert_eq!(turns(Vector2::new(50, 0), 6), 1);
++        // Neighbouring ids take different turns.
++        let together = (1000..1004)
++            .filter(|tick| {
++                active.ticks(Vector2::new(3, 0), 5, *tick)
++                    && active.ticks(Vector2::new(3, 0), 6, *tick)
++            })
++            .count();
++        assert_eq!(together, 0);
++    }
++
++    #[test]
++    fn vanilla_limits_slow_nothing() {
++        let players = std::iter::once(Vector2::new(0, 0));
++        assert!(ActiveMobChunks::new(MobLimits::default(), players).is_none());
++    }
++}
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 30d39eb3b..dae5de5f4 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -194,6 +194,7 @@ pub use end::{dragon_fight, end_podium};
+ pub mod environment;
+ mod players;
+ pub(crate) use players::player_touch::pickup_area;
++pub mod mob_limits;
+ pub mod scoreboard;
+ 
+ pub use environment::{EnvironmentAttributes, brightness, sleep_status, time, weather};
+@@ -1645,6 +1646,12 @@ impl World {
+         self.encoded_chunk_cache.remove(&chunk_pos);
+     }
+ 
++    /// Drops every cached chunk packet, for whoever changes what a hook makes of the chunks: they
++    /// are made once and shared, so the ones from before would go out again.
++    pub fn forget_encoded_chunks(&self) {
++        self.encoded_chunk_cache.clear();
++    }
++
+     /// Evicts a chunk and its 8 neighbors (block edits can affect neighbor lighting/anti-xray).
+     pub(crate) fn invalidate_encoded_chunk_and_neighbors(&self, chunk_pos: Vector2<i32>) {
+         for dx in -1..=1 {
+@@ -3012,6 +3019,12 @@ impl World {
+                 && !entity.get_entity().has_passengers()
+         });
+ 
++        // Far mobs skip ticks while the server limits them.
++        let active_mobs = mob_limits::ActiveMobChunks::new(
++            server.mob_limits.load(),
++            players.iter().map(|player| player.get_entity().chunk_pos.load()),
++        );
++
+         let despawns_in_peaceful = |entity: &dyn EntityBase| {
+             !entity.get_entity().entity_type.allowed_in_peaceful && entity.get_mob().is_some()
+         };
+@@ -3065,6 +3078,27 @@ impl World {
+             despawns_in_peaceful(tickable[index].as_ref())
+                 && self.level_info.load().difficulty == Difficulty::Peaceful
+         };
++        // A far mob under the server's limits only idles on the ticks it skips.
++        let tick_turn = |entity: &dyn EntityBase| {
++            let base = entity.get_entity();
++            if let Some(active) = &active_mobs
++                && let Some(mob) = entity.get_mob()
++                && !active.ticks(
++                    base.chunk_pos.load(),
++                    base.entity_id,
++                    base.tick_count.load(Relaxed).wrapping_add(1),
++                )
++                && mob.get_mob_entity().can_idle()
++            {
++                base.tick_count.fetch_add(1, Relaxed);
++                if base.has_vehicle() {
++                    base.velocity.store(Vector3::default());
++                }
++                mob.get_mob_entity().idle_tick(mob);
++                return;
++            }
++            tick_entity(entity, server);
++        };
+         if let Some((islands, alone)) = plan {
+             // A late switch to Peaceful can require removals with unbounded effects.
+             // Skip the mob's turn. Other entities can still find, damage, or kill it
+@@ -3085,7 +3119,7 @@ impl World {
+                             #[cfg(debug_assertions)]
+                             entity_islands::enter(&islands, tickable[index].get_entity().entity_id);
+                             set_turn_order(index);
+-                            tick_entity(tickable[index].as_ref(), server);
++                            tick_turn(tickable[index].as_ref());
+                         }
+                     }
+                     order::set_entity_order(None);
+@@ -3103,7 +3137,7 @@ impl World {
+                     deferred.push(index);
+                 } else {
+                     set_turn_order(index);
+-                    tick_entity(tickable[index].as_ref(), server);
++                    tick_turn(tickable[index].as_ref());
+                 }
+             }
+             deferred.sort_unstable();
+@@ -3144,7 +3178,7 @@ impl World {
+                     continue;
+                 }
+                 set_turn_order(index);
+-                tick_entity(entity.as_ref(), server);
++                tick_turn(entity.as_ref());
+                 if !base.is_removed() && base.has_passengers() {
+                     let ticking = ticking.get_or_init(|| {
+                         tickable
+@@ -3782,14 +3816,18 @@ impl World {
+                 .lock()
+                 .unwrap_or_else(std::sync::PoisonError::into_inner),
+         );
++        // Persistent categories only get one tick in 400, so every chunk joins that one.
++        let every_chunk = spawn_list.iter().any(|category| category.is_persistent);
++        let limits = spawn_state.limits();
++        let game_time = self.get_world_age();
+         for pos in active_chunks.iter() {
+             if let Some(chunk) = self.level.read_chunk_sync(pos, std::clone::Clone::clone) {
+-                spawning_chunks.push((*pos, chunk));
++                chunk.inhabited_time.fetch_add(1, Relaxed);
++                if !spawn_list.is_empty() && (every_chunk || limits.spawns_in(*pos, game_time)) {
++                    spawning_chunks.push((*pos, chunk));
++                }
+             }
+         }
+-        for (_, chunk) in &spawning_chunks {
+-            chunk.inhabited_time.fetch_add(1, Relaxed);
+-        }
+         if !spawn_list.is_empty() {
+             spawning_chunks.shuffle(&mut rng());
+ 
+diff --git a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+index 8dc764593..a6ba4505b 100644
+--- a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
++++ b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+@@ -34,6 +34,9 @@ use std::sync::Arc;
+ use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+ use uuid::Uuid;
+ 
++use crate::plugin::spawn_hook;
++use crate::world::mob_limits::MobLimits;
++
+ const MAGIC_NUMBER: i32 = 17 * 17;
+ 
+ pub(crate) const SPAWN_DISTANCE_CHUNK: u8 = 8;
+@@ -74,8 +77,8 @@ impl MobCounts {
+     }
+ 
+     #[inline]
+-    pub fn can_spawn(&self, category: &'static MobCategory) -> bool {
+-        self.0[category.id].load(Relaxed) < category.max
++    pub fn can_spawn(&self, category: &'static MobCategory, cap: i32) -> bool {
++        self.0[category.id].load(Relaxed) < cap
+     }
+ }
+ 
+@@ -90,6 +93,8 @@ pub struct LocalMobCapCalculator {
+     player_mob_counts: DashMap<i32, MobCounts>,
+     players_near_chunk: DashMap<Vector2<i32>, Arc<[i32]>>,
+     active_players: Option<Arc<[ActiveSpawnPlayer]>>,
++    /// Players who bring less than the whole monster cap, as a percent of it.
++    monster_percent: Arc<FxHashMap<i32, u8>>,
+ }
+ 
+ impl Clone for LocalMobCapCalculator {
+@@ -106,6 +111,7 @@ impl Clone for LocalMobCapCalculator {
+             player_mob_counts,
+             players_near_chunk,
+             active_players: self.active_players.clone(),
++            monster_percent: self.monster_percent.clone(),
+         }
+     }
+ }
+@@ -116,6 +122,7 @@ impl Default for LocalMobCapCalculator {
+             player_mob_counts: DashMap::new(),
+             players_near_chunk: DashMap::new(),
+             active_players: None,
++            monster_percent: Arc::default(),
+         }
+     }
+ }
+@@ -132,10 +139,15 @@ impl LocalMobCapCalculator {
+     fn for_world(world: &World) -> Self {
+         let players = world.players.load();
+         let mut active = Vec::with_capacity(players.len());
++        let mut monster_percent = FxHashMap::default();
+         for player in players.iter() {
+             if player.gamemode.load() == GameMode::Spectator {
+                 continue;
+             }
++            let percent = spawn_hook::rules_for(player).monster_percent;
++            if percent < 100 {
++                monster_percent.insert(player.entity_id(), percent);
++            }
+             let entity = player.get_entity();
+             active.push(ActiveSpawnPlayer {
+                 entity_id: player.entity_id(),
+@@ -147,6 +159,7 @@ impl LocalMobCapCalculator {
+             player_mob_counts: DashMap::new(),
+             players_near_chunk: DashMap::new(),
+             active_players: Some(active.into()),
++            monster_percent: Arc::new(monster_percent),
+         }
+     }
+ 
+@@ -246,20 +259,31 @@ impl LocalMobCapCalculator {
+     pub fn can_spawn(
+         &self,
+         category: &'static MobCategory,
++        cap: i32,
+         world: &World,
+         chunk_pos: Vector2<i32>,
+     ) -> bool {
+-        let players = self.get_players_near(world, chunk_pos);
+-        for &player in players.iter() {
+-            if let Some(count) = self.player_mob_counts.get(&player) {
+-                if count.can_spawn(category) {
+-                    return true;
+-                }
+-            } else {
+-                return true;
+-            }
++        self.has_room(&self.get_players_near(world, chunk_pos), category, cap)
++    }
++
++    /// Whether any of `players` has room for one more mob of `category`.
++    fn has_room(&self, players: &[i32], category: &'static MobCategory, cap: i32) -> bool {
++        players.iter().any(|player| {
++            let cap = self.player_cap(*player, category, cap);
++            self.player_mob_counts
++                .get(player)
++                .map_or(cap > 0, |count| count.can_spawn(category, cap))
++        })
++    }
++
++    /// `cap` as it applies to one player: their share of it for monsters.
++    fn player_cap(&self, player: i32, category: &'static MobCategory, cap: i32) -> i32 {
++        if category.id != MobCategory::MONSTER.id {
++            return cap;
+         }
+-        false
++        self.monster_percent
++            .get(&player)
++            .map_or(cap, |&percent| cap * i32::from(percent) / 100)
+     }
+ }
+ 
+@@ -341,6 +365,7 @@ pub struct SpawnState {
+     pub mob_category_counts: MobCounts,
+     spawn_potential: PotentialCalculator,
+     local_mob_cap_calculator: LocalMobCapCalculator,
++    limits: MobLimits,
+ }
+ 
+ impl Clone for SpawnState {
+@@ -350,6 +375,7 @@ impl Clone for SpawnState {
+             mob_category_counts: self.mob_category_counts.clone(),
+             spawn_potential: self.spawn_potential.clone(),
+             local_mob_cap_calculator: self.local_mob_cap_calculator.clone(),
++            limits: self.limits,
+         }
+     }
+ }
+@@ -361,6 +387,7 @@ impl fmt::Debug for SpawnState {
+             .field("mob_category_counts", &self.mob_category_counts)
+             .field("spawn_potential", &self.spawn_potential)
+             .field("local_mob_cap_calculator", &self.local_mob_cap_calculator)
++            .field("limits", &self.limits)
+             .finish()
+     }
+ }
+@@ -373,9 +400,16 @@ impl SpawnState {
+             mob_category_counts: MobCounts::default(),
+             spawn_potential: PotentialCalculator::default(),
+             local_mob_cap_calculator: LocalMobCapCalculator::default(),
++            limits: MobLimits::default(),
+         }
+     }
+ 
++    /// The mob limits in force when this state was counted.
++    #[must_use]
++    pub const fn limits(&self) -> MobLimits {
++        self.limits
++    }
++
+     pub const fn set_spawnable_chunk_count(&mut self, count: i32) {
+         self.spawnable_chunk_count = count;
+     }
+@@ -476,13 +510,17 @@ impl SpawnState {
+             mob_category_counts: counter,
+             spawn_potential: potential,
+             local_mob_cap_calculator: local_mob_cap,
++            limits: world
++                .server
++                .upgrade()
++                .map_or_else(MobLimits::default, |server| server.mob_limits.load()),
+         }
+     }
+ 
+     #[inline]
+     pub fn can_spawn_for_category_global(&self, category: &'static MobCategory) -> bool {
+         self.mob_category_counts.0[category.id].load(Relaxed)
+-            < category.max * self.spawnable_chunk_count / MAGIC_NUMBER
++            < self.limits.category_cap(category.max) * self.spawnable_chunk_count / MAGIC_NUMBER
+     }
+ 
+     pub fn can_spawn_for_category_local(
+@@ -491,8 +529,12 @@ impl SpawnState {
+         category: &'static MobCategory,
+         chunk_pos: Vector2<i32>,
+     ) -> bool {
+-        self.local_mob_cap_calculator
+-            .can_spawn(category, world, chunk_pos)
++        self.local_mob_cap_calculator.can_spawn(
++            category,
++            self.limits.category_cap(category.max),
++            world,
++            chunk_pos,
++        )
+     }
+ 
+     pub fn can_spawn(
+@@ -942,6 +984,8 @@ pub fn spawn_category_for_position(
+                     player_distance_sq,
+                     is_thundering,
+                 ) && spawn_state.can_spawn(entity_type, &check_pos, world)
++                    && (category.id != MobCategory::MONSTER.id
++                        || spawn_hook::monster_allowed_at(world, check_pos))
+                 {
+                     let spawn_pos_f64 = Vector3::new(xx, f64::from(y_start), zz);
+                     let entity = from_type(entity_type, spawn_pos_f64, world, Uuid::new_v4());
+@@ -1390,6 +1434,32 @@ mod tests {
+         assert_eq!(groups, [vec!['a', 'e'], vec!['b', 'd', 'f']]);
+     }
+ 
++    #[test]
++    fn a_players_monster_share_cuts_only_their_monster_cap() {
++        let calculator = LocalMobCapCalculator {
++            monster_percent: Arc::new([(1, 0), (2, 50)].into_iter().collect()),
++            ..LocalMobCapCalculator::default()
++        };
++        let monster = &MobCategory::MONSTER;
++
++        // Nothing counted yet: a share of zero has no room, any other share has.
++        assert!(!calculator.has_room(&[1], monster, 70));
++        assert!(calculator.has_room(&[2], monster, 70));
++        // A neighbour with the whole cap still gets monsters.
++        assert!(calculator.has_room(&[1, 3], monster, 70));
++        // Other categories keep the whole cap.
++        assert!(calculator.has_room(&[1], &MobCategory::CREATURE, 10));
++
++        for player in [2, 3] {
++            let counts = calculator.player_mob_counts.entry(player).or_default();
++            for _ in 0..35 {
++                counts.add(monster);
++            }
++        }
++        assert!(!calculator.has_room(&[2], monster, 70));
++        assert!(calculator.has_room(&[3], monster, 70));
++    }
++
+     #[tokio::test]
+     async fn wolf_pack_uses_first_spawn_biome_before_chunk_load()
+     -> Result<(), Box<dyn std::error::Error>> {
+diff --git a/crates/pumpkin-core/src/world/spawner/phantom_spawner.rs b/crates/pumpkin-core/src/world/spawner/phantom_spawner.rs
+index 0b2bb8184..fe6ed3f91 100644
+--- a/crates/pumpkin-core/src/world/spawner/phantom_spawner.rs
++++ b/crates/pumpkin-core/src/world/spawner/phantom_spawner.rs
+@@ -12,6 +12,7 @@ use crate::entity::EntityBase;
+ use crate::entity::mob::equipment::RegionalDifficulty;
+ use crate::entity::mob::spawn::{EntitySpawnReason, finalize_spawn};
+ use crate::entity::r#type::from_type;
++use crate::plugin::spawn_hook;
+ use crate::world::World;
+ use crate::world::natural_spawner::is_valid_empty_spawn_block;
+ 
+@@ -40,7 +41,7 @@ impl PhantomSpawner {
+             return;
+         }
+         for player in world.players.load().iter() {
+-            if player.is_spectator() {
++            if player.is_spectator() || !spawn_hook::rules_for(player).phantoms {
+                 continue;
+             }
+             let player_pos = player.get_entity().block_pos.load();
+@@ -69,7 +70,8 @@ impl PhantomSpawner {
+                 spawn_state,
+                 Fluid::of_block_state(spawn_state.id),
+                 &EntityType::PHANTOM,
+-            ) {
++            ) || !spawn_hook::monster_allowed_at(world, spawn_pos)
++            {
+                 continue;
+             }
+             let group_size = 1 + rng.random_range(0..=difficulty.base_difficulty as i32);
+diff --git a/crates/pumpkin-world/src/generation/carver/mod.rs b/crates/pumpkin-world/src/generation/carver/mod.rs
+index 774bc2ec3..fa8272923 100644
+--- a/crates/pumpkin-world/src/generation/carver/mod.rs
++++ b/crates/pumpkin-world/src/generation/carver/mod.rs
+@@ -326,7 +326,7 @@ pub fn carve(chunk: &mut ProtoChunk, generator: &VanillaGenerator) {
+ 
+         let mut context = CarvingContext {
+             min_y: generator.dimension.min_y as i8,
+-            height: generator.dimension.logical_height as u16,
++            height: rule_height(generator),
+             random_config: &generator.random_config,
+             surface_noise: &generator.terrain_cache.surface_noise,
+             secondary_noise: &generator.terrain_cache.secondary_noise,
+@@ -349,6 +349,18 @@ pub fn carve(chunk: &mut ProtoChunk, generator: &VanillaGenerator) {
+     }
+ }
+ 
++/// The world height the surface rules count from: the generated height when the layer brings its own
++/// noise settings, else the logical height of the dimension (in the End noise stops below it).
++fn rule_height(generator: &VanillaGenerator) -> u16 {
++    generator
++        .layer
++        .as_deref()
++        .and_then(crate::generation::layer::WorldgenLayer::noise_settings)
++        .map_or(generator.dimension.logical_height as u16, |settings| {
++            settings.shape.height
++        })
++}
++
+ fn apply_carving_mask(run: &mut CarveRun, mask: &mask::CarvingMask) {
+     let chunk_x = run.chunk.x;
+     let chunk_z = run.chunk.z;
+@@ -540,7 +552,7 @@ fn with_carve_run_options<F>(
+     });
+     let mut context = CarvingContext {
+         min_y: generator.dimension.min_y as i8,
+-        height: generator.dimension.logical_height as u16,
++        height: rule_height(generator),
+         random_config: &generator.random_config,
+         surface_noise: &generator.terrain_cache.surface_noise,
+         secondary_noise: &generator.terrain_cache.secondary_noise,
+@@ -593,6 +605,37 @@ mod tests {
+         sequence: &WATER_SENSITIVE_RULES,
+     });
+ 
++    #[test]
++    fn the_rules_count_the_height_a_layer_generates() {
++        use crate::generation::generator::GeneratorInit;
++        use crate::generation::layer::{NoopLayer, WorldgenLayer};
++        use pumpkin_data::noise_settings::{GenerationShapeConfig, NoiseSettings};
++        use pumpkin_util::world_seed::Seed;
++
++        struct Tall;
++        impl WorldgenLayer for Tall {
++            fn noise_settings(&self) -> Option<&'static NoiseSettings> {
++                static TALL: NoiseSettings = NoiseSettings {
++                    shape: GenerationShapeConfig {
++                        height: 192,
++                        ..NoiseSettings::NETHER.shape
++                    },
++                    ..NoiseSettings::NETHER
++                };
++                Some(&TALL)
++            }
++        }
++
++        let vanilla = |dimension| rule_height(&VanillaGenerator::new(Seed(42), dimension));
++        let layered = |dimension, layer| {
++            rule_height(&VanillaGenerator::new_with_layer(Seed(42), dimension, layer))
++        };
++        assert_eq!(vanilla(Dimension::THE_NETHER), 128);
++        assert_eq!(vanilla(Dimension::THE_END), 256, "noise stops at 128 there");
++        assert_eq!(layered(Dimension::THE_END, std::sync::Arc::new(NoopLayer)), 256);
++        assert_eq!(layered(Dimension::THE_NETHER, std::sync::Arc::new(Tall)), 192);
++    }
++
+     #[test]
+     fn overworld_has_aquifer() {
+         with_carve_run(Dimension::OVERWORLD, |run| {
+diff --git a/crates/pumpkin-world/src/generation/generator/mod.rs b/crates/pumpkin-world/src/generation/generator/mod.rs
+index 6a2a08403..b5dd68361 100644
+--- a/crates/pumpkin-world/src/generation/generator/mod.rs
++++ b/crates/pumpkin-world/src/generation/generator/mod.rs
+@@ -966,6 +966,15 @@ pub struct VanillaGenerator {
+     pub layer: Option<Arc<dyn crate::generation::layer::WorldgenLayer>>,
+ }
+ 
++/// Whether one of the `possible` biomes of a world is in `wanted`, a list of vanilla ids where an
++/// extra biome counts as the one it behaves as.
++fn has_any_biome(possible: &FxHashSet<u16>, wanted: &[u16]) -> bool {
++    possible.iter().any(|&id| {
++        let behaviour = pumpkin_data::biome_extra::generation_id(id as u8);
++        wanted.contains(&u16::from(behaviour))
++    })
++}
++
+ impl VanillaGenerator {
+     /// Whether `/locate` may look for `key` through the set at `set_index`, like vanilla
+     /// `ChunkGeneratorStructureState.getPlacementsForStructure`: the set has to generate in
+@@ -973,9 +982,7 @@ impl VanillaGenerator {
+     #[must_use]
+     pub fn can_locate_structure(&self, set_index: usize, key: StructureKeys) -> bool {
+         self.enabled_structure_sets.contains(&set_index)
+-            && ProtoChunk::structure_biomes(key)
+-                .iter()
+-                .any(|biome| self.possible_biomes.contains(biome))
++            && has_any_biome(&self.possible_biomes, ProtoChunk::structure_biomes(key))
+     }
+ 
+     #[must_use]
+@@ -1063,6 +1070,8 @@ impl VanillaGenerator {
+     }
+ 
+     /// The generator of a layered world: the vanilla generator with `layer` on top. The layer's
++    /// [`climate_biomes`](crate::generation::layer::WorldgenLayer::climate_biomes),
++    /// [`noise_settings`](crate::generation::layer::WorldgenLayer::noise_settings),
+     /// [`noise_router`](crate::generation::layer::WorldgenLayer::noise_router),
+     /// [`surface_rule`](crate::generation::layer::WorldgenLayer::surface_rule), carvers and
+     /// [`terrain_shape`](crate::generation::layer::WorldgenLayer::terrain_shape) are read here, so
+@@ -1074,21 +1083,17 @@ impl VanillaGenerator {
+         dimension: Dimension,
+         layer: Arc<dyn crate::generation::layer::WorldgenLayer>,
+     ) -> Self {
+-        let climate = if dimension == Dimension::OVERWORLD {
+-            let entries: Vec<_> = layer
+-                .climate_biomes()
+-                .into_iter()
+-                .filter_map(|(name, p)| {
+-                    let name = name.strip_prefix("minecraft:").unwrap_or(&name).to_owned();
+-                    let biome = pumpkin_data::biome_extra::by_name(&name)
+-                        .or_else(|| pumpkin_data::chunk::Biome::from_name(&name))?;
+-                    Some((biome, p))
+-                })
+-                .collect();
+-            crate::biome::ClimateBiomeSupplier::new(&entries)
+-        } else {
+-            None
+-        };
++        let entries: Vec<_> = layer
++            .climate_biomes()
++            .into_iter()
++            .filter_map(|(name, p)| {
++                let name = name.strip_prefix("minecraft:").unwrap_or(&name).to_owned();
++                let biome = pumpkin_data::biome_extra::by_name(&name)
++                    .or_else(|| pumpkin_data::chunk::Biome::from_name(&name))?;
++                Some((biome, p))
++            })
++            .collect();
++        let climate = crate::biome::ClimateBiomeSupplier::new(&entries);
+         Self::build(seed, dimension, None, None, None, climate, Some(layer))
+     }
+ 
+@@ -1101,8 +1106,10 @@ impl VanillaGenerator {
+         climate: Option<crate::biome::ClimateBiomeSupplier>,
+         layer: Option<Arc<dyn crate::generation::layer::WorldgenLayer>>,
+     ) -> Self {
+-        let settings = settings_name
+-            .and_then(NoiseSettings::from_name)
++        let settings = layer
++            .as_deref()
++            .and_then(crate::generation::layer::WorldgenLayer::noise_settings)
++            .or_else(|| settings_name.and_then(NoiseSettings::from_name))
+             .unwrap_or_else(|| NoiseSettings::from_dimension(&dimension));
+         let surface_rule = layer
+             .as_deref()
+@@ -1179,9 +1186,7 @@ impl VanillaGenerator {
+             .iter()
+             .enumerate()
+             .filter_map(|(index, &name)| {
+-                let has_biomes = structure_allowed_biomes[&index]
+-                    .iter()
+-                    .any(|biome| possible_biomes.contains(biome));
++                let has_biomes = has_any_biome(&possible_biomes, &structure_allowed_biomes[&index]);
+                 let selected = structure_overrides.is_none_or(|overrides| {
+                     overrides
+                         .iter()
+diff --git a/crates/pumpkin-world/src/generation/generator/structure_finder.rs b/crates/pumpkin-world/src/generation/generator/structure_finder.rs
+index 5985e907b..ff7e954c3 100644
+--- a/crates/pumpkin-world/src/generation/generator/structure_finder.rs
++++ b/crates/pumpkin-world/src/generation/generator/structure_finder.rs
+@@ -223,6 +223,7 @@ impl<'a> super::StructureContext<'a> {
+                     context,
+                     self.biome_supplier,
+                     biome_sampler,
++                    noise_generator.layer.as_deref(),
+                 )
+             })
+             .is_some()
+@@ -362,8 +363,19 @@ fn find_nearest_concentric(
+         }
+     });
+     let compare = |a: &FoundStructure, b: &FoundStructure| a.distance_sq.total_cmp(&b.distance_sq);
+-    if !matches!(generator, WorldGenerator::Hybrid(h) if h.biome_base().is_some() || h.terrain_base().is_some())
+-    {
++    // The rings only say where strongholds are tried. A generator over the vanilla one and a layer
++    // may both leave one out.
++    let has_layer = |vanilla: &super::VanillaGenerator| vanilla.layer.is_some();
++    let may_refuse = match generator {
++        WorldGenerator::Noise(vanilla) => has_layer(vanilla),
++        WorldGenerator::Hybrid(h) => {
++            h.biome_base().is_some()
++                || h.terrain_base().is_some()
++                || h.vanilla.as_deref().is_some_and(has_layer)
++        }
++        WorldGenerator::Flat(_) | WorldGenerator::Custom(_) => false,
++    };
++    if !may_refuse {
+         return ConcentricSearch::Done(candidates.min_by(compare));
+     }
+     let mut candidates: Vec<_> = candidates.collect();
+diff --git a/crates/pumpkin-world/src/generation/layer.rs b/crates/pumpkin-world/src/generation/layer.rs
+index c83d529fd..710edb43b 100644
+--- a/crates/pumpkin-world/src/generation/layer.rs
++++ b/crates/pumpkin-world/src/generation/layer.rs
+@@ -7,10 +7,14 @@
+ //! Layers run on the generation threads and must be pure functions of the chunk position and the
+ //! world seed: the same chunk has to come out the same whatever the generation order.
+ 
++use std::sync::{Arc, Mutex, PoisonError};
++
+ use pumpkin_data::{
+-    BlockState, BlockStateId, carver::CarverConfig, material_rule::MaterialRule,
+-    noise_router::BaseNoiseRouters,
++    BlockState, BlockStateId, carver::CarverConfig, dimension::Dimension,
++    material_rule::MaterialRule, noise_router::BaseNoiseRouters, noise_settings::NoiseSettings,
++    structures::StructureKeys,
+ };
++use pumpkin_util::math::position::BlockPos;
+ 
+ use super::proto_chunk::ProtoChunk;
+ use super::structure::extra::{ExtraStructure, ExtraStructureSet};
+@@ -53,34 +57,75 @@ pub struct ExtraFeature {
+     pub feature: PlacedFeatureWrapper,
+ }
+ 
+-type OverworldLayerFactory = std::sync::Arc<dyn Fn(u64) -> Option<std::sync::Arc<dyn WorldgenLayer>> + Send + Sync>;
++/// Where a structure of a layer starts, in a chunk its set picked.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum StructureStart {
++    /// Where the height rules of the structure put it.
++    Engine,
++    /// At this block, as it is: the heightmap is not looked at. The structure still has to fit the
++    /// biome there.
++    At(BlockPos),
++    /// Nowhere: the next structure of the set is tried.
++    Refuse,
++}
++
++/// Builds the layer of a world from its seed; `None` leaves that world vanilla.
++pub type DimensionLayerFactory = Arc<dyn Fn(u64) -> Option<Arc<dyn WorldgenLayer>> + Send + Sync>;
+ 
+-static OVERWORLD_LAYER: std::sync::Mutex<Option<OverworldLayerFactory>> = std::sync::Mutex::new(None);
++/// One factory per dimension type, which is what comparing two [`Dimension`]s looks at.
++static DIMENSION_LAYERS: Mutex<Vec<(Dimension, DimensionLayerFactory)>> = Mutex::new(Vec::new());
+ 
+-/// Puts `factory`'s layer on top of the built-in `minecraft:overworld` (the factory gets the world
+-/// seed). Must run before the first chunk of the overworld is generated, and the same layer must
++/// Puts `factory`'s layer on top of `dimension`, in place of the one set before: on the built-in
++/// world and on the worlds of that type with a name of their own, unless they bring their own noise
++/// settings or biome source. Must run before the first chunk is generated, and the same layer must
+ /// be installed for the whole life of the world.
+-pub fn set_overworld_layer(factory: OverworldLayerFactory) {
+-    *OVERWORLD_LAYER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(factory);
++pub fn set_dimension_layer(dimension: &Dimension, factory: DimensionLayerFactory) {
++    let mut layers = DIMENSION_LAYERS
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner);
++    layers.retain(|(layered, _)| layered != dimension);
++    layers.push((dimension.clone(), factory));
+ }
+ 
+-/// The layer set with [`set_overworld_layer`] for a world with this `seed`, if any.
++/// The layer set with [`set_dimension_layer`] for a world of `dimension` with this `seed`, if any.
+ #[must_use]
+-pub fn overworld_layer(seed: u64) -> Option<std::sync::Arc<dyn WorldgenLayer>> {
+-    OVERWORLD_LAYER
++pub fn dimension_layer(dimension: &Dimension, seed: u64) -> Option<Arc<dyn WorldgenLayer>> {
++    let factory = DIMENSION_LAYERS
+         .lock()
+-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+-        .as_ref()
+-        .and_then(|factory| factory(seed))
++        .unwrap_or_else(PoisonError::into_inner)
++        .iter()
++        .find(|(layered, _)| layered == dimension)
++        .map(|(_, factory)| Arc::clone(factory))?;
++    factory(seed)
++}
++
++/// [`set_dimension_layer`] for the overworld.
++pub fn set_overworld_layer(factory: DimensionLayerFactory) {
++    set_dimension_layer(&Dimension::OVERWORLD, factory);
++}
++
++/// [`dimension_layer`] of the overworld.
++#[must_use]
++pub fn overworld_layer(seed: u64) -> Option<Arc<dyn WorldgenLayer>> {
++    dimension_layer(&Dimension::OVERWORLD, seed)
+ }
+ 
+ pub trait WorldgenLayer: Send + Sync {
+-    /// A climate table that replaces the vanilla overworld biome list: per entry the biome name
+-    /// and its `[temperature, humidity, continentalness, erosion, depth, weirdness, offset]`
++    /// A climate table that replaces the vanilla biome list of the dimension: per entry the biome
++    /// name and its `[temperature, humidity, continentalness, erosion, depth, weirdness, offset]`
+     /// ranges. Read once when the generator is built. Empty (the default) keeps the vanilla list.
+     fn climate_biomes(&self) -> Vec<(String, [(f32, f32); 7])> {
+         Vec::new()
+     }
++
++    /// Noise settings that replace the vanilla ones of the dimension: the generated height (within
++    /// the height of the dimension), the sea level, the blocks of the ground and of the sea. The
++    /// [`noise_router`](Self::noise_router) has to fill the same height. Read when the generator is
++    /// built. `None` (the default) keeps the vanilla settings.
++    fn noise_settings(&self) -> Option<&'static NoiseSettings> {
++        None
++    }
++
+     /// Full noise router replacement for the dimension (terrain density, caves, aquifers,
+     /// preliminary surface, multi-noise climate). Read once when the generator is built.
+     /// When `Some`, replaces the vanilla router directly and skips [`terrain_shape`](Self::terrain_shape).
+@@ -152,6 +197,22 @@ pub trait WorldgenLayer: Send + Sync {
+     fn extra_structure_sets(&self) -> &[ExtraStructureSet] {
+         &[]
+     }
++
++    /// Where structure `index` of [`extra_structures`](Self::extra_structures) starts in the chunk.
++    /// The terrain is not there yet: a layer that wants the floor of a cave has to work it out from
++    /// its own noise.
++    fn structure_start(&self, _index: usize, _chunk_x: i32, _chunk_z: i32) -> StructureStart {
++        StructureStart::Engine
++    }
++
++    /// Whether the vanilla structure `key` may start in `biome`, the extra biome this layer has at
++    /// the start (from [`climate_biomes`](Self::climate_biomes) or [`biome_at`](Self::biome_at)).
++    /// Asked in every dimension, by generation and by `/locate`, once the structure fits there by
++    /// the vanilla rules; never about a vanilla biome. The next structure of the set is tried when
++    /// it may not.
++    fn allows_vanilla_structure(&self, _key: StructureKeys, _biome: u8) -> bool {
++        true
++    }
+ }
+ 
+ /// A layer that changes nothing. Used to prove the hook costs nothing and alters nothing.
+diff --git a/crates/pumpkin-world/src/generation/mod.rs b/crates/pumpkin-world/src/generation/mod.rs
+index 726cb2b09..9324c6589 100644
+--- a/crates/pumpkin-world/src/generation/mod.rs
++++ b/crates/pumpkin-world/src/generation/mod.rs
+@@ -75,11 +75,9 @@ pub fn get_world_gen_with_all_settings(
+         Box::new(generator::WorldGenerator::Flat(Box::new(
+             generator::flat::FlatGenerator::new(seed, dimension, flat_layers, flat_biome),
+         )))
+-    } else if let Some(layer) = (dimension == Dimension::OVERWORLD
+-        && generator_settings.is_none()
+-        && biome_source.is_none())
+-    .then(|| layer::overworld_layer(seed.0))
+-    .flatten()
++    } else if let Some(layer) = (generator_settings.is_none() && biome_source.is_none())
++        .then(|| layer::dimension_layer(&dimension, seed.0))
++        .flatten()
+     {
+         Box::new(generator::WorldGenerator::Noise(std::sync::Arc::new(
+             VanillaGenerator::new_with_layer(seed, dimension, layer),
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk.rs b/crates/pumpkin-world/src/generation/proto_chunk.rs
+index becd6ce85..dc6fa0d5b 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk.rs
+@@ -2655,7 +2655,14 @@ impl ProtoChunk {
+                 height_sampler: Some(height_sampler),
+                 structure_key: Some(entry.structure),
+             };
+-            lazily_generate_structure(&entry.structure, structure, context, biome_supplier, mns)
++            lazily_generate_structure(
++                &entry.structure,
++                structure,
++                context,
++                biome_supplier,
++                mns,
++                generator.layer.as_deref(),
++            )
+         });
+ 
+         if let Some(pos) = position {
+@@ -2806,6 +2813,7 @@ impl ProtoChunk {
+                                 context,
+                                 &biome_supplier,
+                                 mns,
++                                generator.layer.as_deref(),
+                             )
+                         },
+                     );
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs b/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
+index f07a539c6..cfbd343bb 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
+@@ -3,16 +3,45 @@
+ //! The worldgen layer hook must leave vanilla generation untouched when absent or empty, and
+ //! must be able to rewrite biomes when it is not.
+ 
+-use std::sync::Arc;
++use std::sync::{Arc, LazyLock};
+ 
++use pumpkin_data::Block;
++use pumpkin_data::biome_extra::{self, ExtraBiome, OwnedSpawnGroups};
+ use pumpkin_data::chunk::Biome;
+ use pumpkin_data::dimension::Dimension;
++use pumpkin_data::noise_router::{
++    BaseNoiseFunctionComponent, BaseNoiseRouter, BaseNoiseRouters, GradientData,
++    NETHER_BASE_NOISE_ROUTER,
++};
++use pumpkin_data::noise_settings::{GenerationShapeConfig, NoiseSettings};
++use pumpkin_data::structures::{
++    GenerationStep, HeightProvider, RandomSpreadStructurePlacement, StructureKeys,
++    StructurePlacement, StructurePlacementType, StructureSet, TerrainAdaptation,
++    UniformHeightProvider,
++};
++use pumpkin_util::math::position::BlockPos;
+ use pumpkin_util::world_seed::Seed;
++use pumpkin_util::y_offset::{Absolute, YOffset};
+ 
+ use super::stage_parity::TestBlockRegistry;
+ use crate::chunk_system::{Chunk, StagedChunkEnum, generate_single_chunk};
+-use crate::generation::layer::{NoopLayer, WorldgenLayer};
+-use crate::generation::{generator::WorldGenerator, get_world_gen, proto_chunk::ProtoChunk};
++use crate::generation::generator::structure_finder::{
++    StructureSearch, find_nearest_structure, find_nearest_structure_start,
++};
++use crate::generation::generator::{GeneratorInit, VanillaGenerator, WorldGenerator};
++use crate::generation::layer::{
++    NoopLayer, StructureStart, WorldgenLayer, dimension_layer, set_dimension_layer,
++};
++use crate::generation::relief::copy_component;
++use crate::generation::structure::extra::{
++    ExtraJigsawStructure, ExtraStructure, ExtraStructureEntry, ExtraStructureSet,
++    locate_extra_structure,
++};
++use crate::generation::structure::placement::should_generate_structure;
++use crate::generation::structure::structures::jigsaw_placement::{
++    DimensionPadding, LiquidSettings,
++};
++use crate::generation::{get_world_gen, get_world_gen_with_settings, proto_chunk::ProtoChunk};
+ 
+ const SEED: u64 = 0;
+ const CHUNKS: [(i32, i32); 6] = [(0, 0), (5, -3), (-12, 40), (3, -7), (100, 100), (-64, -64)];
+@@ -41,6 +70,335 @@ impl WorldgenLayer for FillWith {
+     }
+ }
+ 
++/// A climate table that answers every climate with the biome `name`.
++fn everywhere(name: &str) -> Vec<(String, [(f32, f32); 7])> {
++    vec![(name.to_owned(), [(-1.0, 1.0); 7])]
++}
++
++struct OnlyWarped;
++
++impl WorldgenLayer for OnlyWarped {
++    fn climate_biomes(&self) -> Vec<(String, [(f32, f32); 7])> {
++        everywhere("minecraft:warped_forest")
++    }
++}
++
++/// Registers the extra biomes of these tests, once: `test:ash` behaves as the nether wastes and
++/// `test:heath` as the plains.
++static EXTRA_BIOMES: LazyLock<(u8, u8)> = LazyLock::new(|| {
++    for (name, behaviour) in [
++        ("test:ash", &Biome::NETHER_WASTES),
++        ("test:heath", &Biome::PLAINS),
++    ] {
++        biome_extra::register(ExtraBiome {
++            name: name.to_owned(),
++            behaviour,
++            weather: behaviour.weather.clone(),
++            spawners: OwnedSpawnGroups::default(),
++        })
++        .expect("nothing to refuse");
++    }
++    biome_extra::assign_ids(|name| Some(if name == "test:ash" { 100 } else { 101 }))
++        .expect("no other test here registers extra biomes");
++    (100, 101)
++});
++
++fn ash() -> u8 {
++    EXTRA_BIOMES.0
++}
++
++fn heath() -> u8 {
++    EXTRA_BIOMES.1
++}
++
++fn ash_everywhere() -> Vec<(String, [(f32, f32); 7])> {
++    ash();
++    everywhere("test:ash")
++}
++
++/// How a [`Heath`] layer puts its biome in the world.
++#[derive(Clone, Copy)]
++enum HeathPlace {
++    Climate,
++    OverEveryBiome,
++    /// Over the biomes around the chunk.
++    Around(i32, i32),
++}
++
++/// The overworld with the heath in it, where the structure `refused` may not start.
++struct Heath {
++    place: HeathPlace,
++    refused: Option<StructureKeys>,
++}
++
++impl Heath {
++    fn is_over(&self, chunk_x: i32, chunk_z: i32) -> bool {
++        match self.place {
++            HeathPlace::Climate => false,
++            HeathPlace::OverEveryBiome => true,
++            HeathPlace::Around(x, z) => (chunk_x - x).abs() <= 1 && (chunk_z - z).abs() <= 1,
++        }
++    }
++}
++
++impl WorldgenLayer for Heath {
++    fn climate_biomes(&self) -> Vec<(String, [(f32, f32); 7])> {
++        heath();
++        match self.place {
++            HeathPlace::Climate => everywhere("test:heath"),
++            _ => Vec::new(),
++        }
++    }
++
++    fn adjust_biomes(&self, chunk: &mut ProtoChunk) {
++        if self.is_over(chunk.x, chunk.z) {
++            chunk.flat_biome_map.fill(heath());
++        }
++    }
++
++    fn biome_at(&self, vanilla: u8, x: i32, z: i32) -> u8 {
++        if self.is_over(x >> 4, z >> 4) {
++            heath()
++        } else {
++            vanilla
++        }
++    }
++
++    fn allows_vanilla_structure(&self, key: StructureKeys, biome: u8) -> bool {
++        assert_eq!(biome, heath());
++        self.refused != Some(key)
++    }
++}
++
++/// The whole Nether as one extra biome, which may keep the vanilla fortress out.
++struct AllExtra {
++    allow: bool,
++}
++
++impl WorldgenLayer for AllExtra {
++    fn climate_biomes(&self) -> Vec<(String, [(f32, f32); 7])> {
++        ash_everywhere()
++    }
++
++    fn allows_vanilla_structure(&self, key: StructureKeys, biome: u8) -> bool {
++        assert_eq!(biome, ash());
++        self.allow || key != StructureKeys::Fortress
++    }
++}
++
++/// Keeps every vanilla structure out of the biomes of the layer, which has none.
++struct ShutWithoutBiomes;
++
++impl WorldgenLayer for ShutWithoutBiomes {
++    fn allows_vanilla_structure(&self, _key: StructureKeys, _biome: u8) -> bool {
++        false
++    }
++}
++
++/// The whole Nether as [`ash`], with two structures of its own that share one set. The height rules
++/// of both put them on the heightmap.
++struct OwnStructures {
++    structures: [ExtraStructure; 2],
++    sets: [ExtraStructureSet; 1],
++    start: fn(usize, i32, i32) -> StructureStart,
++}
++
++const OWN: [&str; 2] = ["test:first", "test:second"];
++
++impl OwnStructures {
++    /// Distance in chunks from one try to the next.
++    const SPACING: i32 = 8;
++
++    /// `biome` is the one the structures want.
++    fn new(biome: u8, start: fn(usize, i32, i32) -> StructureStart) -> Self {
++        let structure = |id| {
++            ExtraStructure::from(ExtraJigsawStructure {
++                id,
++                step: GenerationStep::SurfaceStructures as usize,
++                terrain_adaptation: TerrainAdaptation::None,
++                biomes: vec![biome],
++                biome_mask: ExtraJigsawStructure::build_biome_mask(&[biome]),
++                start_pool: "minecraft:bastion/starts",
++                size: 0,
++                start_height: HeightProvider::Uniform(UniformHeightProvider {
++                    min_inclusive: YOffset::Absolute(Absolute { absolute: 0 }),
++                    max_inclusive: YOffset::Absolute(Absolute { absolute: 0 }),
++                }),
++                project_start_to_heightmap: true,
++                max_distance_from_center: 80,
++                use_expansion_hack: false,
++                liquid_settings: LiquidSettings::ApplyWaterlog,
++                start_jigsaw_name: None,
++                dimension_padding: DimensionPadding::ZERO,
++            })
++        };
++        let entry = |structure_index| ExtraStructureEntry {
++            structure_index,
++            weight: 1,
++        };
++        Self {
++            structures: OWN.map(structure),
++            sets: [ExtraStructureSet {
++                id: "test:own",
++                placement: StructurePlacement {
++                    frequency_reduction_method: None,
++                    frequency: None,
++                    salt: 77,
++                    exclusion_zone: None,
++                    placement_type: StructurePlacementType::RandomSpread(
++                        RandomSpreadStructurePlacement {
++                            spacing: Self::SPACING,
++                            separation: 4,
++                            spread_type: None,
++                        },
++                    ),
++                },
++                structures: vec![entry(0), entry(1)],
++            }],
++            start,
++        }
++    }
++}
++
++impl WorldgenLayer for OwnStructures {
++    fn climate_biomes(&self) -> Vec<(String, [(f32, f32); 7])> {
++        ash_everywhere()
++    }
++
++    fn extra_structures(&self) -> &[ExtraStructure] {
++        &self.structures
++    }
++
++    fn extra_structure_sets(&self) -> &[ExtraStructureSet] {
++        &self.sets
++    }
++
++    fn structure_start(&self, index: usize, chunk_x: i32, chunk_z: i32) -> StructureStart {
++        (self.start)(index, chunk_x, chunk_z)
++    }
++}
++
++/// The vanilla Nether with its roof at Y 192.
++struct Tall192;
++
++impl WorldgenLayer for Tall192 {
++    fn noise_settings(&self) -> Option<&'static NoiseSettings> {
++        static TALL: NoiseSettings = NoiseSettings {
++            shape: GenerationShapeConfig {
++                height: 192,
++                ..NoiseSettings::NETHER.shape
++            },
++            ..NoiseSettings::NETHER
++        };
++        Some(&TALL)
++    }
++
++    /// The vanilla router closes the roof between Y 104 and Y 128: this copy does it 64 higher.
++    fn noise_router(&self) -> Option<&'static BaseNoiseRouters> {
++        static TALL: LazyLock<BaseNoiseRouters> = LazyLock::new(|| {
++            let vanilla = NETHER_BASE_NOISE_ROUTER;
++            let stack = vanilla.noise.full_component_stack.iter();
++            let raised = stack.map(|component| match component {
++                BaseNoiseFunctionComponent::Gradient { data } if data.from_coordinate == 104 => {
++                    BaseNoiseFunctionComponent::Gradient {
++                        data: Box::leak(Box::new(GradientData {
++                            axis: data.axis,
++                            tiling: data.tiling,
++                            from_coordinate: 168,
++                            to_coordinate: 192,
++                            from_value: data.from_value,
++                            to_value: data.to_value,
++                        })),
++                    }
++                }
++                other => copy_component(other),
++            });
++            BaseNoiseRouters {
++                noise: BaseNoiseRouter {
++                    full_component_stack: Vec::leak(raised.collect()),
++                    ..vanilla.noise
++                },
++                ..vanilla
++            }
++        });
++        Some(&TALL)
++    }
++}
++
++/// The generator a world of `dimension` gets: the vanilla one, with `layer` on top if given.
++fn world_gen_of(dimension: Dimension, layer: Option<Arc<dyn WorldgenLayer>>) -> WorldGenerator {
++    WorldGenerator::Noise(Arc::new(match layer {
++        Some(layer) => VanillaGenerator::new_with_layer(Seed(SEED), dimension, layer),
++        None => VanillaGenerator::new(Seed(SEED), dimension),
++    }))
++}
++
++fn layered(dimension: Dimension, layer: impl WorldgenLayer + 'static) -> WorldGenerator {
++    world_gen_of(dimension, Some(Arc::new(layer)))
++}
++
++fn surface_chunk(world_gen: &WorldGenerator, x: i32, z: i32) -> Box<ProtoChunk> {
++    let stage = StagedChunkEnum::Surface;
++    let Chunk::Proto(chunk) = generate_single_chunk(world_gen, &TestBlockRegistry, x, z, stage)
++    else {
++        panic!("surface stage returns a proto chunk");
++    };
++    chunk
++}
++
++fn block_at(chunk: &ProtoChunk, x: i32, y: i32, z: i32) -> &'static Block {
++    chunk.get_block_state_raw(x, y, z).to_block()
++}
++
++/// Whether the structure `key` starts in the chunk when it is generated.
++fn starts_in(world_gen: &WorldGenerator, key: StructureKeys, x: i32, z: i32) -> bool {
++    let WorldGenerator::Noise(generator) = world_gen else {
++        unreachable!()
++    };
++    let mut chunk = ProtoChunk::new(x, z, world_gen);
++    chunk.step_to_biomes(generator);
++    chunk.set_structure_starts(generator);
++    chunk.has_structure(key)
++}
++
++/// How many of the `n` x `n` chunks from 0,0 start the structure `key` of `set`.
++fn starts(world_gen: &WorldGenerator, set: &StructureSet, key: StructureKeys, n: i32) -> usize {
++    let WorldGenerator::Noise(generator) = world_gen else {
++        unreachable!()
++    };
++    let chunks = (0..n).flat_map(|x| (0..n).map(move |z| (x, z)));
++    chunks
++        .filter(|&(x, z)| {
++            // Only what the set may pick, so that a few chunks are generated and not `n` x `n`.
++            should_generate_structure(
++                &set.placement,
++                &generator.structure_calculator,
++                x,
++                z,
++                &generator.global_structure_cache,
++            )
++        })
++        .filter(|&(x, z)| starts_in(world_gen, key, x, z))
++        .count()
++}
++
++fn fortress_starts(world_gen: &WorldGenerator, n: i32) -> usize {
++    let set = &StructureSet::NETHER_COMPLEXES;
++    starts(world_gen, set, StructureKeys::Fortress, n)
++}
++
++/// The starts of the structure `id` of an [`OwnStructures`] layer, one per try near 0,0 at most.
++fn extra_starts(world_gen: &WorldGenerator, id: &str) -> Vec<BlockPos> {
++    let WorldGenerator::Noise(generator) = world_gen else {
++        unreachable!()
++    };
++    let tries = (0..6).flat_map(|x| (0..6).map(move |z| (x, z)));
++    let block = |region: i32| region * OwnStructures::SPACING * 16;
++    tries
++        .filter_map(|(x, z)| locate_extra_structure(generator, id, block(x), block(z), 0))
++        .collect()
++}
++
+ fn world_gen(layer: Option<Arc<dyn WorldgenLayer>>) -> WorldGenerator {
+     let mut world_gen = *get_world_gen(
+         Seed(SEED),
+@@ -114,6 +472,227 @@ fn noop_layer_leaves_biomes_identical() {
+     }
+ }
+ 
++#[test]
++fn noop_layer_leaves_the_nether_identical() {
++    let plain = world_gen_of(Dimension::THE_NETHER, None);
++    let noop = layered(Dimension::THE_NETHER, NoopLayer);
++    for (x, z) in CHUNKS {
++        assert_eq!(
++            chunk_hash(&plain, x, z),
++            chunk_hash(&noop, x, z),
++            "Nether chunk ({x}, {z}) differs with the no-op layer"
++        );
++    }
++}
++
++// The table of layers is global: tests may only put `NoopLayer` on a real dimension, which the
++// others cannot tell from no layer, and never one on the Nether.
++#[test]
++fn a_layer_registered_for_one_dimension_stays_there() {
++    set_dimension_layer(&Dimension::THE_END, Arc::new(|_| Some(Arc::new(NoopLayer))));
++    assert!(dimension_layer(&Dimension::THE_END, 1).is_some());
++    assert!(dimension_layer(&Dimension::THE_NETHER, 1).is_none());
++}
++
++#[test]
++fn a_registered_layer_reaches_the_generator_of_every_world_of_that_type() {
++    let build = |dimension, settings| {
++        let world_gen = get_world_gen_with_settings(
++            Seed(SEED),
++            dimension,
++            false,
++            Vec::new(),
++            String::new(),
++            settings,
++        );
++        let WorldGenerator::Noise(generator) = *world_gen else {
++            unreachable!()
++        };
++        generator.layer.is_some()
++    };
++    let test_type = Dimension {
++        id: 200,
++        ..Dimension::THE_END
++    };
++    assert!(!build(test_type.clone(), None));
++
++    set_dimension_layer(&test_type, Arc::new(|_| Some(Arc::new(NoopLayer))));
++    assert!(build(test_type.clone(), None));
++    // A world of ours has its own name and the type of a built-in dimension.
++    let named = Dimension {
++        minecraft_name: "blueberry:named",
++        ..test_type.clone()
++    };
++    assert!(build(named, None));
++    assert!(
++        !build(test_type.clone(), Some("minecraft:end")),
++        "a world that names its noise settings keeps them"
++    );
++
++    set_dimension_layer(&test_type, Arc::new(|_| None));
++    assert!(!build(test_type, None), "the last factory set wins");
++}
++
++#[test]
++fn the_climate_table_of_a_nether_layer_is_used() {
++    let warped = Biome::WARPED_FOREST.id;
++    let world_gen = layered(Dimension::THE_NETHER, OnlyWarped);
++    assert!(
++        biomes_of(&world_gen, 0, 0)
++            .iter()
++            .all(|&cell| cell == warped)
++    );
++    let vanilla = world_gen_of(Dimension::THE_NETHER, None);
++    assert!(
++        CHUNKS
++            .iter()
++            .any(|&(x, z)| biomes_of(&vanilla, x, z).iter().any(|&cell| cell != warped)),
++        "the sampled chunks are warped forest in vanilla too, pick others"
++    );
++}
++
++#[test]
++fn a_taller_nether_closes_at_the_new_roof() {
++    let chunk = surface_chunk(&layered(Dimension::THE_NETHER, Tall192), 0, 0);
++    let columns = || (0..16).flat_map(|x| (0..16).map(move |z| (x, z)));
++    assert!(columns().all(|(x, z)| block_at(&chunk, x, 191, z) == &Block::BEDROCK));
++    assert!(columns().all(|(x, z)| block_at(&chunk, x, 192, z) == &Block::AIR));
++    assert!(
++        columns().all(|(x, z)| (123..128).all(|y| block_at(&chunk, x, y, z) != &Block::BEDROCK)),
++        "the vanilla roof is still there"
++    );
++    assert!(
++        columns().any(|(x, z)| (128..186).any(|y| block_at(&chunk, x, y, z) != &Block::AIR)),
++        "no terrain above the vanilla roof"
++    );
++}
++
++#[test]
++fn a_layer_can_keep_a_vanilla_structure_out_of_its_biome() {
++    let open = layered(Dimension::THE_NETHER, AllExtra { allow: true });
++    let shut = layered(Dimension::THE_NETHER, AllExtra { allow: false });
++    let fortresses = fortress_starts(&open, 64);
++    assert!(fortresses > 0);
++    assert_eq!(fortress_starts(&shut, 64), 0);
++    // The bastion is next in the set and takes the place of every fortress.
++    let bastions = |world_gen| {
++        let set = &StructureSet::NETHER_COMPLEXES;
++        starts(world_gen, set, StructureKeys::BastionRemnant, 64)
++    };
++    assert_eq!(bastions(&shut), bastions(&open) + fortresses);
++}
++
++#[test]
++fn a_layer_can_keep_a_vanilla_structure_out_of_its_overworld_biome() {
++    for place in [HeathPlace::Climate, HeathPlace::OverEveryBiome] {
++        let mineshafts = |refused| {
++            let world_gen = layered(Dimension::OVERWORLD, Heath { place, refused });
++            starts(
++                &world_gen,
++                &StructureSet::MINESHAFTS,
++                StructureKeys::Mineshaft,
++                40,
++            )
++        };
++        assert!(mineshafts(None) > 0);
++        assert!(mineshafts(Some(StructureKeys::Stronghold)) > 0);
++        assert_eq!(mineshafts(Some(StructureKeys::Mineshaft)), 0);
++    }
++}
++
++#[test]
++fn a_layer_is_not_asked_about_vanilla_structures_in_vanilla_biomes() {
++    let vanilla = fortress_starts(&world_gen_of(Dimension::THE_NETHER, None), 64);
++    assert!(vanilla > 0);
++    let shut = layered(Dimension::THE_NETHER, ShutWithoutBiomes);
++    assert_eq!(fortress_starts(&shut, 64), vanilla);
++}
++
++/// Puts a biome that refuses `key` over the start `find` gives first: the next one it gives has to
++/// be another, and generation has to agree on both.
++fn assert_locate_skips_a_refused_start(
++    key: StructureKeys,
++    find: impl Fn(&WorldGenerator) -> Option<BlockPos>,
++) {
++    let chunk_of = |pos: BlockPos| (pos.0.x >> 4, pos.0.z >> 4);
++    let (x, z) = chunk_of(find(&world_gen_of(Dimension::OVERWORLD, None)).expect("a first one"));
++    let heath = |refused| {
++        let place = HeathPlace::Around(x, z);
++        layered(Dimension::OVERWORLD, Heath { place, refused })
++    };
++    assert_eq!(find(&heath(None)).map(chunk_of), Some((x, z)));
++
++    let next = chunk_of(find(&heath(Some(key))).expect("another one farther away"));
++    assert_ne!(next, (x, z));
++    // A generator of its own, which has not worked out any start for the search.
++    let generated = heath(Some(key));
++    assert!(!starts_in(&generated, key, x, z));
++    assert!(starts_in(&generated, key, next.0, next.1));
++}
++
++#[test]
++fn locate_skips_a_start_the_layer_refused() {
++    assert_locate_skips_a_refused_start(StructureKeys::Mineshaft, |world_gen| {
++        let set = &StructureSet::MINESHAFTS;
++        let keys = [StructureKeys::Mineshaft];
++        find_nearest_structure_start(BlockPos::ZERO, set, &keys, 100, world_gen).map(|(pos, _)| pos)
++    });
++}
++
++#[test]
++fn locate_skips_a_stronghold_the_layer_refused() {
++    assert_locate_skips_a_refused_start(StructureKeys::Stronghold, |world_gen| {
++        let rings = [&StructureSet::STRONGHOLDS.placement];
++        let cache = world_gen.global_structure_cache().expect("a noise world");
++        cache.get_stronghold_chunks();
++        match find_nearest_structure(BlockPos::ZERO, &rings, 100, world_gen) {
++            StructureSearch::Found(pos) => Some(pos),
++            StructureSearch::NotFound | StructureSearch::Pending => None,
++        }
++    });
++}
++
++#[test]
++fn a_layer_chooses_or_refuses_where_its_structure_starts() {
++    let starts = |start| {
++        let world_gen = layered(Dimension::THE_NETHER, OwnStructures::new(ash(), start));
++        OWN.map(|id| extra_starts(&world_gen, id))
++    };
++    let at_77 = |_: usize, x: i32, z: i32| StructureStart::At(BlockPos::new(x << 4, 77, z << 4));
++
++    let engine = starts(|_, _, _| StructureStart::Engine);
++    assert!(engine.iter().all(|found| !found.is_empty()));
++    assert!(
++        engine.iter().flatten().all(|start| start.0.y != 77),
++        "77 has to differ from what the heightmap gives"
++    );
++
++    let at = starts(at_77);
++    assert!(at.iter().flatten().all(|start| start.0.y == 77));
++    assert_eq!(at.each_ref().map(Vec::len), engine.each_ref().map(Vec::len));
++
++    assert!(
++        starts(|_, _, _| StructureStart::Refuse)
++            .iter()
++            .all(Vec::is_empty)
++    );
++
++    // Refused, the first structure leaves its place to the second one of the set.
++    let [first, second] = starts(|index, _, _| match index {
++        0 => StructureStart::Refuse,
++        _ => StructureStart::Engine,
++    });
++    assert!(first.is_empty());
++    assert_eq!(second.len(), engine[0].len() + engine[1].len());
++
++    let elsewhere = OwnStructures::new(Biome::WARPED_FOREST.id, at_77);
++    let elsewhere = layered(Dimension::THE_NETHER, elsewhere);
++    assert!(
++        OWN.iter().all(|id| extra_starts(&elsewhere, id).is_empty()),
++        "a chosen place still has to be in a biome of the structure"
++    );
++}
++
+ #[test]
+ fn layer_hook_replaces_biomes() {
+     let to = Biome::FOREST.id;
+diff --git a/crates/pumpkin-world/src/generation/relief.rs b/crates/pumpkin-world/src/generation/relief.rs
+index 89a264b75..0d0f9f4bc 100644
+--- a/crates/pumpkin-world/src/generation/relief.rs
++++ b/crates/pumpkin-world/src/generation/relief.rs
+@@ -297,7 +297,7 @@ fn copy_noise_id(id: &DoublePerlinNoiseParameters) -> DoublePerlinNoiseParameter
+ 
+ /// Field-by-field copy of a component (the generated types are not `Clone`); every payload is an
+ /// index, a number or a `&'static` table.
+-fn copy_component(component: &Component) -> Component {
++pub(super) fn copy_component(component: &Component) -> Component {
+     match component {
+         Component::Beardifier => Component::Beardifier,
+         Component::BlendAlpha => Component::BlendAlpha,
+diff --git a/crates/pumpkin-world/src/generation/structure/extra.rs b/crates/pumpkin-world/src/generation/structure/extra.rs
+index 0e876cccd..ebee5be69 100644
+--- a/crates/pumpkin-world/src/generation/structure/extra.rs
++++ b/crates/pumpkin-world/src/generation/structure/extra.rs
+@@ -19,6 +19,7 @@ use crate::biome::BiomeSupplier;
+ use crate::generation::biome_coords;
+ use crate::generation::feature::placed_features::PlacedFeature;
+ use crate::generation::generator::VanillaGenerator;
++use crate::generation::layer::{StructureStart, WorldgenLayer};
+ use crate::generation::noise::router::multi_noise_sampler::MultiNoiseSampler;
+ use crate::generation::positions::chunk_pos;
+ use crate::generation::proto_chunk::weighted_order;
+@@ -186,23 +187,28 @@ pub struct ExtraStructureSet {
+     pub structures: Vec<ExtraStructureEntry>,
+ }
+ 
+-/// Generates a [`StructurePosition`] for an [`ExtraJigsawStructure`] at `(context.chunk_x, context.chunk_z)`.
++/// Generates a [`StructurePosition`] for an [`ExtraJigsawStructure`] at `(context.chunk_x, context.chunk_z)`,
++/// starting `at` the given block or, without one, where the height rules of the structure say.
+ #[must_use]
+ pub fn generate_extra_jigsaw_position(
+     extra: &ExtraStructure,
+     mut context: StructureGeneratorContext<'_>,
+     biome_supplier: &dyn BiomeSupplier,
+     multi_noise_sampler: &mut MultiNoiseSampler,
++    at: Option<BlockPos>,
+ ) -> Option<StructurePosition> {
+     let structure = &extra.jigsaw;
+-    let start_y = structure
+-        .start_height
+-        .get(&mut context.random, context.min_y as i8, context.height);
+-    let start_pos = BlockPos::new(
+-        crate::generation::positions::chunk_pos::start_block_x(context.chunk_x),
+-        start_y,
+-        crate::generation::positions::chunk_pos::start_block_z(context.chunk_z),
+-    );
++    let start_pos = at.unwrap_or_else(|| {
++        let start_y =
++            structure
++                .start_height
++                .get(&mut context.random, context.min_y as i8, context.height);
++        BlockPos::new(
++            chunk_pos::start_block_x(context.chunk_x),
++            start_y,
++            chunk_pos::start_block_z(context.chunk_z),
++        )
++    });
+ 
+     let _alias_random =
+         pumpkin_util::random::legacy_rand::LegacyRand::from_seed(context.seed as u64)
+@@ -217,13 +223,11 @@ pub fn generate_extra_jigsaw_position(
+         structure.size,
+         start_pos,
+         structure.use_expansion_hack,
+-        structure
+-            .project_start_to_heightmap
+-            .then_some(if extra.on_ocean_floor {
+-                HeightMap::OceanFloorWg
+-            } else {
+-                HeightMap::WorldSurfaceWg
+-            }),
++        (at.is_none() && structure.project_start_to_heightmap).then_some(if extra.on_ocean_floor {
++            HeightMap::OceanFloorWg
++        } else {
++            HeightMap::WorldSurfaceWg
++        }),
+         &MaxDistance::new(structure.max_distance_from_center),
+         structure.dimension_padding,
+         structure.liquid_settings,
+@@ -258,7 +262,7 @@ const REFERENCE_RADIUS: i32 = 8;
+ /// not memoized yet.
+ struct StartFinder<'a> {
+     generator: &'a VanillaGenerator,
+-    structures: &'a [ExtraStructure],
++    layer: &'a dyn WorldgenLayer,
+     min_y: i32,
+     height: u16,
+     height_sampler: Option<NoiseHeightSampler<'a>>,
+@@ -268,13 +272,13 @@ struct StartFinder<'a> {
+ impl<'a> StartFinder<'a> {
+     fn new(
+         generator: &'a VanillaGenerator,
+-        structures: &'a [ExtraStructure],
++        layer: &'a dyn WorldgenLayer,
+         min_y: i32,
+         height: u16,
+     ) -> Self {
+         Self {
+             generator,
+-            structures,
++            layer,
+             min_y,
+             height,
+             height_sampler: None,
+@@ -282,8 +286,8 @@ impl<'a> StartFinder<'a> {
+         }
+     }
+ 
+-    /// The structure `set` starts in the chunk, if any: the first one, in weighted order, that
+-    /// fits the biome and the terrain.
++    /// The structure `set` starts in the chunk, if any: the first one, in weighted order, that the
++    /// layer does not refuse and that fits the biome and the terrain.
+     fn start_in_chunk(
+         &mut self,
+         set: &ExtraStructureSet,
+@@ -306,11 +310,17 @@ impl<'a> StartFinder<'a> {
+         let failed = std::cell::Cell::new(false);
+         let starts = cache.structure_starts().lookup(&failed);
+         for entry in weighted_order(&set.structures, |e| e.weight, seed, chunk_x, chunk_z) {
+-            let Some(structure) = self.structures.get(entry.structure_index) else {
++            let Some(structure) = self.layer.extra_structures().get(entry.structure_index) else {
+                 continue;
+             };
+             let key = StartKey::Extra(entry.structure_index);
+             let start = starts.get_or_compute(key, chunk_x, chunk_z, || {
++                let index = entry.structure_index;
++                let at = match self.layer.structure_start(index, chunk_x, chunk_z) {
++                    StructureStart::Refuse => return None,
++                    StructureStart::At(pos) => Some(pos),
++                    StructureStart::Engine => None,
++                };
+                 let height_sampler = self
+                     .height_sampler
+                     .get_or_insert_with(|| NoiseHeightSampler::new(generator));
+@@ -333,6 +343,7 @@ impl<'a> StartFinder<'a> {
+                     context,
+                     &generator.biome_supplier,
+                     noise_sampler,
++                    at,
+                 )
+             });
+             if let Some(start) = start {
+@@ -363,7 +374,7 @@ pub fn extra_structures_in_chunk(
+     let start_x = chunk_pos::start_block_x(chunk_x);
+     let start_z = chunk_pos::start_block_z(chunk_z);
+     let seed = generator.random_config.seed as i64;
+-    let mut finder = StartFinder::new(generator, structures, min_y, height);
++    let mut finder = StartFinder::new(generator, layer, min_y, height);
+     let mut found = Vec::new();
+     for set in layer.extra_structure_sets() {
+         let StructurePlacementType::RandomSpread(spread) = &set.placement.placement_type else {
+@@ -417,12 +428,7 @@ pub fn locate_extra_structure(
+     let wanted = structures.iter().position(|s| s.jigsaw.id == id)?;
+     let seed = generator.random_config.seed as i64;
+     let min_y = i32::from(generator.settings.shape.min_y);
+-    let mut finder = StartFinder::new(
+-        generator,
+-        structures,
+-        min_y,
+-        generator.settings.shape.height,
+-    );
++    let mut finder = StartFinder::new(generator, layer, min_y, generator.settings.shape.height);
+     let distance = |pos: &BlockPos| {
+         let dx = i64::from(pos.0.x - block_x);
+         let dz = i64::from(pos.0.z - block_z);
+diff --git a/crates/pumpkin-world/src/generation/structure/mod.rs b/crates/pumpkin-world/src/generation/structure/mod.rs
+index 1a6ce0f16..72e1f0b4a 100644
+--- a/crates/pumpkin-world/src/generation/structure/mod.rs
++++ b/crates/pumpkin-world/src/generation/structure/mod.rs
+@@ -8,6 +8,7 @@ use crate::{
+     biome::BiomeSupplier,
+     generation::{
+         biome_coords,
++        layer::WorldgenLayer,
+         noise::router::multi_noise_sampler::MultiNoiseSampler,
+         structure::structures::{
+             StructureGenerator, StructureGeneratorContext, StructurePosition,
+@@ -231,6 +232,8 @@ pub fn try_generate_structure(
+     })
+ }
+ 
++/// The start of a vanilla structure in the chunk of `context`, if it fits the biome there and
++/// `layer`, when the world has one, lets it into the biome it put there.
+ #[must_use]
+ pub fn lazily_generate_structure(
+     key: &StructureKeys,
+@@ -238,6 +241,7 @@ pub fn lazily_generate_structure(
+     mut context: StructureGeneratorContext, // Replaces 5 separate arguments!
+     biome_supplier: &dyn BiomeSupplier,
+     multi_noise_sampler: &mut MultiNoiseSampler,
++    layer: Option<&dyn WorldgenLayer>,
+ ) -> Option<StructurePosition> {
+     let biomes = get_tag_ids(
+         RegistryKey::WorldgenBiome,
+@@ -273,8 +277,16 @@ pub fn lazily_generate_structure(
+         let biome_z = biome_coords::from_block(start_pos.0.z);
+ 
+         let biome = biome_supplier.biome(biome_x, biome_y, biome_z, multi_noise_sampler);
+-        biomes.contains(&u16::from(pumpkin_data::biome_extra::generation_id(
++        if !biomes.contains(&u16::from(pumpkin_data::biome_extra::generation_id(
+             biome.id,
+-        )))
++        ))) {
++            return false;
++        }
++        layer.is_none_or(|layer| {
++            // The layer may have put its own biome over the one of the climate.
++            let placed = layer.biome_at(biome.id, biome_x * 4 + 2, biome_z * 4 + 2);
++            pumpkin_data::biome_extra::behaviour_id(placed).is_none()
++                || layer.allows_vanilla_structure(*key, placed)
++        })
+     })
+ }

@@ -1,0 +1,1741 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 14:02:18 -0300
+Subject: [PATCH 10/14] desempenho: cache e ilhas
+
+- perf(core,world): cache LZ4 reads, spatial tracker chunks, isolate vehicles in entity islands
+- perf(world): entity islands with vouched plugins, parallel weather and flushes, slow tick report
+---
+ crates/pumpkin-config/src/world.rs            |  12 +
+ crates/pumpkin-core/src/lib.rs                |   1 +
+ .../src/net/java/chunk_data/light.rs          |   2 +-
+ crates/pumpkin-core/src/server/mod.rs         |  47 +++-
+ crates/pumpkin-core/src/tick_profile.rs       | 172 +++++++++++++
+ .../src/world/entities/entity_islands.rs      |  44 +++-
+ .../src/world/entities/entity_tracker.rs      |  61 ++++-
+ crates/pumpkin-core/src/world/mod.rs          | 241 ++++++++++++++----
+ crates/pumpkin-core/src/world/tests/mod.rs    |  10 +
+ crates/pumpkin-core/src/world/tick_parts.rs   |  62 +++++
+ crates/pumpkin-world/src/chunk/format/mod.rs  |  33 +--
+ crates/pumpkin-world/src/chunk/lz4_ram.rs     |  78 ++++--
+ crates/pumpkin-world/src/chunk/palette.rs     |  85 ++++--
+ .../src/chunk_system/worker_logic.rs          |   4 +-
+ 14 files changed, 724 insertions(+), 128 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/tick_profile.rs
+ create mode 100644 crates/pumpkin-core/src/world/tick_parts.rs
+
+diff --git a/crates/pumpkin-config/src/world.rs b/crates/pumpkin-config/src/world.rs
+index 974d977d9..381093bd7 100644
+--- a/crates/pumpkin-config/src/world.rs
++++ b/crates/pumpkin-config/src/world.rs
+@@ -34,6 +34,11 @@ pub struct LevelConfig {
+     #[serde(default = "default_tnt_explosion_budget_ms")]
+     #[toml(default = Self::default().tnt_explosion_budget_ms)]
+     pub tnt_explosion_budget_ms: f64,
++    /// Logs every 10 seconds how long each part of the tick took, while the average tick takes at
++    /// least this many milliseconds. 0 turns it off.
++    #[serde(default)]
++    #[toml(default = Self::default().slow_tick_report_ms)]
++    pub slow_tick_report_ms: f64,
+     // TODO: More options
+ }
+ 
+@@ -52,6 +57,11 @@ pub struct EntityIslandsConfig {
+     #[serde(deserialize_with = "EntityIslandsConfig::deserialize_knockback_reach")]
+     #[toml(default = Self::default().knockback_reach, with = knockback_reach)]
+     pub knockback_reach: f64,
++    /// Keep ticking entities in parallel when plugins listen to the events entities fire. Their
++    /// handlers then run on several threads at once, so every installed plugin must cope with it.
++    #[serde(default)]
++    #[toml(default = Self::default().allow_with_plugins)]
++    pub allow_with_plugins: bool,
+ }
+ 
+ impl EntityIslandsConfig {
+@@ -85,6 +95,7 @@ impl Default for EntityIslandsConfig {
+         Self {
+             unaudited_reach: 16.0,
+             knockback_reach: 4.0,
++            allow_with_plugins: false,
+         }
+     }
+ }
+@@ -106,6 +117,7 @@ impl Default for LevelConfig {
+             entity_islands: EntityIslandsConfig::default(),
+             chunk_io_threads: 0,
+             tnt_explosion_budget_ms: default_tnt_explosion_budget_ms(),
++            slow_tick_report_ms: 0.0,
+         }
+     }
+ }
+diff --git a/crates/pumpkin-core/src/lib.rs b/crates/pumpkin-core/src/lib.rs
+index d9ddc439b..553de9300 100644
+--- a/crates/pumpkin-core/src/lib.rs
++++ b/crates/pumpkin-core/src/lib.rs
+@@ -64,6 +64,7 @@ pub mod net;
+ pub mod plugin;
+ pub mod server;
+ pub mod telemetry;
++pub mod tick_profile;
+ pub mod update_checker;
+ pub mod world;
+ 
+diff --git a/crates/pumpkin-core/src/net/java/chunk_data/light.rs b/crates/pumpkin-core/src/net/java/chunk_data/light.rs
+index 14fe0f76a..7ae99c011 100644
+--- a/crates/pumpkin-core/src/net/java/chunk_data/light.rs
++++ b/crates/pumpkin-core/src/net/java/chunk_data/light.rs
+@@ -114,7 +114,7 @@ impl<'a> LayerMasks<'a> {
+     fn section(&mut self, bit: usize, container: &'a LightContainer) {
+         match container {
+             LightContainer::Full(data) => self.data(bit, Cow::Borrowed(data)),
+-            LightContainer::Compressed(_) => {
++            LightContainer::Compressed { .. } => {
+                 if let Some(bytes) = container.uncompressed_bytes() {
+                     self.data(bit, bytes);
+                 }
+diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
+index 908f3444b..c3aa0c38b 100644
+--- a/crates/pumpkin-core/src/server/mod.rs
++++ b/crates/pumpkin-core/src/server/mod.rs
+@@ -15,6 +15,7 @@ use crate::plugin::loader::PluginLoader;
+ use crate::plugin::player::player_login::PlayerLoginEvent;
+ use crate::plugin::server::server_broadcast::ServerBroadcastEvent;
+ use crate::server::tick_rate_manager::ServerTickRateManager;
++use crate::tick_profile::{Laps, Report};
+ use crate::world::WorldPortal;
+ use crate::world::custom_bossbar::CustomBossbars;
+ use crate::world::scoreboard::Scoreboard;
+@@ -88,6 +89,20 @@ pub use server_test_manager::{GameTestBatchReport, GameTestRetryOptions, GameTes
+ 
+ use crate::data::advancement_data::AdvancementManager;
+ 
++/// What a slow tick report of the server tells apart.
++const TICK_PARTS: [&str; 5] = [
++    "player-flush",
++    "functions",
++    "plugin-loaders",
++    "worlds",
++    "player-data",
++];
++const FLUSH: usize = 0;
++const FUNCTIONS: usize = 1;
++const PLUGIN_LOADERS: usize = 2;
++const WORLDS: usize = 3;
++const PLAYER_DATA: usize = 4;
++
+ /// Spawn options for a simulated player.
+ #[derive(Clone, Copy, Debug)]
+ pub struct SimulatedPlayerOptions {
+@@ -195,6 +210,7 @@ pub struct Server {
+     pub aggregated_tick_times_nanos: AtomicI64,
+     /// Total number of ticks processed by the server
+     pub tick_count: AtomicI32,
++    slow_ticks: std::sync::Mutex<Report<{ TICK_PARTS.len() }, 0>>,
+     /// Owns the server-wide tick profiling session used by `/debug`.
+     pub(crate) debug_profiler: debug_profiler::DebugProfiler,
+     /// The metrics recording session driven by `/perf`
+@@ -464,6 +480,7 @@ impl Server {
+             tick_times_nanos: std::sync::Mutex::new([0; 100]),
+             aggregated_tick_times_nanos: AtomicI64::new(0),
+             tick_count: AtomicI32::new(0),
++            slow_ticks: std::sync::Mutex::default(),
+             debug_profiler: debug_profiler::DebugProfiler::new(),
+             perf_profiler: perf_profiler::PerfProfiler::default(),
+             tasks: TaskTracker::new(),
+@@ -2051,11 +2068,11 @@ impl Server {
+     /// Resumes the suspended set, not a fresh world scan
+     /// off-tick respawn or world change can leave a player in no world's list at tick end.
+     fn resume_player_flushes(suspended: &[Arc<Player>]) {
+-        for player in suspended {
++        suspended.par_iter().for_each(|player| {
+             if let Some(java) = player.client.java() {
+                 java.resume_flushing();
+             }
+-        }
++        });
+     }
+ 
+     /// Main server tick method. This now handles both player/network ticking (which always runs)
+@@ -2063,9 +2080,11 @@ impl Server {
+     pub fn tick(self: &Arc<Self>) {
+         self.simulation_pool.install(|| {
+             // Do not flush mid-tick; `Flush` is `flushChannel`.
++            let mut laps = Laps::start();
+             let suspended = self.suspend_player_flushes();
++            laps.end(FLUSH);
+             if self.tick_rate_manager.runs_game_elements() {
+-                self.tick_worlds();
++                self.tick_worlds(&mut laps);
+                 // Always run player and network ticking, even when game is frozen
+             } else {
+                 self.sync_game_time();
+@@ -2073,6 +2092,21 @@ impl Server {
+             }
+             self.flush_pending_block_updates();
+             Self::resume_player_flushes(&suspended);
++            laps.end(FLUSH);
++            let slow_ticks = self
++                .slow_ticks
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .add(
++                    &laps,
++                    [],
++                    self.advanced_config.world.slow_tick_report_ms,
++                    &TICK_PARTS,
++                    &[],
++                );
++            if let Some(report) = slow_ticks {
++                info!("Slow ticks: {report}");
++            }
+         });
+     }
+ 
+@@ -2104,7 +2138,7 @@ impl Server {
+     }
+ 
+     /// Ticks the game logic for all worlds. This is the part that is affected by `/tick freeze`.
+-    pub fn tick_worlds(self: &Arc<Self>) {
++    fn tick_worlds(self: &Arc<Self>, laps: &mut Laps<{ TICK_PARTS.len() }>) {
+         let source = crate::command::CommandSender::Console
+             .into_source(self)
+             .with_silent();
+@@ -2112,21 +2146,26 @@ impl Server {
+             .datapack_manager
+             .execute_function(self, &source, "#minecraft:tick");
+ 
++        laps.end(FUNCTIONS);
+         self.plugin_manager.tick_loaders(self);
++        laps.end(PLUGIN_LOADERS);
+         self.scheduled_functions.tick(
+             self,
+             self.tick_count.load(std::sync::atomic::Ordering::Relaxed) as u64,
+         );
+ 
+         self.sync_game_time();
++        laps.end(FUNCTIONS);
+ 
+         let worlds = self.worlds.load();
+         worlds.par_iter().for_each(|world| {
+             world.tick(self);
+         });
++        laps.end(WORLDS);
+ 
+         // Global tasks
+         self.player_data_storage.tick(self);
++        laps.end(PLAYER_DATA);
+     }
+ 
+     /// Vanilla `tickChildren` "timeSync": every 20 ticks, also while frozen.
+diff --git a/crates/pumpkin-core/src/tick_profile.rs b/crates/pumpkin-core/src/tick_profile.rs
+new file mode 100644
+index 000000000..8a18bec68
+--- /dev/null
++++ b/crates/pumpkin-core/src/tick_profile.rs
+@@ -0,0 +1,172 @@
++//! Average time of each part of a tick, reported while ticks run slow.
++
++use std::fmt::Write as _;
++use std::time::{Duration, Instant};
++
++/// How much time one report covers.
++const WINDOW: Duration = Duration::from_secs(10);
++
++/// Splits one tick into named parts: each [`Self::end`] charges the time since the last one.
++pub struct Laps<const N: usize> {
++    started: Instant,
++    last: Instant,
++    spent: [Duration; N],
++}
++
++impl<const N: usize> Laps<N> {
++    #[must_use]
++    pub fn start() -> Self {
++        let now = Instant::now();
++        Self {
++            started: now,
++            last: now,
++            spent: [Duration::ZERO; N],
++        }
++    }
++
++    /// The part that just ended.
++    pub fn end(&mut self, part: usize) {
++        let now = Instant::now();
++        self.spent[part] += now - self.last;
++        self.last = now;
++    }
++}
++
++/// Sums of the ticks since the last report. `N` timed parts and `C` counters.
++pub struct Report<const N: usize, const C: usize> {
++    since: Option<Instant>,
++    ticks: u32,
++    total: Duration,
++    worst: Duration,
++    spent: [Duration; N],
++    worst_part: [Duration; N],
++    counts: [u64; C],
++}
++
++impl<const N: usize, const C: usize> Default for Report<N, C> {
++    fn default() -> Self {
++        Self {
++            since: None,
++            ticks: 0,
++            total: Duration::ZERO,
++            worst: Duration::ZERO,
++            spent: [Duration::ZERO; N],
++            worst_part: [Duration::ZERO; N],
++            counts: [0; C],
++        }
++    }
++}
++
++impl<const N: usize, const C: usize> Report<N, C> {
++    /// Adds a finished tick. Once a window has passed, starts over and returns its text if the
++    /// average tick took at least `slow_ms`; `0` turns the report off.
++    pub fn add(
++        &mut self,
++        laps: &Laps<N>,
++        counts: [usize; C],
++        slow_ms: f64,
++        parts: &[&str; N],
++        counters: &[&str; C],
++    ) -> Option<String> {
++        if slow_ms <= 0.0 {
++            return None;
++        }
++        let since = *self.since.get_or_insert(laps.started);
++        let total = laps.last - laps.started;
++        self.ticks += 1;
++        self.total += total;
++        self.worst = self.worst.max(total);
++        for (part, spent) in laps.spent.iter().enumerate() {
++            self.spent[part] += *spent;
++            self.worst_part[part] = self.worst_part[part].max(*spent);
++        }
++        for (sum, count) in self.counts.iter_mut().zip(counts) {
++            *sum += count as u64;
++        }
++        if laps.last.saturating_duration_since(since) < WINDOW {
++            return None;
++        }
++        let window = std::mem::take(self);
++        (window.average_ms(window.total) >= slow_ms).then(|| window.text(parts, counters))
++    }
++
++    fn average_ms(&self, sum: Duration) -> f64 {
++        sum.as_secs_f64() * 1000.0 / f64::from(self.ticks.max(1))
++    }
++
++    /// Average and worst time of each part, the heaviest first.
++    fn text(&self, parts: &[&str; N], counters: &[&str; C]) -> String {
++        let mut text = format!(
++            "{} ticks, avg {:.1} ms, max {:.0} ms |",
++            self.ticks,
++            self.average_ms(self.total),
++            self.worst.as_secs_f64() * 1000.0,
++        );
++        let mut order: Vec<usize> = (0..N).collect();
++        order.sort_by_key(|part| std::cmp::Reverse(self.spent[*part]));
++        for part in order {
++            let _ = write!(
++                text,
++                " {} {:.1}/{:.0}",
++                parts[part],
++                self.average_ms(self.spent[part]),
++                self.worst_part[part].as_secs_f64() * 1000.0,
++            );
++        }
++        text.push_str(" |");
++        for (name, sum) in counters.iter().zip(self.counts) {
++            let _ = write!(text, " {name}={}", sum / u64::from(self.ticks.max(1)));
++        }
++        text
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const PARTS: [&str; 2] = ["light", "heavy"];
++
++    /// A tick `at` after `epoch` that spends 10 ms on the first part and 90 ms on the second.
++    fn tick(epoch: Instant, at: Duration) -> Laps<2> {
++        let started = epoch + at;
++        Laps {
++            started,
++            last: started + Duration::from_millis(100),
++            spent: [Duration::from_millis(10), Duration::from_millis(90)],
++        }
++    }
++
++    #[test]
++    fn reports_a_slow_window_heaviest_part_first_and_starts_over() {
++        let epoch = Instant::now();
++        let mut report = Report::<2, 1>::default();
++        let mut add = |at| {
++            report.add(
++                &tick(epoch, Duration::from_millis(at)),
++                [4],
++                50.0,
++                &PARTS,
++                &["mobs"],
++            )
++        };
++        assert_eq!(add(0), None);
++        assert_eq!(
++            add(10_000).as_deref(),
++            Some("2 ticks, avg 100.0 ms, max 100 ms | heavy 90.0/90 light 10.0/10 | mobs=4"),
++        );
++        assert_eq!(add(10_100), None);
++    }
++
++    #[test]
++    fn stays_silent_under_the_limit_and_when_off() {
++        let epoch = Instant::now();
++        for slow_ms in [0.0, 150.0] {
++            let mut report = Report::<2, 1>::default();
++            for at in [0, 10_000, 20_000] {
++                let tick = tick(epoch, Duration::from_millis(at));
++                assert_eq!(report.add(&tick, [0], slow_ms, &PARTS, &["mobs"]), None);
++            }
++        }
++    }
++}
+diff --git a/crates/pumpkin-core/src/world/entities/entity_islands.rs b/crates/pumpkin-core/src/world/entities/entity_islands.rs
+index 225afed64..9300e58bf 100644
+--- a/crates/pumpkin-core/src/world/entities/entity_islands.rs
++++ b/crates/pumpkin-core/src/world/entities/entity_islands.rs
+@@ -11,7 +11,7 @@ use pumpkin_util::math::{
+     boundingbox::BoundingBox, get_section_cord, position::BlockPos, vector2::Vector2,
+     vector3::Vector3,
+ };
+-use rustc_hash::FxHashMap;
++use rustc_hash::{FxBuildHasher, FxHashMap};
+ 
+ use pumpkin_config::world::EntityIslandsConfig;
+ use pumpkin_world::chunk::CHUNK_WIDTH;
+@@ -484,7 +484,10 @@ pub fn partition_by_columns(
+ ) -> Option<Columns> {
+     let bystanders = || idle_entities.iter().chain(players);
+     let mut sets = DisjointSets::new(nodes.len() + idle_entities.len() + players.len());
+-    let mut slots: FxHashMap<i32, usize> = FxHashMap::default();
++    let mut slots: FxHashMap<i32, usize> = FxHashMap::with_capacity_and_hasher(
++        nodes.len() + idle_entities.len() + players.len(),
++        FxBuildHasher::default(),
++    );
+     let ids = nodes
+         .iter()
+         .map(|(id, _)| *id)
+@@ -897,16 +900,27 @@ pub fn partition(
+     partition_with_passive_writes(nodes, idle_entities, players, &[])
+ }
+ 
++pub(crate) fn partition_with_passive_writes(
++    nodes: &[(i32, TickReach)],
++    idle_entities: &[(i32, BoundingBox)],
++    players: &[(i32, BoundingBox)],
++    passive_writes: &[(i32, PassiveBlockWrites)],
++) -> Option<Islands> {
++    partition_with_passive_writes_and_alone(nodes, idle_entities, players, passive_writes, &[])
++        .map(|planned| planned.islands)
++}
++
+ #[expect(
+     clippy::too_many_lines,
+     reason = "the partition shares one budget across its spatial passes"
+ )]
+-pub(crate) fn partition_with_passive_writes(
++pub(crate) fn partition_with_passive_writes_and_alone(
+     nodes: &[(i32, TickReach)],
+     idle_entities: &[(i32, BoundingBox)],
+     players: &[(i32, BoundingBox)],
+     passive_writes: &[(i32, PassiveBlockWrites)],
+-) -> Option<Islands> {
++    forced_alone: &[usize],
++) -> Option<Columns> {
+     if nodes.iter().any(|(_, reach)| reach.global) {
+         return None;
+     }
+@@ -916,7 +930,10 @@ pub(crate) fn partition_with_passive_writes(
+     budget.spend(players.len())?;
+ 
+     let mut sets = DisjointSets::new(nodes.len() + idle_entities.len() + players.len());
+-    let mut slots: FxHashMap<i32, usize> = FxHashMap::default();
++    let mut slots: FxHashMap<i32, usize> = FxHashMap::with_capacity_and_hasher(
++        nodes.len() + idle_entities.len() + players.len(),
++        FxBuildHasher::default(),
++    );
+     let bodies = nodes
+         .iter()
+         .map(|(id, reach)| (*id, reach.body))
+@@ -931,8 +948,12 @@ pub(crate) fn partition_with_passive_writes(
+         slots.insert(*id, first_player + offset);
+     }
+ 
++    let is_alone = |slot: usize| forced_alone.binary_search(&slot).is_ok();
+     let mut query = Query::new(sets.len());
+     for (slot, (_, reach)) in nodes.iter().enumerate() {
++        if is_alone(slot) {
++            continue;
++        }
+         entity_grid.union_overlapping(&mut sets, &mut query, slot, &reach.entities, &mut budget)?;
+         budget.spend(players.len())?;
+         for (offset, (_, body)) in players.iter().enumerate() {
+@@ -950,7 +971,12 @@ pub(crate) fn partition_with_passive_writes(
+     let writers: Vec<_> = nodes
+         .iter()
+         .enumerate()
+-        .filter_map(|(slot, (_, reach))| reach.block_writes.map(|writes| (slot, writes)))
++        .filter_map(|(slot, (_, reach))| {
++            (!is_alone(slot))
++                .then_some(reach.block_writes)
++                .flatten()
++                .map(|writes| (slot, writes))
++        })
+         .collect();
+     if !writers.is_empty() || !passive_writes.is_empty() {
+         let mut block_grid = Grid::default();
+@@ -1005,7 +1031,11 @@ pub(crate) fn partition_with_passive_writes(
+         }
+     }
+ 
+-    Some(Islands::gather(&mut sets, slots, 0..nodes.len()))
++    let ticking = (0..nodes.len()).filter(|slot| !is_alone(*slot));
++    Some(Columns {
++        islands: Islands::gather(&mut sets, slots, ticking),
++        alone: forced_alone.to_vec(),
++    })
+ }
+ 
+ impl Islands {
+diff --git a/crates/pumpkin-core/src/world/entities/entity_tracker.rs b/crates/pumpkin-core/src/world/entities/entity_tracker.rs
+index dcd55921e..56b94fd60 100644
+--- a/crates/pumpkin-core/src/world/entities/entity_tracker.rs
++++ b/crates/pumpkin-core/src/world/entities/entity_tracker.rs
+@@ -35,6 +35,7 @@ use pumpkin_protocol::ser::NetworkReadExt;
+ use pumpkin_protocol::serial::{PacketRead, PacketWrite};
+ use pumpkin_protocol::{BClientPacket, ClientPacket, Packet, packet::MultiVersionJavaPacket};
+ use pumpkin_util::GameMode;
++use pumpkin_util::math::boundingbox::BoundingBox;
+ use pumpkin_util::math::vector2::Vector2;
+ use pumpkin_util::math::vector3::Vector3;
+ use pumpkin_util::math::{pack_degrees, position::chunk_section_from_pos};
+@@ -861,7 +862,6 @@ impl TrackedEntity {
+                 .watched
+                 .is_within_distance(entity_chunk.x, entity_chunk.y)
+             {
+-                self.remove_player(snap.player);
+                 continue;
+             }
+             let (entity_pos, effective_range) = *lazy_state.get_or_insert_with(|| {
+@@ -880,6 +880,29 @@ impl TrackedEntity {
+                 chunk_changed,
+             );
+         }
++        // Check only active viewers (typically 1-2) instead of calling `remove_player`
++        // for every distant snapshot in the world.
++        if self.viewer_count.load(Ordering::Acquire) > 0 {
++            let out_of_range: Vec<Arc<Player>> = {
++                let seen = self
++                    .seen_by
++                    .read()
++                    .unwrap_or_else(PoisonError::into_inner);
++                seen.values()
++                    .filter(|viewer| {
++                        !viewer
++                            .player
++                            .watched_section
++                            .load()
++                            .is_within_distance(entity_chunk.x, entity_chunk.y)
++                    })
++                    .map(|viewer| viewer.player.clone())
++                    .collect()
++            };
++            for player in out_of_range {
++                self.remove_player(&player);
++            }
++        }
+     }
+ 
+     pub fn add_pairing(&self, player: &Arc<Player>) {
+@@ -2108,12 +2131,38 @@ impl EntityTracker {
+         if chunks.is_empty() {
+             return;
+         }
+-        let chunks: FxHashSet<_> = chunks.iter().copied().collect();
+         let entity_id = player.get_entity().entity_id;
+-        for tracked in self.tracking_snapshot(|tracked| {
+-            tracked.entity_id != entity_id
+-                && chunks.contains(&tracked.entity.get_entity().chunk_pos.load())
+-        }) {
++        let mut seen_ids = FxHashSet::default();
++        seen_ids.insert(entity_id);
++        let mut to_update: Vec<Arc<TrackedEntity>> = Vec::new();
++        let players_reg = world.players.load_full();
++        for &chunk_pos in chunks {
++            let min_x = f64::from(chunk_pos.x * 16) - 1.0;
++            let min_z = f64::from(chunk_pos.y * 16) - 1.0;
++            let area = BoundingBox::new(
++                Vector3::new(min_x, -4096.0, min_z),
++                Vector3::new(min_x + 18.0, 4096.0, min_z + 18.0),
++            );
++            for entity in world.entity_index.query(&world.entities, area) {
++                let id = entity.get_entity().entity_id;
++                if seen_ids.insert(id)
++                    && entity.get_entity().chunk_pos.load() == chunk_pos
++                    && let Some(tracked) = self.get_tracked_entity(id)
++                {
++                    to_update.push(tracked);
++                }
++            }
++            for other in world.entity_index.query_players(players_reg.clone(), area) {
++                let id = other.get_entity().entity_id;
++                if seen_ids.insert(id)
++                    && other.get_entity().chunk_pos.load() == chunk_pos
++                    && let Some(tracked) = self.get_tracked_entity(id)
++                {
++                    to_update.push(tracked);
++                }
++            }
++        }
++        for tracked in to_update {
+             tracked.update_player(player, world);
+         }
+     }
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index dae5de5f4..481215d56 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -53,8 +53,10 @@ pub use spawner::{
+     wandering_trader_spawner,
+ };
+ pub mod stopwatches;
++mod tick_parts;
+ 
+ use crate::block::RandomTickArgs;
++use crate::tick_profile::{Laps, Report};
+ use crate::world::chunker::is_within_chebyshev_distance;
+ use crate::{block::BlockEvent, entity::item::ItemEntity};
+ use crate::{
+@@ -241,7 +243,7 @@ fn tick_entity(entity: &dyn EntityBase, server: &Server) {
+     entity.tick(entity, server);
+ }
+ 
+-fn tick_passengers(vehicle: &dyn EntityBase, ticking: &FxHashSet<i32>, server: &Server) {
++fn tick_passengers(vehicle: &dyn EntityBase, ticking: &mut FxHashSet<i32>, server: &Server) {
+     let base = vehicle.get_entity();
+     let passengers = base
+         .passengers
+@@ -261,7 +263,7 @@ fn tick_passengers(vehicle: &dyn EntityBase, ticking: &FxHashSet<i32>, server: &
+             // Players already ran their gameplay tick in the player phase.
+             crate::entity::position_rider(vehicle, passenger.as_ref());
+         } else {
+-            let active = ticking.contains(&rider.entity_id);
++            let active = ticking.remove(&rider.entity_id);
+             if active {
+                 tick_entity(passenger.as_ref(), server);
+                 if rider.is_removed() {
+@@ -408,6 +410,7 @@ pub struct World {
+     pub entities: ArcSwap<Vec<Arc<dyn EntityBase>>>,
+     pub(crate) entity_index: Arc<EntityIndex>,
+     island_schedule: std::sync::Mutex<entity_islands::Schedule>,
++    slow_ticks: std::sync::Mutex<TickReport>,
+     pub(crate) random: std::sync::Mutex<LegacyRand>,
+     /// The server's scoreboard. Every world shares it, as vanilla's `ServerLevel.getScoreboard`
+     /// returns the server's.
+@@ -496,6 +499,9 @@ pub struct World {
+     pub entity_tracker: entity_tracker::EntityTracker,
+ }
+ 
++type TickLaps = Laps<{ tick_parts::NAMES.len() }>;
++type TickReport = Report<{ tick_parts::NAMES.len() }, { tick_parts::COUNTERS.len() }>;
++
+ #[derive(Clone, Copy)]
+ pub(crate) enum BlockBreakingProgress {
+     Start { stage: i32, speed: f32 },
+@@ -657,6 +663,7 @@ impl World {
+             entities: ArcSwap::new(Arc::new(Vec::new())),
+             entity_index: Arc::default(),
+             island_schedule: std::sync::Mutex::default(),
++            slow_ticks: std::sync::Mutex::default(),
+             random: std::sync::Mutex::new(LegacyRand::from_seed(get_seed())),
+             scoreboard,
+             worldborder: std::sync::Mutex::new(Worldborder::new(
+@@ -2896,6 +2903,7 @@ impl World {
+     #[expect(clippy::too_many_lines)]
+     pub fn tick(self: &Arc<Self>, server: &Arc<Server>) {
+         let start = std::time::Instant::now();
++        let mut laps = TickLaps::start();
+ 
+         self.flush_block_updates();
+         // Scan newly loaded chunks for POIs before the packets, so `/locate poi` finds them.
+@@ -2910,6 +2918,7 @@ impl World {
+             player.process_inbound_packets();
+         }
+         let packet_elapsed = t_packets.elapsed();
++        laps.end(tick_parts::PACKETS);
+         // Vanilla `ServerLevel.tick` is handling the tick from its start through `runBlockEvents`.
+         self.handling_tick.store(true, Ordering::Relaxed);
+         self.update_active_chunks();
+@@ -2940,18 +2949,21 @@ impl World {
+             }
+         }
+ 
++        laps.end(tick_parts::ENVIRONMENT);
+         // Vanilla `ThreadedLevelLightEngine` drains on the light thread between ticks, so
+         // random ticks and precipitation read light from the last tick's changes. One
+         // tick-thread slice here; leftover lighting can lag a few ticks behind the blocks.
+         self.level.light_engine.drain_queued(&self.level);
++        laps.end(tick_parts::LIGHT);
+         let t_chunks = std::time::Instant::now();
+-        self.tick_chunks();
++        self.tick_chunks_timed(&mut laps);
+         let chunk_elapsed = t_chunks.elapsed();
+         // After player packets and scheduled ticks, before entities, like vanilla: a block
+         // placed by a packet is already there when an event queued last tick runs.
+         self.flush_block_updates();
+         self.flush_synced_block_events();
+         self.handling_tick.store(false, Ordering::Relaxed);
++        laps.end(tick_parts::BLOCK_UPDATES);
+ 
+         let players = self.players.load();
+         let player_count = players.len();
+@@ -2971,12 +2983,14 @@ impl World {
+                 self.encoded_chunk_cache.clear();
+             }
+         }
++        laps.end(tick_parts::PLAYERS);
+         // Vanilla `ServerPlayer.pushEntities`: one player after another, not while frozen
+         if server.tick_rate_manager.runs_normally() {
+             for player in players.iter() {
+                 player.push_entities();
+             }
+         }
++        laps.end(tick_parts::PUSH);
+         // One player after another, before entities move, like vanilla `doTick` after the
+         // level tick
+         for player in players.iter() {
+@@ -2985,6 +2999,7 @@ impl World {
+         let player_elapsed = t_players.elapsed();
+ 
+         self.drain_pending_portal_teleports();
++        laps.end(tick_parts::TOUCH);
+ 
+         let entities_to_tick = self.entities.load();
+         let entity_count = entities_to_tick.len();
+@@ -3007,6 +3022,7 @@ impl World {
+         };
+         self.level
+             .maintain_cold_chunk_compression(&active_chunks, compress_budget);
++        laps.end(tick_parts::COLD_CHUNKS);
+ 
+         let t_entities = std::time::Instant::now();
+         let tickable = self.tickable_entities(&entities_to_tick, &active_chunks);
+@@ -3032,14 +3048,14 @@ impl World {
+             let info = self.level_info.load();
+             tickable.iter().any(|entity| {
+                 let base = entity.get_entity();
+-                // Rideable minecarts can board entities. Command block minecarts can
+-                // mount them or change difficulty during their turn.
+-                base.entity_type == &EntityType::MINECART
+-                    || (info.game_rules.command_blocks_work
+-                        && base.entity_type == &EntityType::COMMAND_BLOCK_MINECART)
++                // Command block minecarts can mount entities or change difficulty during
++                // their turn. Discarding a mob in Peaceful can dismount riders and release
++                // a leash at a saved position. Rideable minecarts and vehicle/rider trees
++                // are routed to the serial `alone` phase instead of aborting parallelism.
++                (info.game_rules.command_blocks_work
++                    && base.entity_type == &EntityType::COMMAND_BLOCK_MINECART)
+                     || (info.difficulty == Difficulty::Peaceful
+                         && despawns_in_peaceful(entity.as_ref()))
+-                    || base.has_vehicle()
+             })
+         };
+         // Discarding a mob can dismount riders and release a leash at a saved position.
+@@ -3056,6 +3072,12 @@ impl World {
+                 &players,
+             )
+         };
++        let [island_count, largest_island, alone_count] =
++            plan.as_ref().map_or([0; 3], |(planned, alone)| {
++                let largest = planned.islands.first().map_or(0, Vec::len);
++                [planned.islands.len(), largest, alone.len()]
++            });
++        laps.end(tick_parts::ISLAND_PLAN);
+         let first_order = self.level.reserve_entity_tick_orders(tickable.len());
+         let set_turn_order = |index: usize| {
+             order::set_entity_order(Some(first_order + index as u64 * order::ORDERS_PER_ENTITY));
+@@ -3128,16 +3150,58 @@ impl World {
+                     deferred
+                 })
+                 .collect();
+-            // Those that can act anywhere, with nothing else ticking.
+-            for index in alone {
+-                if tickable[index].get_entity().is_removed() {
++            laps.end(tick_parts::ISLANDS);
++            // Those that can act anywhere or participate in vehicle/rider trees, with
++            // nothing else ticking.
++            let mut alone_ticking: Option<FxHashSet<i32>> = None;
++            let mut ticked_in_alone: Vec<i32> = Vec::new();
++            for &index in &alone {
++                let entity = tickable[index];
++                let base = entity.get_entity();
++                if base.is_removed() {
+                     continue;
+                 }
+                 if should_discard(index) {
+                     deferred.push(index);
+-                } else {
+-                    set_turn_order(index);
+-                    tick_turn(tickable[index].as_ref());
++                    continue;
++                }
++                // Vanilla still checks despawn at the rider's own slot. Its gameplay
++                // tick happens when its vehicle reaches the passenger tree.
++                if base.get_vehicle().is_some_and(|vehicle| {
++                    // A plugin can mount an entity on a player. A root player runs in
++                    // the player phase, so its passenger still needs a list turn.
++                    let vehicle_can_tick_passengers =
++                        vehicle.get_player().is_none() || vehicle.is_passenger();
++                    let vehicle = vehicle.get_entity();
++                    vehicle_can_tick_passengers
++                        && !vehicle.is_removed()
++                        && vehicle.has_passenger(base.entity_id)
++                }) {
++                    continue;
++                }
++                if alone_ticking
++                    .as_mut()
++                    .is_some_and(|ticking| !ticking.remove(&base.entity_id))
++                {
++                    continue;
++                }
++                set_turn_order(index);
++                tick_turn(entity.as_ref());
++                if alone_ticking.is_none() {
++                    ticked_in_alone.push(base.entity_id);
++                }
++                if !base.is_removed() && base.has_passengers() {
++                    let ticking = alone_ticking.get_or_insert_with(|| {
++                        let mut set: FxHashSet<i32> = alone
++                            .iter()
++                            .map(|&slot| tickable[slot].get_entity().entity_id)
++                            .collect();
++                        for id in ticked_in_alone.drain(..) {
++                            set.remove(&id);
++                        }
++                        set
++                    });
++                    tick_passengers(entity.as_ref(), ticking, server);
+                 }
+             }
+             deferred.sort_unstable();
+@@ -3146,14 +3210,19 @@ impl World {
+             }
+             order::set_entity_order(None);
+             // Position riders outside the parallel workers, including links established
+-            // externally after the tick was planned.
+-            tickable.par_iter().for_each(|entity| {
+-                if !entity.is_passenger() && entity.get_entity().has_passengers() {
++            // externally after the tick was planned. Root vehicles in `alone` already
++            // ran `tick_passengers` above.
++            tickable.par_iter().enumerate().for_each(|(index, entity)| {
++                if !entity.is_passenger()
++                    && entity.get_entity().has_passengers()
++                    && alone.binary_search(&index).is_err()
++                {
+                     crate::entity::ride_tick_riders(entity.as_ref());
+                 }
+             });
++            laps.end(tick_parts::ALONE);
+         } else {
+-            let ticking = std::cell::OnceCell::new();
++            let mut ticking: Option<FxHashSet<i32>> = None;
+             for (index, entity) in tickable.iter().enumerate() {
+                 let base = entity.get_entity();
+                 if base.is_removed() {
+@@ -3180,7 +3249,7 @@ impl World {
+                 set_turn_order(index);
+                 tick_turn(entity.as_ref());
+                 if !base.is_removed() && base.has_passengers() {
+-                    let ticking = ticking.get_or_init(|| {
++                    let ticking = ticking.get_or_insert_with(|| {
+                         tickable
+                             .iter()
+                             .map(|entity| entity.get_entity().entity_id)
+@@ -3189,6 +3258,7 @@ impl World {
+                     tick_passengers(entity.as_ref(), ticking, server);
+                 }
+             }
++            laps.end(tick_parts::SERIAL);
+         }
+         order::set_entity_order(None);
+         primed_tnt.par_iter().for_each(|entity| {
+@@ -3210,12 +3280,15 @@ impl World {
+                 / 1000.0,
+         ));
+         let entity_elapsed = t_entities.elapsed();
++        laps.end(tick_parts::TNT);
+ 
+         // Like vanilla `sendChanges`: before the next tick's packets
+-        for player in players.iter() {
++        players.par_iter().for_each(|player| {
+             player.send_velocity_changes();
+-        }
++        });
++        laps.end(tick_parts::VELOCITY);
+         self.entity_tracker.update_all(self);
++        laps.end(tick_parts::TRACKER);
+ 
+         let ticking_block_entities = self.block_entities_to_tick(&active_chunks);
+         let block_entity_count = ticking_block_entities.len();
+@@ -3257,6 +3330,7 @@ impl World {
+             self.attach_level_hooks();
+         }
+         let block_entity_elapsed = t_be.elapsed();
++        laps.end(tick_parts::BLOCK_ENTITIES);
+ 
+         self.level
+             .chunk_loading
+@@ -3267,6 +3341,31 @@ impl World {
+         if let Some(ref fight_mutex) = self.dragon_fight {
+             dragon_fight::DragonFight::tick(fight_mutex, self);
+         }
++        laps.end(tick_parts::CHUNK_LOADING);
++        let slow_ticks = self
++            .slow_ticks
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .add(
++                &laps,
++                [
++                    player_count,
++                    active_chunks.len(),
++                    self.level.loaded_chunks.len(),
++                    entity_count,
++                    tickable.len(),
++                    island_count,
++                    largest_island,
++                    alone_count,
++                    block_entity_count,
++                ],
++                server.advanced_config.world.slow_tick_report_ms,
++                &tick_parts::NAMES,
++                &tick_parts::COUNTERS,
++            );
++        if let Some(report) = slow_ticks {
++            info!("Slow ticks in {}: {report}", self.dimension.minecraft_name);
++        }
+ 
+         let total_elapsed = start.elapsed();
+         if total_elapsed.as_millis() > 50 {
+@@ -3293,11 +3392,15 @@ impl World {
+         tickable: &[&Arc<dyn EntityBase>],
+         players: &[Arc<Player>],
+     ) -> Option<(entity_islands::Islands, Vec<usize>)> {
+-        let plan_islands = !entity_islands::plugins_observe_entity_ticks(plugins)
++        // The owner can vouch for the plugins: their handlers may then run on island threads.
++        let plugins_need_order = !islands_config.allow_with_plugins;
++        let plan_islands = !(plugins_need_order
++            && entity_islands::plugins_observe_entity_ticks(plugins))
+             && !tickable.iter().any(|entity| {
+-                entity
+-                    .get_mob()
+-                    .is_some_and(|mob| mob.requires_serial_tick(plugins))
++                plugins_need_order
++                    && entity
++                        .get_mob()
++                        .is_some_and(|mob| mob.requires_serial_tick(plugins))
+             })
+             && self
+                 .island_schedule
+@@ -3313,7 +3416,9 @@ impl World {
+                     if let Some(mob) = entity.get_mob()
+                         && let Some(reach) = mob.passive_block_writes()
+                     {
+-                        if observes_block_writes || mob.requires_serial_tick(plugins) {
++                        if plugins_need_order
++                            && (observes_block_writes || mob.requires_serial_tick(plugins))
++                        {
+                             return None;
+                         }
+                         passive_writes.push((entity.get_entity().entity_id, reach));
+@@ -3324,13 +3429,28 @@ impl World {
+                     .map(|entity| entity_islands::EntityReach::of(entity.as_ref(), islands_config))
+                     .collect();
+                 let ids = tickable.iter().map(|entity| entity.get_entity().entity_id);
+-                let ticking: FxHashSet<i32> = ids.clone().collect();
+-                let idle_entities: Vec<_> = entities_to_tick
++                let forced_alone: Vec<usize> = tickable
+                     .iter()
+-                    .map(|entity| entity.get_entity())
+-                    .filter(|entity| !ticking.contains(&entity.entity_id))
+-                    .map(|entity| (entity.entity_id, entity.bounding_box.load()))
++                    .enumerate()
++                    .filter_map(|(slot, entity)| {
++                        let base = entity.get_entity();
++                        (base.entity_type == &EntityType::MINECART
++                            || base.has_vehicle()
++                            || base.has_passengers())
++                        .then_some(slot)
++                    })
+                     .collect();
++                let idle_entities: Vec<_> = if tickable.len() == entities_to_tick.len() {
++                    Vec::new()
++                } else {
++                    let ticking: FxHashSet<i32> = ids.clone().collect();
++                    entities_to_tick
++                        .iter()
++                        .map(|entity| entity.get_entity())
++                        .filter(|entity| !ticking.contains(&entity.entity_id))
++                        .map(|entity| (entity.entity_id, entity.bounding_box.load()))
++                        .collect()
++                };
+                 // Includes the vehicle, like the pickup area.
+                 let player_bodies: Vec<_> = players
+                     .iter()
+@@ -3340,11 +3460,13 @@ impl World {
+                     || player_bodies.len() >= entity_islands::CROWDED_PLAYERS
+                 {
+                     let nodes: Vec<_> = ids
+-                        .zip(
+-                            reports
+-                                .into_iter()
+-                                .map(|report| report.widest(islands_config)),
+-                        )
++                        .zip(reports.into_iter().enumerate().map(|(slot, report)| {
++                            let mut reach = report.widest(islands_config);
++                            if forced_alone.binary_search(&slot).is_ok() {
++                                reach.global = true;
++                            }
++                            reach
++                        }))
+                         .collect();
+                     let planned = entity_islands::partition_by_columns(
+                         &nodes,
+@@ -3367,13 +3489,14 @@ impl World {
+                         &passive_writes,
+                     )?;
+                     let nodes: Vec<_> = ids.zip(reaches).collect();
+-                    let islands = entity_islands::partition_with_passive_writes(
++                    let planned = entity_islands::partition_with_passive_writes_and_alone(
+                         &nodes,
+                         &idle_entities,
+                         &player_bodies,
+                         &passive_writes,
++                        &forced_alone,
+                     )?;
+-                    (islands, Vec::new())
++                    (planned.islands, planned.alone)
+                 };
+                 // Start the largest islands first.
+                 islands
+@@ -3674,8 +3797,13 @@ impl World {
+         }
+     }
+ 
+-    #[expect(clippy::too_many_lines)]
+     pub fn tick_chunks(self: &Arc<Self>) {
++        self.tick_chunks_timed(&mut TickLaps::start());
++    }
++
++    #[expect(clippy::too_many_lines)]
++    fn tick_chunks_timed(self: &Arc<Self>, laps: &mut TickLaps) {
++        const CHUNK_BATCH_SIZE: usize = 64;
+         const BATCH_SIZE: usize = 32;
+         let random_tick_speed = self.level_info.load().game_rules.random_tick_speed;
+ 
+@@ -3684,6 +3812,7 @@ impl World {
+             .read()
+             .unwrap_or_else(std::sync::PoisonError::into_inner)
+             .clone();
++        let active_chunks_vec: Vec<_> = active_chunks.iter().copied().collect();
+         let mut tick_data = std::mem::take(
+             &mut *self
+                 .tick_data
+@@ -3742,6 +3871,7 @@ impl World {
+         }
+         drop(unloads);
+ 
++        laps.end(tick_parts::SCHEDULED_TICKS);
+         // 3. Parallel Random Ticks via Rayon
+         // TODO: vanilla runs these in order too; observers on crops get their tick order from it.
+         let world = self.clone();
+@@ -3791,6 +3921,7 @@ impl World {
+             .lock()
+             .unwrap_or_else(std::sync::PoisonError::into_inner) = tick_data;
+ 
++        laps.end(tick_parts::RANDOM_TICKS);
+         // 4. Calculate Spawn List (Sequential setup)
+         let spawn_state = self.spawn_state.load();
+         let (spawn_mobs, spawn_monsters, peaceful) = {
+@@ -3805,9 +3936,11 @@ impl World {
+         let spawn_list = spawn_list_for_tick(self, &spawn_state, spawn_mobs, spawn_enemies);
+ 
+         // 5. Chunk Weather (thunder, ice, snow, cauldron precipitation)
+-        for &chunk_pos in active_chunks.iter() {
+-            self.tick_chunk_weather(chunk_pos, random_tick_speed);
+-        }
++        active_chunks_vec
++            .par_iter()
++            .with_min_len(CHUNK_BATCH_SIZE)
++            .for_each(|&chunk_pos| self.tick_chunk_weather(chunk_pos, random_tick_speed));
++        laps.end(tick_parts::WEATHER);
+ 
+         // 6. Vanilla `tickSpawningChunk`: inhabited time, then spawning, in shuffled order.
+         let mut spawning_chunks = std::mem::take(
+@@ -3820,14 +3953,18 @@ impl World {
+         let every_chunk = spawn_list.iter().any(|category| category.is_persistent);
+         let limits = spawn_state.limits();
+         let game_time = self.get_world_age();
+-        for pos in active_chunks.iter() {
+-            if let Some(chunk) = self.level.read_chunk_sync(pos, std::clone::Clone::clone) {
+-                chunk.inhabited_time.fetch_add(1, Relaxed);
+-                if !spawn_list.is_empty() && (every_chunk || limits.spawns_in(*pos, game_time)) {
+-                    spawning_chunks.push((*pos, chunk));
+-                }
+-            }
+-        }
++        spawning_chunks.par_extend(
++            active_chunks_vec
++                .par_iter()
++                .with_min_len(CHUNK_BATCH_SIZE)
++                .filter_map(|pos| {
++                    let chunk = self.level.read_chunk_sync(pos, std::clone::Clone::clone)?;
++                    chunk.inhabited_time.fetch_add(1, Relaxed);
++                    (!spawn_list.is_empty()
++                        && (every_chunk || limits.spawns_in(*pos, game_time)))
++                    .then_some((*pos, chunk))
++                }),
++        );
+         if !spawn_list.is_empty() {
+             spawning_chunks.shuffle(&mut rng());
+ 
+@@ -3846,6 +3983,7 @@ impl World {
+             .lock()
+             .unwrap_or_else(std::sync::PoisonError::into_inner) = spawning_chunks;
+ 
++        laps.end(tick_parts::NATURAL_SPAWNS);
+         if spawn_mobs && self.dimension == Dimension::OVERWORLD {
+             self.phantom_spawner.tick(self, spawn_enemies);
+             self.patrol_spawner.tick(self, spawn_enemies);
+@@ -3853,6 +3991,7 @@ impl World {
+             self.village_siege.tick(self, spawn_enemies);
+             self.wandering_trader_spawner.tick(self);
+         }
++        laps.end(tick_parts::OTHER_SPAWNERS);
+     }
+ 
+     pub fn contains_any_liquid(&self, bounding_box: BoundingBox) -> bool {
+diff --git a/crates/pumpkin-core/src/world/tests/mod.rs b/crates/pumpkin-core/src/world/tests/mod.rs
+index 0e0bc9736..8ded9a717 100644
+--- a/crates/pumpkin-core/src/world/tests/mod.rs
++++ b/crates/pumpkin-core/src/world/tests/mod.rs
+@@ -705,6 +705,16 @@ async fn free_creaking_damage_listener_changes_the_island_plan()
+             .plan_entity_islands(&relevant, &config, &entities, &tickable, &[])
+             .is_none()
+     );
++    let vouched = EntityIslandsConfig {
++        allow_with_plugins: true,
++        ..config
++    };
++    assert!(
++        world
++            .plan_entity_islands(&relevant, &vouched, &entities, &tickable, &[])
++            .is_some_and(|(islands, _)| islands.islands.len() > 1),
++        "a vouched damage listener must not force list order"
++    );
+     world.level.shutdown().await;
+     Ok(())
+ }
+diff --git a/crates/pumpkin-core/src/world/tick_parts.rs b/crates/pumpkin-core/src/world/tick_parts.rs
+new file mode 100644
+index 000000000..c419f9395
+--- /dev/null
++++ b/crates/pumpkin-core/src/world/tick_parts.rs
+@@ -0,0 +1,62 @@
++//! What a slow tick report of a world tells apart, in tick order.
++
++pub const PACKETS: usize = 0;
++pub const ENVIRONMENT: usize = 1;
++pub const LIGHT: usize = 2;
++pub const SCHEDULED_TICKS: usize = 3;
++pub const RANDOM_TICKS: usize = 4;
++pub const WEATHER: usize = 5;
++pub const NATURAL_SPAWNS: usize = 6;
++pub const OTHER_SPAWNERS: usize = 7;
++pub const BLOCK_UPDATES: usize = 8;
++pub const PLAYERS: usize = 9;
++pub const PUSH: usize = 10;
++pub const TOUCH: usize = 11;
++pub const COLD_CHUNKS: usize = 12;
++pub const ISLAND_PLAN: usize = 13;
++pub const ISLANDS: usize = 14;
++pub const ALONE: usize = 15;
++pub const SERIAL: usize = 16;
++pub const TNT: usize = 17;
++pub const VELOCITY: usize = 18;
++pub const TRACKER: usize = 19;
++pub const BLOCK_ENTITIES: usize = 20;
++pub const CHUNK_LOADING: usize = 21;
++
++pub const NAMES: [&str; 22] = [
++    "packets",
++    "environment",
++    "light",
++    "scheduled-ticks",
++    "random-ticks",
++    "weather",
++    "natural-spawns",
++    "other-spawners",
++    "block-updates",
++    "players",
++    "push",
++    "touch",
++    "cold-chunks",
++    "island-plan",
++    "islands",
++    "alone",
++    "serial",
++    "tnt",
++    "velocity",
++    "tracker",
++    "block-entities",
++    "chunk-loading",
++];
++
++/// `islands` is 0 when the entities ticked in list order.
++pub const COUNTERS: [&str; 9] = [
++    "players",
++    "active-chunks",
++    "loaded-chunks",
++    "entities",
++    "ticking",
++    "islands",
++    "largest",
++    "alone",
++    "block-entities",
++];
+diff --git a/crates/pumpkin-world/src/chunk/format/mod.rs b/crates/pumpkin-world/src/chunk/format/mod.rs
+index c870af83e..115046b61 100644
+--- a/crates/pumpkin-world/src/chunk/format/mod.rs
++++ b/crates/pumpkin-world/src/chunk/format/mod.rs
+@@ -320,7 +320,7 @@ fn restore_open_sky(sky_lights: &mut [LightContainer]) {
+     let Some(top) = sky_lights.iter().rposition(|container| {
+         matches!(
+             container,
+-            LightContainer::Full(_) | LightContainer::Compressed(_)
++            LightContainer::Full(_) | LightContainer::Compressed { .. }
+         )
+     }) else {
+         return;
+@@ -535,7 +535,7 @@ fn pump_light_payload(container: Option<&LightContainer>) -> PumpLight<'_> {
+         Some(LightContainer::Full(data)) if data.len() == LightContainer::ARRAY_SIZE => {
+             PumpLight::Full(std::borrow::Cow::Borrowed(data))
+         }
+-        Some(LightContainer::Compressed(data)) => PumpLight::Full(std::borrow::Cow::Owned(
++        Some(LightContainer::Compressed { data, .. }) => PumpLight::Full(std::borrow::Cow::Owned(
+             super::lz4_ram::decompress_to_vec(data, LightContainer::ARRAY_SIZE),
+         )),
+         Some(LightContainer::Empty(level)) if *level != 0 => PumpLight::Uniform(*level),
+@@ -923,7 +923,7 @@ impl ChunkData {
+         ) -> Option<std::borrow::Cow<'_, [u8]>> {
+             match light {
+                 Some(LightContainer::Full(data)) => Some(std::borrow::Cow::Borrowed(data.as_ref())),
+-                Some(LightContainer::Compressed(data)) => Some(std::borrow::Cow::Owned(
++                Some(LightContainer::Compressed { data, .. }) => Some(std::borrow::Cow::Owned(
+                     super::lz4_ram::decompress_to_vec(data, LightContainer::ARRAY_SIZE),
+                 )),
+                 _ => None,
+@@ -1088,7 +1088,7 @@ impl ChunkData {
+                     let bytes: Box<[i8]> = data.iter().map(|&x| x as i8).collect();
+                     section_comp.put("SkyLight", NbtTag::ByteArray(bytes));
+                 }
+-                Some(LightContainer::Compressed(data)) => {
++                Some(LightContainer::Compressed { data, .. }) => {
+                     let raw = super::lz4_ram::decompress_to_vec(data, LightContainer::ARRAY_SIZE);
+                     let bytes: Box<[i8]> = raw.iter().map(|&x| x as i8).collect();
+                     section_comp.put("SkyLight", NbtTag::ByteArray(bytes));
+@@ -2128,7 +2128,7 @@ pub enum LightContainer {
+     Empty(u8),
+     Full(Box<[u8]>),
+     /// LZ4-compressed 2,048-byte nibble array for cold chunks outside simulation distance.
+-    Compressed(Box<[u8]>),
++    Compressed { id: u64, data: Box<[u8]> },
+ }
+ 
+ impl LightContainer {
+@@ -2168,7 +2168,7 @@ impl LightContainer {
+     pub const fn uniform_level(&self) -> Option<u8> {
+         match self {
+             Self::Empty(level) => Some(*level),
+-            Self::Full(_) | Self::Compressed(_) => None,
++            Self::Full(_) | Self::Compressed { .. } => None,
+         }
+     }
+ 
+@@ -2185,9 +2185,9 @@ impl LightContainer {
+                 let index = Self::index(x, y, z);
+                 (data[index >> 1] >> (4 * (index & 1))) & 0x0F
+             }
+-            Self::Compressed(data) => {
++            Self::Compressed { id, data } => {
+                 let index = Self::index(x, y, z);
+-                super::lz4_ram::with_decompressed(data, Self::ARRAY_SIZE, |raw| {
++                super::lz4_ram::with_decompressed(*id, data, Self::ARRAY_SIZE, |raw| {
+                     (raw[index >> 1] >> (4 * (index & 1))) & 0x0F
+                 })
+             }
+@@ -2200,7 +2200,7 @@ impl LightContainer {
+     pub fn uncompressed_bytes(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+         match self {
+             Self::Full(data) => Some(std::borrow::Cow::Borrowed(data.as_ref())),
+-            Self::Compressed(data) => Some(std::borrow::Cow::Owned(
++            Self::Compressed { data, .. } => Some(std::borrow::Cow::Owned(
+                 super::lz4_ram::decompress_to_vec(data, Self::ARRAY_SIZE),
+             )),
+             Self::Empty(_) => None,
+@@ -2217,7 +2217,10 @@ impl LightContainer {
+         let before = data.len();
+         if let Some(compressed) = super::lz4_ram::compress_bytes(data) {
+             let after = compressed.len();
+-            *self = Self::Compressed(compressed);
++            *self = Self::Compressed {
++                id: super::lz4_ram::next_block_id(),
++                data: compressed,
++            };
+             return before.saturating_sub(after);
+         }
+         0
+@@ -2225,7 +2228,7 @@ impl LightContainer {
+ 
+     /// Restores a [`Self::Compressed`] container back to [`Self::Full`].
+     pub fn decompress_lz4(&mut self) -> bool {
+-        let Self::Compressed(data) = self else {
++        let Self::Compressed { data, .. } = self else {
+             return false;
+         };
+         let raw = super::lz4_ram::decompress_to_vec(data, Self::ARRAY_SIZE);
+@@ -2235,7 +2238,7 @@ impl LightContainer {
+ 
+     #[inline]
+     pub fn set(&mut self, x: usize, y: usize, z: usize, value: u8) {
+-        if matches!(self, Self::Compressed(_)) {
++        if matches!(self, Self::Compressed { .. }) {
+             self.decompress_lz4();
+         }
+         match self {
+@@ -2251,7 +2254,7 @@ impl LightContainer {
+                     self.set(x, y, z, value);
+                 }
+             }
+-            Self::Compressed(_) => unreachable!("decompressed above"),
++            Self::Compressed { .. } => unreachable!("decompressed above"),
+         }
+     }
+ 
+@@ -2267,7 +2270,7 @@ impl LightContainer {
+         if y_start >= y_end {
+             return;
+         }
+-        if matches!(self, Self::Compressed(_)) {
++        if matches!(self, Self::Compressed { .. }) {
+             self.decompress_lz4();
+         }
+         match self {
+@@ -2287,7 +2290,7 @@ impl LightContainer {
+                     self.set_column_y_range(x, z, y_start, y_end, value);
+                 }
+             }
+-            Self::Compressed(_) => unreachable!("decompressed above"),
++            Self::Compressed { .. } => unreachable!("decompressed above"),
+         }
+     }
+ 
+diff --git a/crates/pumpkin-world/src/chunk/lz4_ram.rs b/crates/pumpkin-world/src/chunk/lz4_ram.rs
+index 744018f6a..73be8885e 100644
+--- a/crates/pumpkin-world/src/chunk/lz4_ram.rs
++++ b/crates/pumpkin-world/src/chunk/lz4_ram.rs
+@@ -1,10 +1,44 @@
+ use std::{
+     cell::RefCell,
+     io::{Read, Write},
++    sync::atomic::{AtomicU64, Ordering},
+ };
+ 
++const CACHE_SLOTS: usize = 8;
++
++static NEXT_BLOCK_ID: AtomicU64 = AtomicU64::new(1);
++
++struct CacheSlot {
++    id: u64,
++    buf: Vec<u8>,
++}
++
++struct Lz4Cache {
++    slots: [CacheSlot; CACHE_SLOTS],
++}
++
++impl Lz4Cache {
++    fn new() -> Self {
++        Self {
++            slots: std::array::from_fn(|_| CacheSlot {
++                id: 0,
++                buf: Vec::new(),
++            }),
++        }
++    }
++}
++
+ thread_local! {
+-    static LZ4_SCRATCH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
++    static LZ4_CACHE: RefCell<Lz4Cache> = RefCell::new(Lz4Cache::new());
++}
++
++/// Allocates a globally unique, non-zero ID for a newly LZ4-compressed block.
++///
++/// Monotonic IDs eliminate pointer-reuse ABA hazards in [`LZ4_CACHE`].
++#[inline]
++#[must_use]
++pub(crate) fn next_block_id() -> u64 {
++    NEXT_BLOCK_ID.fetch_add(1, Ordering::Relaxed)
+ }
+ 
+ /// Compresses a byte slice with LZ4 block framing if it saves at least 25% space.
+@@ -45,26 +79,40 @@ pub(crate) fn decompress_to_vec(compressed: &[u8], expected_len: usize) -> Vec<u
+     out
+ }
+ 
+-/// Decompresses an LZ4 block buffer into a thread-local scratch buffer (zero heap allocations
+-/// on steady-state reads) and passes the slice to `f`.
++#[cold]
++#[inline(never)]
++fn decompress_into(compressed: &[u8], expected_len: usize, out: &mut Vec<u8>) {
++    out.clear();
++    let cap = out.capacity();
++    if cap < expected_len {
++        out.reserve(expected_len - cap);
++    }
++    let mut decoder = lz4_java_wrc::Lz4BlockInput::new(compressed);
++    decoder
++        .read_to_end(out)
++        .expect("in-memory LZ4 block produced by compress_bytes must decompress");
++    debug_assert_eq!(out.len(), expected_len);
++}
++
++/// Decompresses an LZ4 block buffer into a thread-local direct-mapped cache (zero decompression
++/// and zero heap allocations on cache hits) and passes the slice to `f`.
++#[inline]
+ pub(crate) fn with_decompressed<R>(
++    id: u64,
+     compressed: &[u8],
+     expected_len: usize,
+     f: impl FnOnce(&[u8]) -> R,
+ ) -> R {
+-    LZ4_SCRATCH.with(|cell| {
+-        if let Ok(mut scratch) = cell.try_borrow_mut() {
+-            scratch.clear();
+-            let cap = scratch.capacity();
+-            if cap < expected_len {
+-                scratch.reserve(expected_len - cap);
++    LZ4_CACHE.with(|cell| {
++        if let Ok(mut cache) = cell.try_borrow_mut() {
++            let slot = &mut cache.slots[(id as usize) & (CACHE_SLOTS - 1)];
++            if slot.id != id {
++                slot.id = 0;
++                decompress_into(compressed, expected_len, &mut slot.buf);
++                slot.id = id;
+             }
+-            let mut decoder = lz4_java_wrc::Lz4BlockInput::new(compressed);
+-            decoder
+-                .read_to_end(&mut scratch)
+-                .expect("in-memory LZ4 block produced by compress_bytes must decompress");
+-            debug_assert_eq!(scratch.len(), expected_len);
+-            f(&scratch)
++            debug_assert_eq!(slot.buf.len(), expected_len);
++            f(&slot.buf)
+         } else {
+             // Re-entrant fallback: allocate locally instead of panicking on borrow conflict.
+             let buf = decompress_to_vec(compressed, expected_len);
+diff --git a/crates/pumpkin-world/src/chunk/palette.rs b/crates/pumpkin-world/src/chunk/palette.rs
+index de0eaffac..6d9ca97d5 100644
+--- a/crates/pumpkin-world/src/chunk/palette.rs
++++ b/crates/pumpkin-world/src/chunk/palette.rs
+@@ -14,7 +14,7 @@ use super::{
+     lz4_ram,
+ };
+ 
+-#[inline]
++#[inline(always)]
+ const fn nibble_get(bytes: &[u8], flat_idx: usize) -> u8 {
+     (bytes[flat_idx >> 1] >> ((flat_idx & 1) << 2)) & 0x0F
+ }
+@@ -92,7 +92,11 @@ enum PaletteStorage<V, const DIM: usize> {
+     Nibble(Box<[u8]>),
+     /// LZ4-compressed `Nibble` (`is_nibble == true`) or `Indexed` (`is_nibble == false`) indices
+     /// for cold chunks outside simulation distance.
+-    CompressedLz4 { data: Box<[u8]>, is_nibble: bool },
++    CompressedLz4 {
++        id: u64,
++        data: Box<[u8]>,
++        is_nibble: bool,
++    },
+ }
+ 
+ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V, DIM> {
+@@ -104,7 +108,10 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
+     }
+ 
+     fn decompress_in_place(&mut self) -> bool {
+-        let PaletteStorage::CompressedLz4 { data, is_nibble } = &self.storage else {
++        let PaletteStorage::CompressedLz4 {
++            data, is_nibble, ..
++        } = &self.storage
++        else {
+             return false;
+         };
+         if *is_nibble {
+@@ -128,6 +135,7 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
+                 if let Some(compressed) = lz4_ram::compress_bytes(nibbles) {
+                     let after = compressed.len();
+                     self.storage = PaletteStorage::CompressedLz4 {
++                        id: lz4_ram::next_block_id(),
+                         data: compressed,
+                         is_nibble: true,
+                     };
+@@ -143,6 +151,7 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
+                     if let Some(compressed) = lz4_ram::compress_bytes(&nibbles) {
+                         let after = compressed.len();
+                         self.storage = PaletteStorage::CompressedLz4 {
++                            id: lz4_ram::next_block_id(),
+                             data: compressed,
+                             is_nibble: true,
+                         };
+@@ -155,6 +164,7 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
+                 if let Some(compressed) = lz4_ram::compress_bytes(flat) {
+                     let after = compressed.len();
+                     self.storage = PaletteStorage::CompressedLz4 {
++                        id: lz4_ram::next_block_id(),
+                         data: compressed,
+                         is_nibble: false,
+                     };
+@@ -166,34 +176,41 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> HeterogeneousPaletteData<V
+         }
+     }
+ 
++    #[inline(never)]
++    fn get_compressed(&self, id: u64, data: &[u8], is_nibble: bool, flat: usize) -> V {
++        let expected = if is_nibble {
++            Self::VOLUME / 2
++        } else {
++            Self::VOLUME
++        };
++        let idx = lz4_ram::with_decompressed(id, data, expected, |raw| {
++            if is_nibble {
++                nibble_get(raw, flat)
++            } else {
++                raw[flat]
++            }
++        });
++        self.palette[idx as usize]
++    }
++
++    #[inline(always)]
+     fn get(&self, x: usize, y: usize, z: usize) -> V {
+         debug_assert!(x < DIM);
+         debug_assert!(y < DIM);
+         debug_assert!(z < DIM);
+ 
+         match &self.storage {
+-            PaletteStorage::Dense(cube) => cube[y][z][x],
+-            PaletteStorage::Indexed(indices) => self.palette[indices[y][z][x] as usize],
+             PaletteStorage::Nibble(nibbles) => {
+                 let flat = (y * DIM + z) * DIM + x;
+                 self.palette[nibble_get(nibbles, flat) as usize]
+             }
+-            PaletteStorage::CompressedLz4 { data, is_nibble } => {
+-                let flat = (y * DIM + z) * DIM + x;
+-                let expected = if *is_nibble {
+-                    Self::VOLUME / 2
+-                } else {
+-                    Self::VOLUME
+-                };
+-                let idx = lz4_ram::with_decompressed(data, expected, |raw| {
+-                    if *is_nibble {
+-                        nibble_get(raw, flat)
+-                    } else {
+-                        raw[flat]
+-                    }
+-                });
+-                self.palette[idx as usize]
+-            }
++            PaletteStorage::Indexed(indices) => self.palette[indices[y][z][x] as usize],
++            PaletteStorage::Dense(cube) => cube[y][z][x],
++            PaletteStorage::CompressedLz4 {
++                id,
++                data,
++                is_nibble,
++            } => self.get_compressed(*id, data, *is_nibble, (y * DIM + z) * DIM + x),
+         }
+     }
+ 
+@@ -608,7 +625,11 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+                         }
+                         out.into_boxed_slice()
+                     }
+-                    PaletteStorage::CompressedLz4 { data, is_nibble } => {
++                    PaletteStorage::CompressedLz4 {
++                        id,
++                        data,
++                        is_nibble,
++                    } => {
+                         let expected = if *is_nibble {
+                             Self::VOLUME / 2
+                         } else {
+@@ -616,7 +637,7 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+                         };
+                         let bpe = usize::from(blocks_per_i64);
+                         let word_count = Self::VOLUME.div_ceil(bpe);
+-                        lz4_ram::with_decompressed(data, expected, |raw| {
++                        lz4_ram::with_decompressed(*id, data, expected, |raw| {
+                             let mut out = Vec::with_capacity(word_count);
+                             for word_idx in 0..word_count {
+                                 let start = word_idx * bpe;
+@@ -787,6 +808,7 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+         }))
+     }
+ 
++    #[inline(always)]
+     pub fn get(&self, x: usize, y: usize, z: usize) -> V {
+         match self {
+             Self::Homogeneous(value) => *value,
+@@ -820,6 +842,7 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+     }
+ 
+     /// Returns whether any stored value matches the predicate.
++    #[inline]
+     #[must_use]
+     pub fn contains_matching(&self, mut predicate: impl FnMut(V) -> bool) -> bool {
+         match self {
+@@ -854,6 +877,7 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+                 PaletteStorage::CompressedLz4 {
+                     data: comp,
+                     is_nibble,
++                    ..
+                 } => {
+                     let expected = if *is_nibble {
+                         Self::VOLUME / 2
+@@ -901,6 +925,7 @@ impl<V: Hash + Eq + Copy + Default, const DIM: usize> PalettedContainer<V, DIM>
+         )
+     }
+ 
++    #[inline]
+     pub fn is_empty(&self) -> bool {
+         match self {
+             Self::Homogeneous(value) => *value == V::default(),
+@@ -1270,6 +1295,7 @@ impl BlockPalette {
+ 
+     /// Highest block light any state in the section emits; zero means none at all. Reads the
+     /// palette, not the 4096 blocks.
++    #[inline]
+     #[must_use]
+     pub fn max_luminance(&self) -> u8 {
+         match self {
+@@ -1284,6 +1310,7 @@ impl BlockPalette {
+     }
+ 
+     /// Check if the entire chunk is filled with only air
++    #[inline]
+     #[must_use]
+     pub fn has_only_air(&self) -> bool {
+         match self {
+@@ -1422,6 +1449,7 @@ impl BlockPalette {
+                     }
+                 }
+                 PaletteStorage::CompressedLz4 {
++                    id,
+                     data: comp,
+                     is_nibble,
+                 } => {
+@@ -1436,7 +1464,7 @@ impl BlockPalette {
+                     } else {
+                         Self::VOLUME
+                     };
+-                    lz4_ram::with_decompressed(comp, expected, |raw| {
++                    lz4_ram::with_decompressed(*id, comp, expected, |raw| {
+                         if *is_nibble {
+                             for &byte in raw {
+                                 out.put_u8(byte & 0x0F);
+@@ -1523,6 +1551,7 @@ impl BlockPalette {
+                     }
+                 }
+                 PaletteStorage::CompressedLz4 {
++                    id,
+                     data: comp,
+                     is_nibble,
+                 } => {
+@@ -1536,7 +1565,7 @@ impl BlockPalette {
+                     } else {
+                         Self::VOLUME
+                     };
+-                    lz4_ram::with_decompressed(comp, expected, |raw| {
++                    lz4_ram::with_decompressed(*id, comp, expected, |raw| {
+                         if *is_nibble {
+                             for &byte in raw {
+                                 out.put_u8(byte & 0x0F);
+@@ -1773,6 +1802,7 @@ impl BiomePalette {
+                         }
+                     }
+                     PaletteStorage::CompressedLz4 {
++                        id,
+                         data: comp,
+                         is_nibble,
+                     } => {
+@@ -1781,7 +1811,7 @@ impl BiomePalette {
+                         } else {
+                             Self::VOLUME
+                         };
+-                        lz4_ram::with_decompressed(comp, expected, |raw| {
++                        lz4_ram::with_decompressed(*id, comp, expected, |raw| {
+                             if *is_nibble {
+                                 for &byte in raw {
+                                     out.put_u8(
+@@ -1865,6 +1895,7 @@ impl BiomePalette {
+                         }
+                     }
+                     PaletteStorage::CompressedLz4 {
++                        id,
+                         data: comp,
+                         is_nibble,
+                     } => {
+@@ -1873,7 +1904,7 @@ impl BiomePalette {
+                         } else {
+                             Self::VOLUME
+                         };
+-                        lz4_ram::with_decompressed(comp, expected, |raw| {
++                        lz4_ram::with_decompressed(*id, comp, expected, |raw| {
+                             if *is_nibble {
+                                 for &byte in raw {
+                                     out.put_u8(byte & 0x0F);
+diff --git a/crates/pumpkin-world/src/chunk_system/worker_logic.rs b/crates/pumpkin-world/src/chunk_system/worker_logic.rs
+index e9f06569c..9b1436c5a 100644
+--- a/crates/pumpkin-world/src/chunk_system/worker_logic.rs
++++ b/crates/pumpkin-world/src/chunk_system/worker_logic.rs
+@@ -55,11 +55,11 @@ fn needs_relighting(chunk: &crate::chunk::ChunkData, config: LightingEngineConfi
+     // Scan for any complex lighting data
+     let has_complex_light = engine.sky_light.iter().any(|lc| match lc {
+         LightContainer::Full(data) => data.iter().any(|&b| b != 0x00 && b != 0xFF),
+-        LightContainer::Compressed(_) => true,
++        LightContainer::Compressed { .. } => true,
+         LightContainer::Empty(val) => *val != 0 && *val != 15,
+     }) || engine.block_light.iter().any(|lc| match lc {
+         LightContainer::Full(data) => data.iter().any(|&b| b != 0x00 && b != 0xFF),
+-        LightContainer::Compressed(_) => true,
++        LightContainer::Compressed { .. } => true,
+         LightContainer::Empty(val) => *val != 0 && *val != 15,
+     });
+ 

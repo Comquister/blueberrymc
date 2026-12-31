@@ -45,7 +45,9 @@ cd .. && bash scripts/rebuild.sh
 
 ## O que tem
 
-A lista completa é a pasta [`patches/`](patches), em ordem: cada patch depende dos anteriores. Os grupos principais são correções de bugs, desempenho, ganchos para plugins, biomas e geração de mundo.
+Os patches ficam em [`patches/`](patches), agrupados por categoria: **ganchos** para plugins, **desempenho**, recursos do **motor** e **correções**. O que cada um contém está em [`PATCHES.md`](PATCHES.md).
+
+A ordem importa: cada patch depende dos anteriores, por isso a mesma categoria aparece em mais de um arquivo.
 
 O host de plugins WebAssembly do Pumpkin continua incluído.
 
