@@ -1,0 +1,417 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:08:55 +0000
+Subject: [PATCH 17/17] =?UTF-8?q?ganchos:=20nome=20do=20plugin,=20servidor?=
+ =?UTF-8?q?=20e=20servi=C3=A7os=20entre=20plugins?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- feat(wasm): current-server e current-plugin-name fora de callbacks
+- feat(wasm): notify-ipc-message avisa vários plugins de uma vez
+- feat(wasm): register-service, unregister-service e get-service-provider
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommTmQUidMczuBDe25s8
+---
+ crates/pumpkin-core/src/plugin/mod.rs      |  72 ++++++++++++++
+ crates/pumpkin-core/src/plugin/tests.rs    |  15 +++
+ crates/pumpkin-plugin-api/src/lib.rs       |  16 ++++
+ crates/pumpkin-plugin-wit/v0.2/context.wit |  10 ++
+ crates/pumpkin-plugin-wit/v0.2/ipc.wit     |  25 +++++
+ crates/pumpkin-wasm-host/src/bindings.rs   |   4 +
+ crates/pumpkin-wasm-host/src/context.rs    |  14 ++-
+ crates/pumpkin-wasm-host/src/ipc.rs        | 105 ++++++++++++++++++---
+ 8 files changed, 245 insertions(+), 16 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/plugin/mod.rs b/crates/pumpkin-core/src/plugin/mod.rs
+index f63122cbc..a21974c33 100644
+--- a/crates/pumpkin-core/src/plugin/mod.rs
++++ b/crates/pumpkin-core/src/plugin/mod.rs
+@@ -2,6 +2,7 @@ use arc_swap::ArcSwap;
+ use futures::{FutureExt, future::join_all};
+ use loader::{HashedPluginData, LoaderError, PluginLoader, native::NativePluginLoader};
+ use pumpkin_config::PluginsConfig;
++use pumpkin_macros::Event;
+ use std::{
+     any::Any,
+     borrow::Cow,
+@@ -421,6 +422,10 @@ pub(crate) struct Service {
+     pub(crate) payload: Arc<dyn Payload>,
+ }
+ 
++/// Marks a service whose provider is reached with IPC messages.
++#[derive(Event, Clone)]
++pub struct IpcService;
++
+ /// Services by name, plus replaced ones a holder may still use.
+ #[derive(Default)]
+ pub(crate) struct Services {
+@@ -450,6 +455,19 @@ impl Services {
+         self.active.get(name).map(|service| &service.payload)
+     }
+ 
++    fn owner(&self, name: &str) -> Option<&str> {
++        self.active.get(name).map(|service| service.owner.as_str())
++    }
++
++    /// Takes `name` off the map if `owner` holds it.
++    fn remove(&mut self, name: &str, owner: &str) -> bool {
++        if self.owner(name) != Some(owner) {
++            return false;
++        }
++        self.replaced.extend(self.active.remove(name));
++        true
++    }
++
+     /// Takes every service `owner` registered, replaced ones included.
+     fn take_owned(&mut self, owner: &str) -> Vec<Arc<dyn Payload>> {
+         let mut taken = Vec::new();
+@@ -2569,6 +2587,60 @@ impl PluginManager {
+         }
+     }
+ 
++    /// Registers `owner` as the provider of `name`, unless another plugin holds it.
++    pub async fn register_ipc_service(&self, owner: &str, name: String) -> bool {
++        let mut services = self.services.write().await;
++        if let Some(holder) = services.owner(&name) {
++            return holder == owner;
++        }
++        let service = Service {
++            owner: owner.to_string(),
++            payload: Arc::new(IpcService),
++        };
++        services.insert(name, service);
++        true
++    }
++
++    /// Removes the service `name` if `owner` holds it.
++    pub async fn unregister_ipc_service(&self, owner: &str, name: &str) -> bool {
++        self.services.write().await.remove(name, owner)
++    }
++
++    /// The plugin that registered the service `name`.
++    pub async fn service_provider(&self, name: &str) -> Option<String> {
++        self.services.read().await.owner(name).map(str::to_string)
++    }
++
++    /// Sends `message` to each recipient, or to every other plugin, one at a time.
++    pub async fn notify(
++        &self,
++        sender: &str,
++        recipients: Option<Vec<String>>,
++        message: &[u8],
++    ) -> Vec<(String, Result<Vec<u8>, String>)> {
++        let mut recipients = recipients.unwrap_or_else(|| {
++            self.plugins
++                .read()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .iter()
++                .filter(|p| p.instance.is_some())
++                .map(|p| p.metadata.name.clone())
++                .collect()
++        });
++        let mut seen = HashSet::new();
++        recipients.retain(|name| name != sender && seen.insert(name.clone()));
++
++        let mut replies = Vec::with_capacity(recipients.len());
++        for recipient in recipients {
++            let response = self
++                .send_message(sender, &recipient, message)
++                .await
++                .unwrap_or_else(|()| Err("no such plugin".to_string()));
++            replies.push((recipient, response));
++        }
++        replies
++    }
++
+     #[expect(clippy::result_unit_err)]
+     pub async fn send_message(
+         &self,
+diff --git a/crates/pumpkin-core/src/plugin/tests.rs b/crates/pumpkin-core/src/plugin/tests.rs
+index e8b9dab76..95980bdf0 100644
+--- a/crates/pumpkin-core/src/plugin/tests.rs
++++ b/crates/pumpkin-core/src/plugin/tests.rs
+@@ -167,6 +167,21 @@ fn registering_a_service_again_retires_nothing() {
+     assert!(services.replaced.is_empty());
+ }
+ 
++#[test]
++fn only_the_owner_removes_a_service() {
++    let mut services = Services::default();
++    let service = Service {
++        owner: "p".to_string(),
++        payload: Arc::new(IpcService),
++    };
++    services.insert("economy".to_string(), service);
++
++    assert!(!services.remove("economy", "q"));
++    assert_eq!(services.owner("economy"), Some("p"));
++    assert!(services.remove("economy", "p"));
++    assert_eq!(services.owner("economy"), None);
++}
++
+ /// Waits on initializations that name a plugin of manager `id`.
+ fn init_waits_of(id: u64) -> usize {
+     INIT_WAITS
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index 682883ae9..8b4d9b24b 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -171,6 +171,22 @@ pub use host::{
+     world::Entity,
+ };
+ 
++/// The server this plugin runs on, for code that no callback handed it to
++///
++/// Not available in [`Plugin::new`] or [`Plugin::metadata`]
++#[must_use]
++pub fn current_server() -> Server {
++    host::context::current_server()
++}
++
++/// The name of this plugin, as declared in its metadata
++///
++/// Not available in [`Plugin::new`] or [`Plugin::metadata`]
++#[must_use]
++pub fn current_plugin_name() -> String {
++    host::context::current_plugin_name()
++}
++
+ /// The result type used by plugin callbacks
+ pub type Result<T, E = String> = core::result::Result<T, E>;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/context.wit b/crates/pumpkin-plugin-wit/v0.2/context.wit
+index 515bee7b5..71711ae4c 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/context.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/context.wit
+@@ -32,6 +32,16 @@ interface context {
+     }
+ 
+     /// A contextual handle for plugin-related operations.
++    /// Returns the server this plugin runs on, for code outside a callback that receives it.
++    ///
++    /// Not available in `init-plugin` or `get-metadata`.
++    current-server: func() -> server;
++
++    /// Returns the name of this plugin, as declared in its metadata.
++    ///
++    /// Not available in `init-plugin` or `get-metadata`.
++    current-plugin-name: func() -> string;
++
+     resource context {
+         /// Registers a handler for a specific event.
+         ///
+diff --git a/crates/pumpkin-plugin-wit/v0.2/ipc.wit b/crates/pumpkin-plugin-wit/v0.2/ipc.wit
+index 5e470295e..cf51248c9 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/ipc.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/ipc.wit
+@@ -8,4 +8,29 @@ interface ipc {
+     /// The message is transferred by value. The call may suspend while the
+     /// recipient runs or waits on host work.
+     send-ipc-message: async func(recipient: plugin-id, message: ipc-message) -> result<result<ipc-message, string>>;
++
++    /// What one recipient of `notify-ipc-message` answered.
++    record ipc-reply {
++        recipient: plugin-id,
++        response: result<ipc-message, string>,
++    }
++
++    /// Sends one message to several plugins and collects their replies.
++    ///
++    /// `none` reaches every other plugin. The sender and repeated names are skipped, and a
++    /// name that matches no running plugin gets an error reply. Recipients run one at a
++    /// time, in the order of the list.
++    notify-ipc-message: async func(recipients: option<list<plugin-id>>, message: ipc-message) -> list<ipc-reply>;
++
++    /// Announces this plugin as the provider of a service, such as "economy".
++    ///
++    /// Callers find the provider with `get-service-provider` and talk to it with
++    /// `send-ipc-message`. Returns false if another plugin already holds the name.
++    register-service: async func(name: string) -> bool;
++
++    /// Withdraws a service of this plugin. Unloading the plugin does the same.
++    unregister-service: async func(name: string) -> bool;
++
++    /// Returns the plugin that registered the service, if any.
++    get-service-provider: async func(name: string) -> option<plugin-id>;
+ }
+diff --git a/crates/pumpkin-wasm-host/src/bindings.rs b/crates/pumpkin-wasm-host/src/bindings.rs
+index d070bbc8c..f059e34c9 100644
+--- a/crates/pumpkin-wasm-host/src/bindings.rs
++++ b/crates/pumpkin-wasm-host/src/bindings.rs
+@@ -31,7 +31,11 @@ define_bindings! {
+         "pumpkin:plugin/datapack@0.2.1.[method]datapack-manager.enable-pack": async | store | trappable,
+         "pumpkin:plugin/datapack@0.2.1.[method]datapack-manager.execute-function": async | store | trappable,
+         "pumpkin:plugin/datapack@0.2.1.[method]datapack-manager.reload": async | store | trappable,
++        "pumpkin:plugin/ipc@0.2.1.get-service-provider": async | store | trappable,
++        "pumpkin:plugin/ipc@0.2.1.notify-ipc-message": async | store | trappable,
++        "pumpkin:plugin/ipc@0.2.1.register-service": async | store | trappable,
+         "pumpkin:plugin/ipc@0.2.1.send-ipc-message": async | store | trappable,
++        "pumpkin:plugin/ipc@0.2.1.unregister-service": async | store | trappable,
+         "pumpkin:plugin/player@0.2.1.[method]player.add-effect": async | store | trappable,
+         "pumpkin:plugin/player@0.2.1.[method]player.add-experience-levels": async | store | trappable,
+         "pumpkin:plugin/player@0.2.1.[method]player.add-experience-points": async | store | trappable,
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index d981209d2..2dfabb267 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -1,6 +1,7 @@
+ use std::{collections::HashMap, sync::Arc};
+ use wasmtime::component::{Accessor, HasSelf, Resource};
+ 
++use crate::RequireServer;
+ use crate::state::PluginHostState;
+ use crate::{
+     events::WasmPluginEventHandler,
+@@ -17,7 +18,18 @@ use crate::{
+ };
+ use pumpkin_core::plugin::{Context, DynEventHandler, Payload};
+ 
+-impl pumpkin::plugin::context::Host for PluginHostState {}
++impl pumpkin::plugin::context::Host for PluginHostState {
++    fn current_server(&mut self) -> wasmtime::Result<Resource<Server>> {
++        let server = self.require_server()?.clone();
++        self.add(server)
++    }
++
++    fn current_plugin_name(&mut self) -> wasmtime::Result<String> {
++        self.name
++            .clone()
++            .ok_or_else(|| wasmtime::Error::msg("Plugin name not available"))
++    }
++}
+ 
+ #[expect(clippy::too_many_lines)]
+ fn event_type_to_name(event_type: EventType) -> &'static str {
+diff --git a/crates/pumpkin-wasm-host/src/ipc.rs b/crates/pumpkin-wasm-host/src/ipc.rs
+index 4c6b6448c..869aac0fe 100644
+--- a/crates/pumpkin-wasm-host/src/ipc.rs
++++ b/crates/pumpkin-wasm-host/src/ipc.rs
+@@ -2,11 +2,33 @@ use super::in_active_context;
+ use crate::RequireServer;
+ use crate::pumpkin::{
+     self,
+-    plugin::ipc::{IpcMessage, PluginId},
++    plugin::ipc::{IpcMessage, IpcReply, PluginId},
+ };
+ use crate::state::PluginHostState;
++use pumpkin_core::server::Server;
++use std::sync::Arc;
+ use wasmtime::component::{Accessor, HasSelf};
+ 
++/// The server and the name of the calling plugin.
++fn caller(
++    accessor: &Accessor<PluginHostState, HasSelf<PluginHostState>>,
++) -> wasmtime::Result<(Arc<Server>, String)> {
++    accessor.with(|mut host| -> wasmtime::Result<_> {
++        let state = host.get();
++        let server = state.require_server().cloned()?;
++        let name = state
++            .name
++            .clone()
++            .ok_or_else(|| wasmtime::Error::msg("Plugin name not available"))?;
++        state
++            .plugin
++            .as_ref()
++            .and_then(std::sync::Weak::upgrade)
++            .ok_or_else(|| wasmtime::Error::msg("Plugin instance not available"))?;
++        Ok((server, name))
++    })
++}
++
+ impl pumpkin::plugin::ipc::Host for PluginHostState {}
+ 
+ impl pumpkin::plugin::ipc::HostWithStore<PluginHostState> for HasSelf<PluginHostState> {
+@@ -15,24 +37,77 @@ impl pumpkin::plugin::ipc::HostWithStore<PluginHostState> for HasSelf<PluginHost
+         recipient: PluginId,
+         message: IpcMessage,
+     ) -> wasmtime::Result<Result<Result<IpcMessage, String>, ()>> {
+-        let (server, name) = accessor.with(|mut host| -> wasmtime::Result<_> {
+-            let state = host.get();
+-            let server = state.require_server().cloned()?;
+-            let name = state
+-                .name
+-                .clone()
+-                .ok_or_else(|| wasmtime::Error::msg("Plugin name not available"))?;
+-            state
+-                .plugin
+-                .as_ref()
+-                .and_then(std::sync::Weak::upgrade)
+-                .ok_or_else(|| wasmtime::Error::msg("Plugin instance not available"))?;
+-            Ok((server, name))
+-        })?;
++        let (server, name) = caller(accessor)?;
+ 
+         let outbound = server
+             .plugin_manager
+             .send_message(&name, &recipient, &message);
+         in_active_context(accessor, outbound).await
+     }
++
++    async fn notify_ipc_message(
++        accessor: &Accessor<PluginHostState, Self>,
++        recipients: Option<Vec<PluginId>>,
++        message: IpcMessage,
++    ) -> wasmtime::Result<Vec<IpcReply>> {
++        let (server, name) = caller(accessor)?;
++
++        let outbound = server.plugin_manager.notify(&name, recipients, &message);
++        let replies = in_active_context(accessor, outbound).await?;
++        Ok(replies
++            .into_iter()
++            .map(|(recipient, response)| IpcReply {
++                recipient,
++                response,
++            })
++            .collect())
++    }
++
++    async fn register_service(
++        accessor: &Accessor<PluginHostState, Self>,
++        service: String,
++    ) -> wasmtime::Result<bool> {
++        let (server, name) = caller(accessor)?;
++
++        let registration = async {
++            let added = server
++                .plugin_manager
++                .register_ipc_service(&name, service.clone())
++                .await;
++            if added {
++                server.register_service(service).await;
++            }
++            added
++        };
++        in_active_context(accessor, registration).await
++    }
++
++    async fn unregister_service(
++        accessor: &Accessor<PluginHostState, Self>,
++        service: String,
++    ) -> wasmtime::Result<bool> {
++        let (server, name) = caller(accessor)?;
++
++        let removal = async {
++            let removed = server
++                .plugin_manager
++                .unregister_ipc_service(&name, &service)
++                .await;
++            if removed {
++                server.unregister_service(service).await;
++            }
++            removed
++        };
++        in_active_context(accessor, removal).await
++    }
++
++    async fn get_service_provider(
++        accessor: &Accessor<PluginHostState, Self>,
++        service: String,
++    ) -> wasmtime::Result<Option<PluginId>> {
++        let (server, _) = caller(accessor)?;
++
++        let lookup = server.plugin_manager.service_provider(&service);
++        in_active_context(accessor, lookup).await
++    }
+ }

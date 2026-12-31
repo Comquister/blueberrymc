@@ -68,6 +68,14 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: nome do plugin, servidor e serviços entre plugins
+
+- feat(wasm): current-server e current-plugin-name fora de callbacks
+- feat(wasm): notify-ipc-message avisa vários plugins de uma vez
+- feat(wasm): register-service, unregister-service e get-service-provider
+
+Claude-Session: https://claude.ai/code/session_01DXommTmQUidMczuBDe25s8
+
 ## desempenho
 
 ### desempenho: chunks e mundo
