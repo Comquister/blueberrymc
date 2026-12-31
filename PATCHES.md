@@ -68,6 +68,14 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: anti-cheat no WebAssembly
+
+- feat(wasm): a WebAssembly plugin can refuse or change the move of a vehicle a player drives
+- feat(wasm): a WebAssembly plugin can ping a client and hear its answer in packet order
+- feat(wasm): a WebAssembly plugin can read and refuse the dig a player has under way
+
+Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
+
 ## desempenho
 
 ### desempenho: chunks e mundo
