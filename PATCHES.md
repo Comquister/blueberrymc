@@ -297,6 +297,10 @@ Claude-Session: https://claude.ai/code/session_01DXommUjxgpGpFwTjWEsAc1
 - feat(worldgen): a layer can refuse a structure where the ground does not suit it
 - feat(worldgen): a layer can refuse a vanilla structure by where its pieces lie
 
+### motor: identidade Blueberry na telemetria
+
+- feat(telemetry): o servidor se anuncia como Blueberry no heartbeat e no `pumpkin link` (server_type, server_version e User-Agent)
+
 ## correcoes
 
 ### correcoes: gerais
