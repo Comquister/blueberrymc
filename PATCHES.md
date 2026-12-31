@@ -68,6 +68,13 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: textos de item por idioma no WebAssembly
+
+- feat(wasm): a WebAssembly plugin says how each player reads its items, by language
+- fix(wasm): the languages a plugin names are no longer all read as en_us
+
+Claude-Session: https://claude.ai/code/session_01DXommTaQS6akH5Y3wdL8sL
+
 ## desempenho
 
 ### desempenho: chunks e mundo

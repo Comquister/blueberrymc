@@ -12,3 +12,7 @@ Os ganchos novos existem hoje para **código Rust do servidor e plugins nativos*
 | Servidor | alcance de visão e simulação em tempo de execução, resource pack trocável, trabalho enviado à thread do servidor, comandos em lote |
 
 Atenção: os ganchos globais (spawn, hora do jogo, crafting) não funcionam a partir de um plugin carregado, só de código compilado junto do servidor.
+
+## Textos de item por idioma (WebAssembly)
+
+Um plugin WebAssembly mostra itens no idioma de cada jogador com duas funções de `i18n`: `add-item-texts(idioma, [(chave, texto)])` diz o que as chaves dele dizem, e `set-viewer-language(jogador, idioma)` diz quem lê o quê (sem isso, `en-us`). Dê o nome ou a descrição do item com `text.translate(chave, argumentos)`. O servidor põe as palavras ao enviar o item, sem chamar o plugin, e um jogador no criativo que devolve o item não troca a chave pelas palavras. O que o cliente já mostra muda quando o item é enviado de novo. Outras mudanças de item por jogador continuam só nativas.
