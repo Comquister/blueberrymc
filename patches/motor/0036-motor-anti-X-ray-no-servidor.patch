@@ -4,39 +4,42 @@ Date: Thu, 31 Dec 2026 20:59:08 +0000
 Subject: [PATCH 36/36] motor: anti X-ray no servidor
 
 - feat(world): anti X-ray is part of the server, set per world in pumpkin.toml, and takes the place of the chunk filter of the plugin API
+- feat(world): the options and engine modes of Paper's anti X-ray, and pumpkin:antixray.bypass when use_permission is on
 
 Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
 ---
- crates/pumpkin-config/src/anti_xray.rs        | 126 +++++++++++++
+ crates/pumpkin-config/src/anti_xray.rs        | 193 ++++++++
  crates/pumpkin-config/src/lib.rs              |   2 +
  crates/pumpkin-config/src/world.rs            |   7 +-
- crates/pumpkin-core/src/chunk_filter.rs       | 166 +++++++-----------
+ crates/pumpkin-core/src/chunk_filter.rs       | 457 +++++++++++-------
  .../src/command/commands/fillbiome.rs         |   3 +-
- crates/pumpkin-core/src/entity/player.rs      |   1 +
+ .../pumpkin-core/src/command/commands/mod.rs  |   7 +
+ crates/pumpkin-core/src/entity/player.rs      |  35 +-
  crates/pumpkin-core/src/net/chunk_sender.rs   |  17 +-
- .../src/net/java/chunk_data/level_chunk.rs    |  14 +-
- crates/pumpkin-core/src/net/java/mod.rs       |   3 +-
+ .../src/net/java/chunk_data/level_chunk.rs    |  42 +-
+ crates/pumpkin-core/src/net/java/mod.rs       |   4 +-
+ .../src/net/java/play/player_action.rs        |   2 +
  crates/pumpkin-core/src/plugin/api/context.rs |   6 -
  crates/pumpkin-core/src/plugin/unload.rs      |   1 -
- crates/pumpkin-core/src/world/mod.rs          |  26 +--
+ crates/pumpkin-core/src/world/mod.rs          |  26 +-
  crates/pumpkin-plugin-api/src/lib.rs          |   1 -
- crates/pumpkin-plugin-wit/v0.2/context.wit    |  19 --
- crates/pumpkin-wasm-host/src/context.rs       |  28 ---
- 15 files changed, 239 insertions(+), 181 deletions(-)
+ crates/pumpkin-plugin-wit/v0.2/context.wit    |  19 -
+ crates/pumpkin-wasm-host/src/context.rs       |  28 --
+ 17 files changed, 590 insertions(+), 260 deletions(-)
  create mode 100644 crates/pumpkin-config/src/anti_xray.rs
 
 diff --git a/crates/pumpkin-config/src/anti_xray.rs b/crates/pumpkin-config/src/anti_xray.rs
 new file mode 100644
-index 000000000..1be82fd21
+index 000000000..42aa74a17
 --- /dev/null
 +++ b/crates/pumpkin-config/src/anti_xray.rs
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,193 @@
 +use std::collections::HashMap;
 +
 +use serde::{Deserialize, Serialize};
 +
-+/// Anti X-ray: ores are sent as plain rock while nothing can see them.
++/// Anti X-ray, with the options of Paper's: what is buried is not sent to clients as it is.
 +///
 +/// The settings here are those of every world; `worlds` changes them for one, by its name or its
 +/// dimension key:
@@ -44,23 +47,43 @@ index 000000000..1be82fd21
 +/// ```toml
 +/// [world.anti_xray]
 +/// enabled = true
++/// engine_mode = 2
 +///
-+/// [world.anti_xray.worlds.lobby]
-+/// enabled = false
++/// [world.anti_xray.worlds."minecraft:the_nether"]
++/// max_block_height = 128
++/// hidden_blocks = ["ancient_debris", "nether_gold_ore", "nether_quartz_ore"]
++/// replacement_blocks = ["netherrack"]
 +/// ```
 +#[derive(Deserialize, Serialize, Clone, Debug, toml_spanner::Toml)]
 +#[serde(default)]
 +#[toml(ignore_unknown_fields, recoverable)]
 +pub struct AntiXrayConfig {
-+    /// Whether ores are hidden.
++    /// Whether anti X-ray is on.
 +    #[toml(default = Self::default().enabled)]
 +    pub enabled: bool,
-+    /// Only blocks below this height are hidden.
++    /// 1 sends buried `hidden_blocks` as rock. 2 sends every buried `hidden_blocks` and
++    /// `replacement_blocks` as a random one of `hidden_blocks`. 3 is like 2 with one block
++    /// for each layer of a chunk.
++    #[toml(default = Self::default().engine_mode)]
++    pub engine_mode: u8,
++    /// Only blocks below this height are changed, rounded down to a multiple of 16.
 +    #[toml(default = Self::default().max_block_height)]
 +    pub max_block_height: i32,
-+    /// Names of the blocks to hide.
++    /// How far from a changed or hit block the real blocks are sent, from 0 to 2.
++    #[toml(default = Self::default().update_radius)]
++    pub update_radius: u8,
++    /// Whether lava buries what it touches.
++    #[toml(default = Self::default().lava_obscures)]
++    pub lava_obscures: bool,
++    /// Whether players with `pumpkin:antixray.bypass` see the real blocks.
++    #[toml(default = Self::default().use_permission)]
++    pub use_permission: bool,
++    /// Names of the blocks to hide. A name given twice is shown twice as often by modes 2 and 3.
 +    #[toml(default = Self::default().hidden_blocks)]
 +    pub hidden_blocks: Vec<String>,
++    /// Names of the blocks that modes 2 and 3 change too.
++    #[toml(default = Self::default().replacement_blocks)]
++    pub replacement_blocks: Vec<String>,
 +    /// Settings of single worlds, by world name or dimension key.
 +    #[toml(default = Self::default().worlds)]
 +    pub worlds: HashMap<String, AntiXrayWorldConfig>,
@@ -71,59 +94,99 @@ index 000000000..1be82fd21
 +#[serde(default)]
 +#[toml(ignore_unknown_fields, recoverable)]
 +pub struct AntiXrayWorldConfig {
-+    /// Whether ores are hidden in this world.
++    /// `enabled` in this world.
 +    #[toml(default = Self::default().enabled)]
 +    pub enabled: Option<bool>,
-+    /// Only blocks below this height are hidden.
++    /// `engine_mode` in this world.
++    #[toml(default = Self::default().engine_mode)]
++    pub engine_mode: Option<u8>,
++    /// `max_block_height` in this world.
 +    #[toml(default = Self::default().max_block_height)]
 +    pub max_block_height: Option<i32>,
-+    /// Names of the blocks to hide.
++    /// `update_radius` in this world.
++    #[toml(default = Self::default().update_radius)]
++    pub update_radius: Option<u8>,
++    /// `lava_obscures` in this world.
++    #[toml(default = Self::default().lava_obscures)]
++    pub lava_obscures: Option<bool>,
++    /// `use_permission` in this world.
++    #[toml(default = Self::default().use_permission)]
++    pub use_permission: Option<bool>,
++    /// `hidden_blocks` in this world.
 +    #[toml(default = Self::default().hidden_blocks)]
 +    pub hidden_blocks: Option<Vec<String>>,
++    /// `replacement_blocks` in this world.
++    #[toml(default = Self::default().replacement_blocks)]
++    pub replacement_blocks: Option<Vec<String>>,
 +}
 +
 +impl Default for AntiXrayConfig {
 +    fn default() -> Self {
-+        let ores = [
-+            "coal", "copper", "diamond", "emerald", "gold", "iron", "lapis", "redstone",
-+        ];
-+        let hidden_blocks = ores
-+            .iter()
-+            .flat_map(|ore| [format!("{ore}_ore"), format!("deepslate_{ore}_ore")])
-+            .chain(
-+                ["nether_gold_ore", "nether_quartz_ore", "ancient_debris"]
-+                    .map(str::to_string),
-+            )
-+            .collect();
++        let names = |names: &[&str]| names.iter().map(ToString::to_string).collect();
 +        Self {
 +            enabled: false,
-+            max_block_height: 320,
-+            hidden_blocks,
++            engine_mode: 1,
++            max_block_height: 64,
++            update_radius: 2,
++            lava_obscures: false,
++            use_permission: false,
++            hidden_blocks: names(&[
++                "copper_ore",
++                "deepslate_copper_ore",
++                "raw_copper_block",
++                "gold_ore",
++                "deepslate_gold_ore",
++                "iron_ore",
++                "deepslate_iron_ore",
++                "raw_iron_block",
++                "coal_ore",
++                "deepslate_coal_ore",
++                "lapis_ore",
++                "deepslate_lapis_ore",
++                "mossy_cobblestone",
++                "obsidian",
++                "chest",
++                "diamond_ore",
++                "deepslate_diamond_ore",
++                "redstone_ore",
++                "deepslate_redstone_ore",
++                "clay",
++                "emerald_ore",
++                "deepslate_emerald_ore",
++                "ender_chest",
++            ]),
++            replacement_blocks: names(&["stone", "oak_planks", "deepslate"]),
 +            worlds: HashMap::new(),
 +        }
 +    }
 +}
 +
 +impl AntiXrayConfig {
-+    /// The height and the blocks in force in the world known by `keys`, its name before its
-+    /// dimension key. `None` where anti X-ray is off.
++    /// The settings in force in the world known by `keys`, its name before its dimension key.
++    /// `None` where anti X-ray is off.
 +    #[must_use]
-+    pub fn for_world(&self, keys: &[&str]) -> Option<(i32, &[String])> {
-+        let world = keys.iter().find_map(|key| self.worlds.get(*key));
-+        if !world
-+            .and_then(|world| world.enabled)
-+            .unwrap_or(self.enabled)
-+        {
-+            return None;
-+        }
-+        Some((
-+            world
-+                .and_then(|world| world.max_block_height)
-+                .unwrap_or(self.max_block_height),
-+            world
-+                .and_then(|world| world.hidden_blocks.as_deref())
-+                .unwrap_or(&self.hidden_blocks),
-+        ))
++    pub fn for_world(&self, keys: &[&str]) -> Option<Self> {
++        let world = keys
++            .iter()
++            .find_map(|key| self.worlds.get(*key))
++            .cloned()
++            .unwrap_or_default();
++        let settings = Self {
++            enabled: world.enabled.unwrap_or(self.enabled),
++            engine_mode: world.engine_mode.unwrap_or(self.engine_mode),
++            max_block_height: world.max_block_height.unwrap_or(self.max_block_height),
++            update_radius: world.update_radius.unwrap_or(self.update_radius),
++            lava_obscures: world.lava_obscures.unwrap_or(self.lava_obscures),
++            use_permission: world.use_permission.unwrap_or(self.use_permission),
++            hidden_blocks: world
++                .hidden_blocks
++                .unwrap_or_else(|| self.hidden_blocks.clone()),
++            replacement_blocks: world
++                .replacement_blocks
++                .unwrap_or_else(|| self.replacement_blocks.clone()),
++            worlds: HashMap::new(),
++        };
++        settings.enabled.then_some(settings)
 +    }
 +}
 +
@@ -145,12 +208,19 @@ index 000000000..1be82fd21
 +        "#,
 +        )
 +        .unwrap();
-+        assert!(config.for_world(&["lobby", "minecraft:overworld"]).is_none());
-+        let (height, hidden) = config
++        assert!(
++            config
++                .for_world(&["lobby", "minecraft:overworld"])
++                .is_none()
++        );
++        let nether = config
 +            .for_world(&["world", "minecraft:the_nether"])
 +            .unwrap();
-+        assert_eq!(height, 128);
-+        assert_eq!(hidden, AntiXrayConfig::default().hidden_blocks);
++        assert_eq!(nether.max_block_height, 128);
++        assert_eq!(
++            nether.hidden_blocks,
++            AntiXrayConfig::default().hidden_blocks
++        );
 +    }
 +
 +    #[test]
@@ -203,10 +273,10 @@ index cae841035..6a7732ada 100644
      }
  }
 diff --git a/crates/pumpkin-core/src/chunk_filter.rs b/crates/pumpkin-core/src/chunk_filter.rs
-index df6e8ebc0..6e21277a0 100644
+index df6e8ebc0..deefc8e59 100644
 --- a/crates/pumpkin-core/src/chunk_filter.rs
 +++ b/crates/pumpkin-core/src/chunk_filter.rs
-@@ -1,97 +1,36 @@
+@@ -1,97 +1,48 @@
 -//! Blocks that clients are not shown while they are buried (anti X-ray), registered by plugins.
 +//! Anti X-ray: the configured blocks are not shown to clients while they are buried.
  //!
@@ -215,9 +285,9 @@ index df6e8ebc0..6e21277a0 100644
 -//! A hidden block is sent as its replacement while all six of its neighbours are full opaque
 -//! cubes, and is told to the clients once a change next to it could uncover it.
 +//! Each world has its filter from the configuration, so encoding a chunk runs on the pool threads
-+//! and the packet is shared by every player. A hidden block is sent as plain rock while all six of
-+//! its neighbours are full opaque cubes, and is told to the clients once a change next to it could
-+//! uncover it.
++//! and the packet is shared by every player. The options are those of Paper's anti X-ray: a block
++//! is changed while all six of its neighbours are full opaque cubes, and is told to the clients
++//! once a change near it could uncover it.
  
 -use std::collections::{BTreeMap, HashMap, HashSet};
 -use std::sync::atomic::{AtomicU64, Ordering};
@@ -260,7 +330,9 @@ index df6e8ebc0..6e21277a0 100644
 -    min_y: i32,
 -    max_y: i32,
 -}
--
++/// Players with it get the real blocks, where `use_permission` is on.
++pub const BYPASS_PERMISSION: &str = "pumpkin:antixray.bypass";
+ 
 -/// The rules of every plugin, by hidden state.
 +/// What one world hides.
  pub struct ChunkFilter {
@@ -313,19 +385,169 @@ index df6e8ebc0..6e21277a0 100644
 -    let filter = ChunkFilter::new(owners.values().flatten());
 -    ACTIVE.set((!filter.targets.is_empty()).then(|| Arc::new(filter)));
 -    GENERATION.fetch_add(1, Ordering::Release);
-+    hidden: HashSet<BlockStateId>,
-+    /// Only blocks below this height are hidden.
++    /// The states changed while buried.
++    obfuscated: HashSet<BlockStateId>,
++    /// Only blocks below this height are changed.
 +    max_y: i32,
-+    /// Sent in place of a hidden block, below height 0 and from there up.
++    /// Mode 1 sends these in place of a hidden block, below height 0 and from there up.
 +    deep: BlockStateId,
 +    replacement: BlockStateId,
++    mode: u8,
++    /// What modes 2 and 3 send, picked at random.
++    fakes: Vec<BlockStateId>,
++    lava_obscures: bool,
++    update_radius: i32,
++    pub use_permission: bool,
++    /// Keeps clients from working the random picks out.
++    salt: u64,
  }
  
  /// Which blocks along the four sides of a chunk's neighbours are full opaque cubes, in the order
-@@ -185,26 +124,46 @@ fn buried(
+@@ -102,7 +53,7 @@ pub struct Edges([Option<Vec<bool>>; 4]);
+ impl Edges {
+     /// Locks one neighbour at a time: call it before locking the sections of `chunk`.
+     #[must_use]
+-    pub fn around(chunk: &ChunkData, loaded: Option<&LoadedChunks>) -> Self {
++    pub fn around(chunk: &ChunkData, loaded: Option<&LoadedChunks>, filter: &ChunkFilter) -> Self {
+         let Some(loaded) = loaded else {
+             return Self::default();
+         };
+@@ -122,7 +73,7 @@ impl Edges {
+                         } else {
+                             (column, along)
+                         };
+-                        opaque.push(section.get(x, y, z).is_solid_render());
++                        opaque.push(filter.covers(section.get(x, y, z)));
+                     }
+                 }
+             }
+@@ -139,79 +90,170 @@ impl Edges {
+     }
  }
  
- impl ChunkFilter {
+-/// Whether the six neighbours of a block are full opaque cubes. Below and above the world is open.
+-fn buried(
+-    sections: &[BlockPalette],
+-    index: usize,
+-    (x, y, z): (usize, usize, usize),
+-    edges: &Edges,
+-) -> bool {
+-    let section = &sections[index];
+-    let solid = |x, y, z| section.get(x, y, z).is_solid_render();
+-    let below = if y > 0 {
+-        solid(x, y - 1, z)
+-    } else {
+-        index > 0 && sections[index - 1].get(x, 15, z).is_solid_render()
+-    };
+-    let above = if y < 15 {
+-        solid(x, y + 1, z)
+-    } else {
+-        sections
+-            .get(index + 1)
+-            .is_some_and(|next| next.get(x, 0, z).is_solid_render())
+-    };
+-    below
+-        && above
+-        && if x > 0 {
+-            solid(x - 1, y, z)
+-        } else {
+-            edges.opaque(0, index, y, z)
+-        }
+-        && if x < 15 {
+-            solid(x + 1, y, z)
+-        } else {
+-            edges.opaque(1, index, y, z)
+-        }
+-        && if z > 0 {
+-            solid(x, y, z - 1)
++/// A mix of `value` with every bit changed (`SplitMix64`).
++const fn mix(value: u64) -> u64 {
++    let value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
++    let value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
++    let value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
++    value ^ (value >> 31)
++}
++
++fn block_named(name: &str) -> Option<&'static Block> {
++    let block = Block::from_name(name.strip_prefix("minecraft:").unwrap_or(name));
++    if block.is_none() {
++        warn!("anti_xray: there is no block called {name}");
++    }
++    block
++}
++
++impl ChunkFilter {
++    /// The filter of the world of `dimension` known by `keys`, `None` where anti X-ray is off.
++    #[must_use]
++    pub fn from_config(
++        config: &AntiXrayConfig,
++        dimension: &Dimension,
++        keys: &[&str],
++    ) -> Option<Arc<Self>> {
++        let config = config.for_world(keys)?;
++        let mode = if (1..=3).contains(&config.engine_mode) {
++            config.engine_mode
+         } else {
+-            edges.opaque(2, index, y, x)
++            warn!(
++                "anti_xray: there is no engine_mode {}, using 1",
++                config.engine_mode
++            );
++            1
++        };
++        let hidden: Vec<_> = config
++            .hidden_blocks
++            .iter()
++            .filter_map(|name| block_named(name))
++            .collect();
++        let mut obfuscated: HashSet<BlockStateId> = hidden
++            .iter()
++            .flat_map(|block| block.states.iter().map(|state| state.id))
++            .collect();
++        if mode > 1 {
++            obfuscated.extend(
++                config
++                    .replacement_blocks
++                    .iter()
++                    .filter_map(|name| block_named(name))
++                    .flat_map(|block| block.states.iter().map(|state| state.id)),
++            );
+         }
+-        && if z < 15 {
+-            solid(x, y, z + 1)
++        // A fake block entity would be announced without its data.
++        let fakes = hidden
++            .iter()
++            .filter(|block| !block.has_block_entity())
++            .map(|block| block.default_state.id)
++            .collect();
++        let (deep, replacement) = if *dimension == Dimension::THE_NETHER {
++            (&Block::NETHERRACK, &Block::NETHERRACK)
++        } else if *dimension == Dimension::THE_END {
++            (&Block::END_STONE, &Block::END_STONE)
+         } else {
+-            edges.opaque(3, index, y, x)
+-        }
+-}
++            (&Block::DEEPSLATE, &Block::STONE)
++        };
++        (!obfuscated.is_empty()).then(|| {
++            Arc::new(Self {
++                obfuscated,
++                max_y: config.max_block_height.div_euclid(16) * 16,
++                deep: deep.default_state.id,
++                replacement: replacement.default_state.id,
++                mode,
++                fakes,
++                lava_obscures: config.lava_obscures,
++                update_radius: i32::from(config.update_radius.min(2)),
++                use_permission: config.use_permission,
++                salt: rand::random(),
++            })
++        })
++    }
+ 
+-impl ChunkFilter {
 -    fn new<'a>(rules: impl Iterator<Item = &'a ChunkFilterRule>) -> Self {
 -        let mut targets = HashMap::new();
 -        for rule in rules {
@@ -336,64 +558,189 @@ index df6e8ebc0..6e21277a0 100644
 -            };
 -            for &state in &rule.hidden {
 -                targets.insert(state, target);
-+    /// The filter of the world of `dimension` known by `keys`, `None` where anti X-ray is off.
++    /// Whether a block next to this one cannot be seen through it.
++    fn covers(&self, state: BlockStateId) -> bool {
++        state.is_solid_render()
++            || (self.lava_obscures && Block::from_state_id(state) == &Block::LAVA)
++    }
++
++    /// Whether clients may have been told something else than `state` at height `y`.
 +    #[must_use]
-+    pub fn from_config(
-+        config: &AntiXrayConfig,
-+        dimension: &Dimension,
-+        keys: &[&str],
-+    ) -> Option<Arc<Self>> {
-+        let (max_y, names) = config.for_world(keys)?;
-+        let mut hidden = HashSet::new();
-+        for name in names {
-+            match Block::from_name(name.strip_prefix("minecraft:").unwrap_or(name)) {
-+                Some(block) => hidden.extend(block.states.iter().map(|state| state.id)),
-+                None => warn!("anti_xray: there is no block called {name}"),
++    pub fn may_hide(&self, state: BlockStateId, y: i32) -> bool {
++        y < self.max_y && self.obfuscated.contains(&state)
++    }
++
++    /// What is sent in place of a buried block.
++    fn disguise(&self, chunk: Vector2<i32>, x: usize, y: i32, z: usize) -> BlockStateId {
++        if self.mode > 1 && !self.fakes.is_empty() {
++            let mut seed = mix(self.salt ^ chunk.x as u64);
++            seed = mix(seed ^ chunk.y as u64);
++            seed = mix(seed ^ y as u64);
++            if self.mode == 2 {
++                seed = mix(seed ^ (z * 16 + x) as u64);
              }
++            self.fakes[(seed % self.fakes.len() as u64) as usize]
++        } else if y < 0 {
++            self.deep
++        } else {
++            self.replacement
          }
 -        Self { targets }
-+        let (deep, replacement) = if *dimension == Dimension::THE_NETHER {
-+            (&Block::NETHERRACK, &Block::NETHERRACK)
-+        } else if *dimension == Dimension::THE_END {
-+            (&Block::END_STONE, &Block::END_STONE)
-+        } else {
-+            (&Block::DEEPSLATE, &Block::STONE)
-+        };
-+        (!hidden.is_empty()).then(|| {
-+            Arc::new(Self {
-+                hidden,
-+                max_y,
-+                deep: deep.default_state.id,
-+                replacement: replacement.default_state.id,
-+            })
-+        })
      }
  
-     fn target(&self, state: BlockStateId, y: i32) -> Option<BlockStateId> {
+-    fn target(&self, state: BlockStateId, y: i32) -> Option<BlockStateId> {
 -        self.targets
 -            .get(&state)
 -            .filter(|target| (target.min_y..=target.max_y).contains(&y))
 -            .map(|target| target.replacement)
-+        (y < self.max_y && self.hidden.contains(&state)).then(|| {
-+            if y < 0 {
-+                self.deep
++    /// Whether the six neighbours of a block cover it. Below and above the world is open.
++    fn buried(
++        &self,
++        sections: &[BlockPalette],
++        index: usize,
++        (x, y, z): (usize, usize, usize),
++        edges: &Edges,
++    ) -> bool {
++        let section = &sections[index];
++        let solid = |x, y, z| self.covers(section.get(x, y, z));
++        let below = if y > 0 {
++            solid(x, y - 1, z)
++        } else {
++            index > 0 && self.covers(sections[index - 1].get(x, 15, z))
++        };
++        let above = if y < 15 {
++            solid(x, y + 1, z)
++        } else {
++            sections
++                .get(index + 1)
++                .is_some_and(|next| self.covers(next.get(x, 0, z)))
++        };
++        below
++            && above
++            && if x > 0 {
++                solid(x - 1, y, z)
 +            } else {
-+                self.replacement
++                edges.opaque(0, index, y, z)
 +            }
-+        })
++            && if x < 15 {
++                solid(x + 1, y, z)
++            } else {
++                edges.opaque(1, index, y, z)
++            }
++            && if z > 0 {
++                solid(x, y, z - 1)
++            } else {
++                edges.opaque(2, index, y, x)
++            }
++            && if z < 15 {
++                solid(x, y, z + 1)
++            } else {
++                edges.opaque(3, index, y, x)
++            }
      }
  
-     /// Section `index`, starting at block height `base_y`, with its buried blocks replaced, or
-@@ -219,7 +178,7 @@ impl ChunkFilter {
+-    /// Section `index`, starting at block height `base_y`, with its buried blocks replaced, or
+-    /// `None` when nothing in it changes. `shown` is what would be sent otherwise, `sections` the
+-    /// real blocks. Each replaced position, local to the section, goes to `hidden`.
++    /// Section `index` of the chunk at `chunk`, starting at block height `base_y`, with its
++    /// buried blocks changed, or `None` when nothing in it changes. `shown` is what would be sent
++    /// otherwise, `sections` the real blocks. Each changed position, local to the section, goes to
++    /// `hidden`.
++    #[allow(clippy::too_many_arguments)]
+     pub fn filter_section(
+         &self,
++        chunk: Vector2<i32>,
+         sections: &[BlockPalette],
+         shown: &BlockPalette,
+         index: usize,
+@@ -219,20 +261,25 @@ impl ChunkFilter {
          edges: &Edges,
          mut hidden: impl FnMut(usize, usize, usize),
      ) -> Option<BlockPalette> {
 -        if !shown.contains_matching(|state| self.targets.contains_key(&state)) {
-+        if !shown.contains_matching(|state| self.hidden.contains(&state)) {
++        if base_y >= self.max_y
++            || !shown.contains_matching(|state| self.obfuscated.contains(&state))
++        {
              return None;
          }
          let mut filtered: Option<BlockPalette> = None;
-@@ -284,16 +243,13 @@ mod tests {
+         for y in 0..16 {
+             for z in 0..16 {
+                 for x in 0..16 {
+-                    let state = shown.get(x, y, z);
+-                    if let Some(replacement) = self.target(state, base_y + y as i32)
+-                        && buried(sections, index, (x, y, z), edges)
++                    let height = base_y + y as i32;
++                    if self.may_hide(shown.get(x, y, z), height)
++                        && self.buried(sections, index, (x, y, z), edges)
+                     {
+-                        filtered
+-                            .get_or_insert_with(|| shown.clone())
+-                            .set(x, y, z, replacement);
++                        filtered.get_or_insert_with(|| shown.clone()).set(
++                            x,
++                            y,
++                            z,
++                            self.disguise(chunk, x, height, z),
++                        );
+                         hidden(x, y, z);
+                     }
+                 }
+@@ -241,9 +288,22 @@ impl ChunkFilter {
+         filtered
+     }
+ 
+-    /// Adds to `changes` the hidden blocks next to one that stopped being a full opaque cube, so
+-    /// that clients learn what is really there. `real` answers the state at a position, `shown`
+-    /// what clients are told for it.
++    /// The positions no more than `update_radius` steps away from `pos`, itself included.
++    pub fn around(&self, pos: BlockPos) -> impl Iterator<Item = BlockPos> {
++        let radius = self.update_radius;
++        (-radius..=radius).flat_map(move |dx| {
++            let left = radius - dx.abs();
++            (-left..=left).flat_map(move |dy| {
++                let left = left - dy.abs();
++                (-left..=left)
++                    .map(move |dz| BlockPos::new(pos.0.x + dx, pos.0.y + dy, pos.0.z + dz))
++            })
++        })
++    }
++
++    /// Adds to `changes` the hidden blocks near one that stopped covering its neighbours, so that
++    /// clients learn what is really there. `real` answers the state at a position, `shown` what
++    /// clients are told for it.
+     pub fn reveal(
+         &self,
+         changes: &mut Vec<(BlockPos, BlockStateId)>,
+@@ -253,24 +313,15 @@ impl ChunkFilter {
+         let mut seen: HashSet<BlockPos> = changes.iter().map(|(pos, _)| *pos).collect();
+         let mut uncovered = Vec::new();
+         for (pos, state) in changes.iter() {
+-            if state.is_solid_render() {
++            if self.covers(*state) {
+                 continue;
+             }
+-            let (x, y, z) = (pos.0.x, pos.0.y, pos.0.z);
+-            for (dx, dy, dz) in [
+-                (-1, 0, 0),
+-                (1, 0, 0),
+-                (0, -1, 0),
+-                (0, 1, 0),
+-                (0, 0, -1),
+-                (0, 0, 1),
+-            ] {
+-                let next = BlockPos::new(x + dx, y + dy, z + dz);
++            for next in self.around(*pos) {
+                 if !seen.insert(next) {
+                     continue;
+                 }
+                 let state = real(&next);
+-                if self.target(state, next.0.y).is_some() {
++                if self.may_hide(state, next.0.y) {
+                     uncovered.push((next, shown(&next, state)));
+                 }
+             }
+@@ -284,16 +335,18 @@ mod tests {
      use super::*;
      use pumpkin_data::Block;
  
@@ -408,15 +755,90 @@ index df6e8ebc0..6e21277a0 100644
 -            .iter(),
 -        )
 +    fn filter() -> Arc<ChunkFilter> {
-+        let config = AntiXrayConfig {
++        with(|_| {})
++    }
++
++    fn with(change: impl FnOnce(&mut AntiXrayConfig)) -> Arc<ChunkFilter> {
++        let mut config = AntiXrayConfig {
 +            enabled: true,
 +            max_block_height: 32,
 +            ..AntiXrayConfig::default()
 +        };
++        change(&mut config);
 +        ChunkFilter::from_config(&config, &Dimension::OVERWORLD, &["world"]).unwrap()
      }
  
      fn stone() -> BlockPalette {
+@@ -303,6 +356,7 @@ mod tests {
+     fn hidden_in(sections: &[BlockPalette], index: usize) -> Vec<(usize, usize, usize)> {
+         let mut hidden = Vec::new();
+         let _ = filter().filter_section(
++            Vector2::new(0, 0),
+             sections,
+             &sections[index],
+             index,
+@@ -346,4 +400,61 @@ mod tests {
+         );
+         assert_eq!(changes[1..], [(BlockPos::new(2, 1, 1), ore)]);
+     }
++
++    fn sent(filter: &ChunkFilter, sections: &[BlockPalette]) -> BlockPalette {
++        let chunk = Vector2::new(0, 0);
++        filter
++            .filter_section(
++                chunk,
++                sections,
++                &sections[0],
++                0,
++                0,
++                &Edges::default(),
++                |_, _, _| {},
++            )
++            .unwrap()
++    }
++
++    #[test]
++    fn engine_modes_2_and_3_hide_rock_among_fake_ores() {
++        for mode in [2, 3] {
++            let filter = with(|config| {
++                config.engine_mode = mode;
++                config.hidden_blocks = vec!["diamond_ore".into(), "gold_ore".into()];
++            });
++            let shown = sent(&filter, &[stone(), stone()]);
++            let ores = [&Block::DIAMOND_ORE, &Block::GOLD_ORE].map(|block| block.default_state.id);
++            let mut layer = HashSet::new();
++            for z in 1..15 {
++                for x in 1..15 {
++                    let state = shown.get(x, 5, z);
++                    assert!(ores.contains(&state));
++                    layer.insert(state);
++                }
++            }
++            assert_eq!(layer.len(), if mode == 2 { 2 } else { 1 });
++        }
++    }
++
++    #[test]
++    fn lava_buries_only_when_asked_to() {
++        let mut sections = [stone(), stone()];
++        sections[0].set(5, 5, 5, Block::DIAMOND_ORE.default_state.id);
++        sections[0].set(5, 6, 5, Block::LAVA.default_state.id);
++        assert!(hidden_in(&sections, 0).is_empty());
++        let obscuring = with(|config| config.lava_obscures = true);
++        assert_eq!(
++            sent(&obscuring, &sections).get(5, 5, 5),
++            Block::STONE.default_state.id
++        );
++    }
++
++    #[test]
++    fn the_update_radius_counts_steps() {
++        for (radius, blocks) in [(0, 1), (1, 7), (2, 25), (9, 25)] {
++            let filter = with(|config| config.update_radius = radius);
++            assert_eq!(filter.around(BlockPos::new(0, 0, 0)).count(), blocks);
++        }
++    }
+ }
 diff --git a/crates/pumpkin-core/src/command/commands/fillbiome.rs b/crates/pumpkin-core/src/command/commands/fillbiome.rs
 index b1990aaa9..834f9430c 100644
 --- a/crates/pumpkin-core/src/command/commands/fillbiome.rs
@@ -431,18 +853,85 @@ index b1990aaa9..834f9430c 100644
                  world.broadcast_to_chunk_except(chunk_pos, &[], &packet);
              }
          }
+diff --git a/crates/pumpkin-core/src/command/commands/mod.rs b/crates/pumpkin-core/src/command/commands/mod.rs
+index ce312f7a9..e6dfdd3de 100644
+--- a/crates/pumpkin-core/src/command/commands/mod.rs
++++ b/crates/pumpkin-core/src/command/commands/mod.rs
+@@ -303,6 +303,13 @@ fn resolve_permission_node(
+ }
+ 
+ fn register_permissions(registry: &PermissionRegistry) {
++    registry
++        .register_permission(Permission::new(
++            crate::chunk_filter::BYPASS_PERMISSION,
++            "Shows the real blocks where anti X-ray has use_permission on",
++            PermissionDefault::Op(PermissionLvl::Two),
++        ))
++        .unwrap_or_else(|e| tracing::warn!("{e}"));
+     // Register our entity selector permission as well.
+     registry
+         .register_permission(Permission::new(
 diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
-index 6c0f00678..130e4dd08 100644
+index 6c0f00678..84f6e72ec 100644
 --- a/crates/pumpkin-core/src/entity/player.rs
 +++ b/crates/pumpkin-core/src/entity/player.rs
-@@ -1729,6 +1729,7 @@ impl Player {
-                     let Some(client) = receiver.client.java() else {
-                         return;
-                     };
-+                    batch.filter = chunk_world.chunk_filter.clone();
-                     let outcome = commit.build_and_queue(
-                         &batch,
+@@ -1692,8 +1692,13 @@ impl Player {
+         for chunk in &batch.chunks {
+             world.refresh_block_entities(&chunk.chunk);
+         }
++        batch.filter = player.chunk_filter(&server, world);
++        // Who sees the real blocks neither gets nor leaves packets in the shared cache.
++        let own_cache = (batch.filter.is_none() && world.chunk_filter.is_some())
++            .then(dashmap::DashMap::default);
+         let limit = server.advanced_config.networking.java.max_chunk_builds;
+-        let permit = batch.limit_builds(&world.encoded_chunk_cache, limit.max(1), recipient);
++        let cache = own_cache.as_ref().unwrap_or(&world.encoded_chunk_cache);
++        let permit = batch.limit_builds(cache, limit.max(1), recipient);
+         let cancelled = if server.plugin_manager.has_handlers::<ChunkSend>() {
+             ChunkSend::retain_blocking(&server, world, &mut batch.chunks)
+         } else {
+@@ -1734,7 +1739,9 @@ impl Player {
                          slot,
+                         client,
+                         &receiver.chunk_sender,
+-                        &chunk_world.encoded_chunk_cache,
++                        own_cache
++                            .as_ref()
++                            .unwrap_or(&chunk_world.encoded_chunk_cache),
+                     );
+                     let _ = done.send(outcome);
+                 }));
+@@ -4448,6 +4455,30 @@ impl Player {
+     }
+ 
+     /// Resends the block at `position`, unless an event moved the player out of `world`.
++    /// The anti X-ray of `world` as it applies to this player.
++    pub(crate) fn chunk_filter(
++        self: &Arc<Self>,
++        server: &Server,
++        world: &World,
++    ) -> Option<Arc<crate::chunk_filter::ChunkFilter>> {
++        world.chunk_filter.clone().filter(|filter| {
++            !(filter.use_permission
++                && self.has_permission(server, crate::chunk_filter::BYPASS_PERMISSION))
++        })
++    }
++
++    /// Sends the hidden blocks around one the player hits.
++    pub(crate) fn reveal_around(&self, world: &Arc<World>, position: BlockPos) {
++        let Some(filter) = &world.chunk_filter else {
++            return;
++        };
++        for pos in filter.around(position) {
++            if filter.may_hide(world.get_block_state_id(&pos), pos.0.y) {
++                self.sync_block_state(world, pos);
++            }
++        }
++    }
++
+     pub(crate) fn sync_block_state(&self, world: &Arc<World>, position: BlockPos) {
+         if !Arc::ptr_eq(&self.world(), world) {
+             return;
 diff --git a/crates/pumpkin-core/src/net/chunk_sender.rs b/crates/pumpkin-core/src/net/chunk_sender.rs
 index cf241b8c3..2d2c62c98 100644
 --- a/crates/pumpkin-core/src/net/chunk_sender.rs
@@ -554,18 +1043,20 @@ index cf241b8c3..2d2c62c98 100644
      }
  }
 diff --git a/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs b/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs
-index 5d988c42c..21e3b141b 100644
+index 5d988c42c..f55110049 100644
 --- a/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs
 +++ b/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs
-@@ -3,6 +3,7 @@
+@@ -2,7 +2,9 @@
+ 
  use super::light;
  use super::util::write_compound_nbt;
++use pumpkin_util::math::vector2::Vector2;
  use crate::chunk_filter::{ChunkFilter, Edges, LoadedChunks};
 +use std::sync::Arc;
  use pumpkin_data::block_properties::{TrialSpawnerLikeProperties, TrialSpawnerState};
  use pumpkin_data::packet::clientbound::play::LEVEL_CHUNK_WITH_LIGHT;
  use pumpkin_nbt::compound::NbtCompound;
-@@ -37,6 +38,8 @@ pub struct CChunkData<'a> {
+@@ -37,6 +39,8 @@ pub struct CChunkData<'a> {
      pub has_skylight: bool,
      /// Where the chunk filter looks across chunk borders.
      pub loaded_chunks: Option<&'a LoadedChunks>,
@@ -574,7 +1065,7 @@ index 5d988c42c..21e3b141b 100644
  }
  
  impl MultiVersionJavaPacket for CChunkData<'_> {
-@@ -57,9 +60,16 @@ impl<'a> CChunkData<'a> {
+@@ -57,9 +61,16 @@ impl<'a> CChunkData<'a> {
              biomes,
              has_skylight,
              loaded_chunks: None,
@@ -591,16 +1082,17 @@ index 5d988c42c..21e3b141b 100644
      #[must_use]
      pub const fn with_loaded_chunks(mut self, loaded_chunks: &'a LoadedChunks) -> Self {
          self.loaded_chunks = Some(loaded_chunks);
-@@ -97,7 +107,7 @@ impl ClientPacket for CChunkData<'_> {
+@@ -97,15 +108,14 @@ impl ClientPacket for CChunkData<'_> {
              }
          }
  
 -        let filter = crate::chunk_filter::active();
 +        let filter = self.filter.as_ref();
          let edges = filter
-             .as_ref()
-             .map(|_| Edges::around(chunk, self.loaded_chunks))
-@@ -105,7 +115,7 @@ impl ClientPacket for CChunkData<'_> {
+-            .as_ref()
+-            .map(|_| Edges::around(chunk, self.loaded_chunks))
++            .map(|filter| Edges::around(chunk, self.loaded_chunks, filter))
+             .unwrap_or_default();
  
          // Snapshot NBT separately so the section and pending-entity locks never overlap.
          let mut entities_buf = Vec::new();
@@ -609,20 +1101,79 @@ index 5d988c42c..21e3b141b 100644
          let trials = self.write_block_entities(&mut entities_buf, *version, &hidden)?;
          let mut sections_buf = SECTION_SCRATCH.take();
          sections_buf.clear();
+@@ -119,6 +129,7 @@ impl ClientPacket for CChunkData<'_> {
+                 let block_palette = hooked.as_ref().unwrap_or(block_palette);
+                 let filtered = filter.as_ref().and_then(|filter| {
+                     filter.filter_section(
++                        Vector2::new(chunk.x, chunk.z),
+                         &block_sections,
+                         block_palette,
+                         section_index,
+@@ -202,13 +213,22 @@ impl CChunkData<'_> {
+             {
+                 continue;
+             }
+-            let _ = filter.filter_section(&sections, section, index, base_y, edges, |x, y, z| {
+-                hidden.insert(BlockPos::new(
+-                    chunk.x * 16 + x as i32,
+-                    base_y + y as i32,
+-                    chunk.z * 16 + z as i32,
+-                ));
+-            });
++            let column = Vector2::new(chunk.x, chunk.z);
++            let _ = filter.filter_section(
++                column,
++                &sections,
++                section,
++                index,
++                base_y,
++                edges,
++                |x, y, z| {
++                    hidden.insert(BlockPos::new(
++                        chunk.x * 16 + x as i32,
++                        base_y + y as i32,
++                        chunk.z * 16 + z as i32,
++                    ));
++                },
++            );
+         }
+         Ok(hidden)
+     }
 diff --git a/crates/pumpkin-core/src/net/java/mod.rs b/crates/pumpkin-core/src/net/java/mod.rs
-index c7337dd55..7a679ea29 100644
+index c7337dd55..7eea44032 100644
 --- a/crates/pumpkin-core/src/net/java/mod.rs
 +++ b/crates/pumpkin-core/src/net/java/mod.rs
-@@ -544,7 +544,8 @@ impl JavaClient {
+@@ -535,6 +535,7 @@ impl JavaClient {
+             .collect();
+ 
+         let has_skylight = world.dimension.has_skylight;
++        let filter = player.chunk_filter(&server, &world);
+         let (tx, rx) = oneshot::channel();
+         server.compute_pool.spawn(move || {
+             let mut serialized = Vec::with_capacity(valid_chunks.len());
+@@ -544,7 +545,8 @@ impl JavaClient {
                  world.refresh_block_entities(&chunk);
                  let biomes = chunk_data::section_biomes(&chunk, &world.level);
                  let packet = CChunkData::new(&chunk, &biomes, has_skylight)
 -                    .with_loaded_chunks(&world.level.loaded_chunks);
 +                    .with_loaded_chunks(&world.level.loaded_chunks)
-+                    .with_filter(world.chunk_filter.clone());
++                    .with_filter(filter.clone());
                  if let Err(err) = Self::write_packet(&packet, &mut buf) {
                      error!("Failed to write chunk data: {err:?}");
                      serialized.push((pos, None));
+diff --git a/crates/pumpkin-core/src/net/java/play/player_action.rs b/crates/pumpkin-core/src/net/java/play/player_action.rs
+index 75b669e0f..153c8a8a1 100644
+--- a/crates/pumpkin-core/src/net/java/play/player_action.rs
++++ b/crates/pumpkin-core/src/net/java/play/player_action.rs
+@@ -84,6 +84,8 @@ impl JavaClient {
+                         return;
+                     }
+ 
++                    player.reveal_around(&world, position);
++
+                     // TODO: do validation
+                     // TODO: Config
+                     if gamemode == GameMode::Creative {
 diff --git a/crates/pumpkin-core/src/plugin/api/context.rs b/crates/pumpkin-core/src/plugin/api/context.rs
 index 79e8a747f..1b7a7386e 100644
 --- a/crates/pumpkin-core/src/plugin/api/context.rs
