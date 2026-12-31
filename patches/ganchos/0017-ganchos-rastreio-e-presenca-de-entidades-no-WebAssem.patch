@@ -1,0 +1,492 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:09:08 +0000
+Subject: [PATCH 17/17] ganchos: rastreio e presenca de entidades no
+ WebAssembly
+
+- feat(wasm): a WebAssembly plugin hears when a player starts or stops seeing an entity
+- feat(wasm): a WebAssembly plugin hears when an entity enters or leaves a world
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommSQsBHSAtVzJeQqzKk
+---
+ crates/pumpkin-core/src/hooks.rs              | 51 +++++++++++++++++++
+ .../api/events/entity/entity_presence.rs      | 22 ++++++++
+ .../src/plugin/api/events/entity/mod.rs       |  2 +
+ .../src/plugin/api/events/player/mod.rs       |  2 +
+ .../api/events/player/player_track_entity.rs  | 28 ++++++++++
+ crates/pumpkin-plugin-api/src/events/kinds.rs |  2 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      | 29 ++++++++++-
+ crates/pumpkin-wasm-host/src/context.rs       |  4 ++
+ .../pumpkin-wasm-host/src/events/cleanup.rs   | 14 +++++
+ crates/pumpkin-wasm-host/src/events/entity.rs | 31 +++++++++++
+ crates/pumpkin-wasm-host/src/events/mod.rs    | 20 ++++++++
+ crates/pumpkin-wasm-host/src/events/player.rs | 31 +++++++++++
+ 12 files changed, 235 insertions(+), 1 deletion(-)
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/entity/entity_presence.rs
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/player/player_track_entity.rs
+
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index 269b60aac..b7ae83577 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -271,6 +271,17 @@ fn queue_event<E: crate::plugin::Payload + 'static>(server: &Arc<crate::server::
+     });
+ }
+ 
++/// Fires `event` from the server thread, so that notices arrive in the order they were given.
++/// Whoever gives them may hold locks, which the handlers must be free to take.
++fn tell_on_server_thread<E: crate::plugin::Payload + 'static>(
++    server: &Arc<crate::server::Server>,
++    event: E,
++) {
++    server.run_on_main(move |server| {
++        server.plugin_manager.fire_blocking(server, event);
++    });
++}
++
+ /// `player` as the `Arc` the world holds, with the server it plays on, when a plugin handles `E`.
+ fn player_to_tell<E: crate::plugin::Payload + 'static>(
+     player: &Player,
+@@ -334,6 +345,32 @@ pub static PRESENCE: Slot<EntityPresence> = Slot::new();
+ /// Tells the presence hook, if one is installed.
+ pub fn entity_presence(world: &World, entity: &Arc<dyn EntityBase>, present: bool) {
+     PRESENCE.with(|hook| hook(world, entity, present));
++    let Some(server) = world.server.upgrade() else {
++        return;
++    };
++    if !server
++        .plugin_manager
++        .has_handlers::<crate::plugin::entity::EntityPresenceEvent>()
++    {
++        return;
++    }
++    let Some(world) = server
++        .worlds
++        .load()
++        .iter()
++        .find(|found| std::ptr::eq(Arc::as_ptr(found), world))
++        .cloned()
++    else {
++        return;
++    };
++    tell_on_server_thread(
++        &server,
++        crate::plugin::entity::EntityPresenceEvent {
++            world,
++            entity: entity.clone(),
++            present,
++        },
++    );
+ }
+ 
+ /// What changed about the chunks a player's client holds.
+@@ -412,6 +449,20 @@ pub fn may_make(making: &Making<'_>) -> bool {
+ /// Tells the track hook, if one is installed, that `player` started or stopped seeing `entity`.
+ pub fn entity_tracked(player: &Arc<Player>, entity: &Arc<dyn EntityBase>, started: bool) {
+     TRACK.with(|hook| hook(player, entity, started));
++    if let Some(server) = player.world().server.upgrade()
++        && server
++            .plugin_manager
++            .has_handlers::<crate::plugin::player::PlayerTrackEntityEvent>()
++    {
++        tell_on_server_thread(
++            &server,
++            crate::plugin::player::PlayerTrackEntityEvent {
++                player: player.clone(),
++                entity: entity.clone(),
++                started,
++            },
++        );
++    }
+ }
+ 
+ #[must_use]
+diff --git a/crates/pumpkin-core/src/plugin/api/events/entity/entity_presence.rs b/crates/pumpkin-core/src/plugin/api/events/entity/entity_presence.rs
+new file mode 100644
+index 000000000..38637bd85
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/entity/entity_presence.rs
+@@ -0,0 +1,22 @@
++use pumpkin_macros::Event;
++use std::sync::Arc;
++
++use crate::entity::EntityBase;
++use crate::world::World;
++
++/// An entity that is not a player entered or left the entity list of a world: spawned, brought by
++/// a generated or saved chunk or from another world, and removed, unloaded or sent away.
++///
++/// Fired from the server thread after the change, in the order the changes happened. It is only a
++/// notice.
++#[derive(Event, Clone)]
++pub struct EntityPresenceEvent {
++    /// The world the entity entered or left.
++    pub world: Arc<World>,
++
++    /// The entity.
++    pub entity: Arc<dyn EntityBase>,
++
++    /// `true` when it entered, `false` when it left.
++    pub present: bool,
++}
+diff --git a/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs b/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs
+index 7e51af95c..5c044cf41 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs
+@@ -33,6 +33,7 @@ pub mod entity_portal_enter;
+ pub mod entity_portal_exit;
+ pub mod entity_pose_change;
+ pub mod entity_potion_effect;
++pub mod entity_presence;
+ pub mod entity_regain_health;
+ pub mod entity_remove;
+ pub mod entity_pre_death;
+@@ -112,6 +113,7 @@ pub use entity_portal_enter::*;
+ pub use entity_portal_exit::*;
+ pub use entity_pose_change::*;
+ pub use entity_potion_effect::*;
++pub use entity_presence::*;
+ pub use entity_regain_health::*;
+ pub use entity_remove::*;
+ pub use entity_pre_death::*;
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+index 628d4d0b7..2272f06e1 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+@@ -72,6 +72,7 @@ pub mod player_swap_hands;
+ pub mod player_take_lectern_book;
+ pub mod player_teleport;
+ pub mod player_toggle_flight_event;
++pub mod player_track_entity;
+ pub mod player_toggle_sneak_event;
+ pub mod player_toggle_sprint_event;
+ pub mod player_transfer;
+@@ -153,6 +154,7 @@ pub use player_swap_hands::*;
+ pub use player_take_lectern_book::*;
+ pub use player_teleport::*;
+ pub use player_toggle_flight_event::*;
++pub use player_track_entity::*;
+ pub use player_toggle_sneak_event::*;
+ pub use player_toggle_sprint_event::*;
+ pub use player_transfer::*;
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/player_track_entity.rs b/crates/pumpkin-core/src/plugin/api/events/player/player_track_entity.rs
+new file mode 100644
+index 000000000..49f629aa6
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/player/player_track_entity.rs
+@@ -0,0 +1,28 @@
++use pumpkin_macros::Event;
++use std::sync::Arc;
++
++use super::PlayerEvent;
++use crate::entity::EntityBase;
++use crate::entity::player::Player;
++
++/// A player's client started or stopped being sent an entity, other players included.
++///
++/// Fired from the server thread after the change, in the order the changes happened. It is only a
++/// notice.
++#[derive(Event, Clone)]
++pub struct PlayerTrackEntityEvent {
++    /// The player who sees the entity.
++    pub player: Arc<Player>,
++
++    /// The entity that is seen.
++    pub entity: Arc<dyn EntityBase>,
++
++    /// `true` when the player started seeing it, `false` when they stopped.
++    pub started: bool,
++}
++
++impl PlayerEvent for PlayerTrackEntityEvent {
++    fn get_player(&self) -> &Arc<Player> {
++        &self.player
++    }
++}
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index d73ee7e0a..a71cd37d4 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -233,6 +233,7 @@ event_kinds! {
+         PlayerPreLoginEvent => PlayerPreLogin, get_player_pre_login, set_player_pre_login;
+         PlayerRiptideEvent => PlayerRiptide, get_player_riptide, set_player_riptide;
+         PlayerShearEntityEvent => PlayerShearEntity, get_player_shear_entity, set_player_shear_entity;
++        PlayerTrackEntityEvent => PlayerTrackEntity, get_player_track_entity, set_player_track_entity;
+         PlayerChunkWatchEvent => PlayerChunkWatch, get_player_chunk_watch, set_player_chunk_watch;
+         PlayerShowEntityEvent => PlayerShowEntity, get_player_show_entity, set_player_show_entity;
+         PlayerSpawnChangeEvent => PlayerSpawnChange, get_player_spawn_change, set_player_spawn_change;
+@@ -262,6 +263,7 @@ event_kinds! {
+         InventoryMoveItemEvent => InventoryMoveItem, get_inventory_move_item, set_inventory_move_item;
+         EntityDamageByBlockEvent => EntityDamageByBlock, get_entity_damage_by_block, set_entity_damage_by_block;
+         EntityDamageByEntityEvent => EntityDamageByEntity, get_entity_damage_by_entity, set_entity_damage_by_entity;
++        EntityPresenceEvent => EntityPresence, get_entity_presence, set_entity_presence;
+     }
+     by_ref {
+         JavaConnectionPacketReceivedEvent => JavaConnectionPacketReceived, get_java_connection_packet_received, set_java_connection_packet_received;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index 24a944348..e4e7cd852 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -7,7 +7,7 @@ interface event {
+     use screens.{screen};
+     use player.{player, java-minecraft-version, bedrock-minecraft-version};
+     use text.{text-component};
+-    use %world.{%world, block-direction};
++    use %world.{%world, block-direction, entity};
+     use java-packets.{serverbound-packet as java-serverbound-packet, clientbound-packet as java-clientbound-packet};
+     use bedrock-packets.{serverbound-packet as bedrock-serverbound-packet, clientbound-packet as bedrock-clientbound-packet};
+     use uuid.{uuid};
+@@ -988,6 +988,16 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// An entity that is not a player entered or left the entity list of a world: spawned, brought
++    /// by a generated or saved chunk or from another world, and removed, unloaded or sent away.
++    /// Delivered after the change, in the order the changes happened. It is only a notice.
++    record entity-presence-event {
++        target-world: %world,
++        entity: entity,
++        /// True when it entered, false when it left.
++        present: bool
++    }
++
+     record entity-remove-event {
+         entity-id: s32,
+         cause: string,
+@@ -1312,6 +1322,15 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// A player's client started or stopped being sent an entity, other players included.
++    /// Delivered after the change, in the order the changes happened. It is only a notice.
++    record player-track-entity-event {
++        player: player,
++        entity: entity,
++        /// True when the player started seeing it, false when they stopped.
++        started: bool
++    }
++
+     record player-show-entity-event {
+         player: player,
+         entity-id: s32,
+@@ -2339,6 +2358,7 @@ interface event {
+         entity-portal-enter,
+         entity-portal-exit,
+         entity-remove,
++        entity-presence,
+         entity-target-block,
+         entity-unleash,
+         exp-bottle,
+@@ -2378,6 +2398,7 @@ interface event {
+         player-shear-entity,
+         player-show-entity,
+         player-chunk-watch,
++        player-track-entity,
+         player-spawn-change,
+         player-statistic-increment,
+         player-swap-hands,
+@@ -3086,6 +3107,9 @@ interface event {
+         get-entity-portal-exit: func() -> result<entity-portal-exit-event>;
+         set-entity-portal-exit: func(data: entity-portal-exit-event) -> result;
+ 
++        get-entity-presence: func() -> result<entity-presence-event>;
++        set-entity-presence: func(data: entity-presence-event) -> result;
++
+         get-entity-remove: func() -> result<entity-remove-event>;
+         set-entity-remove: func(data: entity-remove-event) -> result;
+ 
+@@ -3200,6 +3224,9 @@ interface event {
+         get-player-shear-entity: func() -> result<player-shear-entity-event>;
+         set-player-shear-entity: func(data: player-shear-entity-event) -> result;
+ 
++        get-player-track-entity: func() -> result<player-track-entity-event>;
++        set-player-track-entity: func(data: player-track-entity-event) -> result;
++
+         get-player-chunk-watch: func() -> result<player-chunk-watch-event>;
+         set-player-chunk-watch: func(data: player-chunk-watch-event) -> result;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index d981209d2..8e24b003b 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -110,6 +110,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+             entity_pose_change::EntityPoseChangeEvent,
+             entity_potion_effect::EntityPotionEffectEvent,
+             entity_regain_health::EntityRegainHealthEvent,
++            entity_presence::EntityPresenceEvent,
+             entity_remove::EntityRemoveEvent,
+             entity_resurrect::EntityResurrectEvent,
+             entity_shoot_bow::EntityShootBowEvent,
+@@ -236,6 +237,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+             player_riptide::PlayerRiptideEvent,
+             player_shear_entity::PlayerShearEntityEvent,
+             player_chunk_watch::PlayerChunkWatchEvent,
++            player_track_entity::PlayerTrackEntityEvent,
+             player_show_entity::PlayerShowEntityEvent,
+             player_spawn_change::PlayerSpawnChangeEvent,
+             player_spawn_location::PlayerSpawnLocationEvent,
+@@ -403,6 +405,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         EventType::EntityPoseChange => EntityPoseChangeEvent::get_name_static(),
+         EventType::EntityPotionEffect => EntityPotionEffectEvent::get_name_static(),
+         EventType::EntityRegainHealth => EntityRegainHealthEvent::get_name_static(),
++        EventType::EntityPresence => EntityPresenceEvent::get_name_static(),
+         EventType::EntityRemove => EntityRemoveEvent::get_name_static(),
+         EventType::EntityResurrect => EntityResurrectEvent::get_name_static(),
+         EventType::EntityShootBow => EntityShootBowEvent::get_name_static(),
+@@ -542,6 +545,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         EventType::PlayerRespawn => PlayerRespawnEvent::get_name_static(),
+         EventType::PlayerRiptide => PlayerRiptideEvent::get_name_static(),
+         EventType::PlayerShearEntity => PlayerShearEntityEvent::get_name_static(),
++        EventType::PlayerTrackEntity => PlayerTrackEntityEvent::get_name_static(),
+         EventType::PlayerChunkWatch => PlayerChunkWatchEvent::get_name_static(),
+         EventType::PlayerShowEntity => PlayerShowEntityEvent::get_name_static(),
+         EventType::PlayerSpawnChange => PlayerSpawnChangeEvent::get_name_static(),
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index ab819b00c..666d8b2fe 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -1293,6 +1293,13 @@ impl CleanupEvent for wit_event::EntityPortalExitEvent {
+     fn cleanup_event(&self, _state: &mut PluginHostState) {}
+ }
+ 
++impl CleanupEvent for wit_event::EntityPresenceEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_world(state, &self.target_world);
++        cleanup_entity(state, &self.entity);
++    }
++}
++
+ impl CleanupEvent for wit_event::EntityRemoveEvent {
+     fn cleanup_event(&self, _state: &mut PluginHostState) {}
+ }
+@@ -1504,6 +1511,13 @@ impl CleanupEvent for wit_event::PlayerShearEntityEvent {
+     }
+ }
+ 
++impl CleanupEvent for wit_event::PlayerTrackEntityEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_player(state, &self.player);
++        cleanup_entity(state, &self.entity);
++    }
++}
++
+ impl CleanupEvent for wit_event::PlayerChunkWatchEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_player(state, &self.player);
+diff --git a/crates/pumpkin-wasm-host/src/events/entity.rs b/crates/pumpkin-wasm-host/src/events/entity.rs
+index 7b2b35516..bff69a0f2 100644
+--- a/crates/pumpkin-wasm-host/src/events/entity.rs
++++ b/crates/pumpkin-wasm-host/src/events/entity.rs
+@@ -2251,3 +2251,34 @@ impl ToFromWasmEvent for VillagerReputationChangeEvent {
+         }
+     }
+ }
++
++impl ToFromWasmEvent for pumpkin_core::plugin::events::entity::EntityPresenceEvent {
++    type Wit = crate::pumpkin::plugin::event::EntityPresenceEvent;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let target_world = state
++            .add(self.world.clone())
++            .expect("failed to add world resource");
++        let entity = state
++            .add(self.entity.clone())
++            .expect("failed to add entity resource");
++        Self::Wit {
++            target_world,
++            entity,
++            present: self.present,
++        }
++    }
++
++    // Only a notice: what the plugin writes back is dropped.
++    fn apply_wasm_event(&mut self, data: Self::Wit, state: &mut PluginHostState) {
++        data.cleanup_event(state);
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            world: consume_world(state, &data.target_world),
++            entity: crate::events::consume_entity(state, &data.entity),
++            present: data.present,
++        }
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index 1f5cd881b..990abf256 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -1500,6 +1500,16 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_player_shear_entity,
+         set_player_shear_entity
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::player::PlayerTrackEntityEvent,
++        get_player_track_entity,
++        set_player_track_entity
++    );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::entity::EntityPresenceEvent,
++        get_entity_presence,
++        set_entity_presence
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::player::PlayerChunkWatchEvent,
+         get_player_chunk_watch,
+@@ -1785,6 +1795,16 @@ pub(super) fn consume_player(
+         .expect("invalid player resource handle")
+ }
+ 
++pub(super) fn consume_entity(
++    state: &mut PluginHostState,
++    entity: &Resource<pumpkin::plugin::world::Entity>,
++) -> Arc<dyn pumpkin_core::entity::EntityBase> {
++    state
++        .resource_table
++        .delete::<Arc<dyn pumpkin_core::entity::EntityBase>>(Resource::new_own(entity.rep()))
++        .expect("invalid entity resource handle")
++}
++
+ pub(super) fn consume_text_component(
+     state: &mut PluginHostState,
+     text_component: &Resource<pumpkin::plugin::text::TextComponent>,
+diff --git a/crates/pumpkin-wasm-host/src/events/player.rs b/crates/pumpkin-wasm-host/src/events/player.rs
+index 83637f921..0cf0c5fb6 100644
+--- a/crates/pumpkin-wasm-host/src/events/player.rs
++++ b/crates/pumpkin-wasm-host/src/events/player.rs
+@@ -2677,3 +2677,34 @@ impl ToFromWasmEvent for PlayerUnregisterChannelEvent {
+         }
+     }
+ }
++
++impl ToFromWasmEvent for pumpkin_core::plugin::events::player::PlayerTrackEntityEvent {
++    type Wit = crate::pumpkin::plugin::event::PlayerTrackEntityEvent;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let player = state
++            .add(self.player.clone())
++            .expect("failed to add player resource");
++        let entity = state
++            .add(self.entity.clone())
++            .expect("failed to add entity resource");
++        Self::Wit {
++            player,
++            entity,
++            started: self.started,
++        }
++    }
++
++    // Only a notice: what the plugin writes back is dropped.
++    fn apply_wasm_event(&mut self, data: Self::Wit, state: &mut PluginHostState) {
++        data.cleanup_event(state);
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            player: consume_player(state, &data.player),
++            entity: crate::events::consume_entity(state, &data.entity),
++            started: data.started,
++        }
++    }
++}

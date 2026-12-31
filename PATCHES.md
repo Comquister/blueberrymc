@@ -68,6 +68,13 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: rastreio e presenca de entidades no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hears when a player starts or stops seeing an entity
+- feat(wasm): a WebAssembly plugin hears when an entity enters or leaves a world
+
+Claude-Session: https://claude.ai/code/session_01DXommSQsBHSAtVzJeQqzKk
+
 ## desempenho
 
 ### desempenho: chunks e mundo
