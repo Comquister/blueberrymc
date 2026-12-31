@@ -15,7 +15,7 @@ Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
  crates/pumpkin-config/src/anti_xray.rs        |  66 +++
  crates/pumpkin-config/src/blueberry.rs        | 165 +++++++
  crates/pumpkin-config/src/lib.rs              |   3 +
- crates/pumpkin-core/src/chunk_filter.rs       | 456 +++++++++++-------
+ crates/pumpkin-core/src/chunk_filter.rs       | 453 +++++++++++-------
  .../src/command/commands/fillbiome.rs         |   3 +-
  .../pumpkin-core/src/command/commands/mod.rs  |   7 +
  crates/pumpkin-core/src/entity/player.rs      |  35 +-
@@ -30,7 +30,7 @@ Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
  crates/pumpkin-plugin-wit/v0.2/context.wit    |  19 -
  crates/pumpkin-wasm-host/src/context.rs       |  28 --
  crates/pumpkin/src/main.rs                    |   7 +-
- 21 files changed, 655 insertions(+), 259 deletions(-)
+ 21 files changed, 652 insertions(+), 259 deletions(-)
  create mode 100644 crates/pumpkin-config/src/anti_xray.rs
  create mode 100644 crates/pumpkin-config/src/blueberry.rs
 
@@ -374,7 +374,7 @@ index 0bb78369c..618c7caee 100644
  pub mod telemetry;
  /// Update checker configuration options.
 diff --git a/crates/pumpkin-core/src/chunk_filter.rs b/crates/pumpkin-core/src/chunk_filter.rs
-index df6e8ebc0..9d745ca71 100644
+index df6e8ebc0..2955940ac 100644
 --- a/crates/pumpkin-core/src/chunk_filter.rs
 +++ b/crates/pumpkin-core/src/chunk_filter.rs
 @@ -1,97 +1,48 @@
@@ -522,7 +522,7 @@ index df6e8ebc0..9d745ca71 100644
                      }
                  }
              }
-@@ -139,79 +90,171 @@ impl Edges {
+@@ -139,79 +90,168 @@ impl Edges {
      }
  }
  
@@ -577,10 +577,7 @@ index df6e8ebc0..9d745ca71 100644
 +impl ChunkFilter {
 +    /// The filter of a world of `dimension` with these settings, `None` where anti X-ray is off.
 +    #[must_use]
-+    pub fn from_config(
-+        config: &AntiXrayConfig,
-+        dimension: &Dimension,
-+    ) -> Option<Arc<Self>> {
++    pub fn from_config(config: &AntiXrayConfig, dimension: &Dimension) -> Option<Arc<Self>> {
 +        if !config.enabled {
 +            return None;
          }
@@ -754,7 +751,7 @@ index df6e8ebc0..9d745ca71 100644
          sections: &[BlockPalette],
          shown: &BlockPalette,
          index: usize,
-@@ -219,20 +262,25 @@ impl ChunkFilter {
+@@ -219,20 +259,25 @@ impl ChunkFilter {
          edges: &Edges,
          mut hidden: impl FnMut(usize, usize, usize),
      ) -> Option<BlockPalette> {
@@ -787,7 +784,7 @@ index df6e8ebc0..9d745ca71 100644
                          hidden(x, y, z);
                      }
                  }
-@@ -241,9 +289,22 @@ impl ChunkFilter {
+@@ -241,9 +286,22 @@ impl ChunkFilter {
          filtered
      }
  
@@ -813,7 +810,7 @@ index df6e8ebc0..9d745ca71 100644
      pub fn reveal(
          &self,
          changes: &mut Vec<(BlockPos, BlockStateId)>,
-@@ -253,24 +314,15 @@ impl ChunkFilter {
+@@ -253,24 +311,15 @@ impl ChunkFilter {
          let mut seen: HashSet<BlockPos> = changes.iter().map(|(pos, _)| *pos).collect();
          let mut uncovered = Vec::new();
          for (pos, state) in changes.iter() {
@@ -841,7 +838,7 @@ index df6e8ebc0..9d745ca71 100644
                      uncovered.push((next, shown(&next, state)));
                  }
              }
-@@ -284,16 +336,18 @@ mod tests {
+@@ -284,16 +333,18 @@ mod tests {
      use super::*;
      use pumpkin_data::Block;
  
@@ -870,7 +867,7 @@ index df6e8ebc0..9d745ca71 100644
      }
  
      fn stone() -> BlockPalette {
-@@ -303,6 +357,7 @@ mod tests {
+@@ -303,6 +354,7 @@ mod tests {
      fn hidden_in(sections: &[BlockPalette], index: usize) -> Vec<(usize, usize, usize)> {
          let mut hidden = Vec::new();
          let _ = filter().filter_section(
@@ -878,7 +875,7 @@ index df6e8ebc0..9d745ca71 100644
              sections,
              &sections[index],
              index,
-@@ -346,4 +401,61 @@ mod tests {
+@@ -346,4 +398,61 @@ mod tests {
          );
          assert_eq!(changes[1..], [(BlockPos::new(2, 1, 1), ore)]);
      }
