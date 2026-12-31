@@ -1,0 +1,1240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:27:40 +0000
+Subject: [PATCH 17/17] ganchos: conquistas proprias no WebAssembly
+
+- feat(wasm): a WebAssembly plugin registers advancements of its own, with their tabs, icons and criteria, and removes them
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommUjxgpGpFwTjWEsAc1
+---
+ .../command/argument_types/resource_key.rs    |  11 +-
+ .../src/command/commands/advancement.rs       |  26 +-
+ .../pumpkin-core/src/data/advancement_data.rs |   8 +-
+ .../src/data/custom_advancements.rs           | 349 ++++++++++++++++++
+ crates/pumpkin-core/src/data/mod.rs           |   1 +
+ .../src/entity/player/advancement.rs          |  88 +++--
+ .../advancement/visibility_evaluator.rs       |  13 +-
+ crates/pumpkin-core/src/net/java/play/mod.rs  |   2 +-
+ .../src/net/java/play/seen_advancement.rs     |  12 +-
+ crates/pumpkin-core/src/plugin/api/context.rs |  19 +
+ crates/pumpkin-core/src/plugin/mod.rs         |   2 +
+ crates/pumpkin-core/src/plugin/unload.rs      |   2 +
+ crates/pumpkin-core/src/server/mod.rs         |  12 +
+ crates/pumpkin-data/src/advancement_data.rs   |  41 +-
+ crates/pumpkin-plugin-api/src/lib.rs          |   2 +-
+ .../pumpkin-plugin-wit/v0.2/advancement.wit   |  17 +
+ crates/pumpkin-plugin-wit/v0.2/server.wit     |  11 +-
+ crates/pumpkin-wasm-host/src/advancement.rs   |  27 +-
+ crates/pumpkin-wasm-host/src/player.rs        |  20 +-
+ crates/pumpkin-wasm-host/src/server.rs        |  62 +++-
+ 20 files changed, 659 insertions(+), 66 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/data/custom_advancements.rs
+
+diff --git a/crates/pumpkin-core/src/command/argument_types/resource_key.rs b/crates/pumpkin-core/src/command/argument_types/resource_key.rs
+index 02c5747ea..dced621e8 100644
+--- a/crates/pumpkin-core/src/command/argument_types/resource_key.rs
++++ b/crates/pumpkin-core/src/command/argument_types/resource_key.rs
+@@ -115,7 +115,16 @@ impl ResourceKeyArgument {
+             ADVANCEMENT_REGISTRY,
+             &ERROR_INVALID_ADVANCEMENT,
+         )?;
+-        Advancement::from_name(resource_key.identifier.path()).ok_or_else(|| {
++        let found = if resource_key.identifier.is_vanilla() {
++            Advancement::from_name(resource_key.identifier.path())
++        } else {
++            context
++                .server()
++                .advancement_manager
++                .custom
++                .find(&resource_key.identifier.to_string())
++        };
++        found.ok_or_else(|| {
+             ERROR_INVALID_ADVANCEMENT.create_without_context(TextComponent::text(
+                 resource_key.identifier.path().to_string(),
+             ))
+diff --git a/crates/pumpkin-core/src/command/commands/advancement.rs b/crates/pumpkin-core/src/command/commands/advancement.rs
+index fbea81d26..c2825da26 100644
+--- a/crates/pumpkin-core/src/command/commands/advancement.rs
++++ b/crates/pumpkin-core/src/command/commands/advancement.rs
+@@ -14,6 +14,7 @@ use crate::entity::EntityBase;
+ use crate::entity::player::Player;
+ use crate::entity::player::advancement::{AdvancementAward, PlayerAdvancement};
+ use pumpkin_data::advancement_data::AdvancementNode;
++use pumpkin_data::advancement_data::AdvancementTree;
+ use pumpkin_data::{ADVANCEMENT_TREE, Advancement, translation};
+ use pumpkin_util::PermissionLvl;
+ use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
+@@ -265,8 +266,11 @@ impl Mode {
+ ///
+ /// A vector of references to advancements matching the specified mode. If the target advancement
+ /// is not found in the tree, a vector containing only the target is returned.
+-fn get_advancements(target: &Advancement, mode: Mode) -> Vec<&Advancement> {
+-    let tree = &ADVANCEMENT_TREE;
++fn get_advancements(
++    tree: &AdvancementTree,
++    target: &'static Advancement,
++    mode: Mode,
++) -> Vec<&'static Advancement> {
+     let target_node = tree.get_node_from_id(&target.id);
+     target_node.map_or_else(
+         || vec![target],
+@@ -282,18 +286,22 @@ fn get_advancements(target: &Advancement, mode: Mode) -> Vec<&Advancement> {
+             }
+             advancements.push(target);
+             if mode.children() {
+-                add_children(target_node, &mut advancements);
++                add_children(tree, target_node, &mut advancements);
+             }
+             advancements
+         },
+     )
+ }
+ 
+-fn add_children(parent: &AdvancementNode, output: &mut Vec<&Advancement>) {
++fn add_children(
++    tree: &AdvancementTree,
++    parent: &AdvancementNode,
++    output: &mut Vec<&'static Advancement>,
++) {
+     for child in &parent.children {
+-        let node = &ADVANCEMENT_TREE.nodes_vector[*child];
++        let node = &tree.nodes_vector[*child];
+         output.push(node.value);
+-        add_children(node, output);
++        add_children(tree, node, output);
+     }
+ }
+ 
+@@ -543,11 +551,13 @@ impl CommandExecutor for AdvancementExecutor {
+     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+         let action = self.action;
+         let mode = self.mode;
++        let custom = context.server().advancement_manager.custom.tree();
+         perform_and_show(
+             &context.source,
+             &EntityArgumentType::get_players(context, ARG_TARGETS)?,
+             action,
+             &get_advancements(
++                custom.as_deref().unwrap_or(&ADVANCEMENT_TREE),
+                 ResourceKeyArgument::get_advancement(context, ARG_ADVANCEMENT)?,
+                 mode,
+             ),
+@@ -584,11 +594,13 @@ impl CommandExecutor for EveryAdvancementExecutor {
+     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+         let action = self.action;
+         let show_advancement = self.show_advancement;
++        let mut every = Advancement::get_advancements_list().to_vec();
++        every.extend(context.server().advancement_manager.custom.all());
+         perform(
+             &context.source,
+             &EntityArgumentType::get_players(context, ARG_TARGETS)?,
+             action,
+-            &Advancement::get_advancements_list(),
++            &every,
+             show_advancement,
+             |player| {
+                 crate::hooks::advancements_everything(player, matches!(action, Action::Grant))
+diff --git a/crates/pumpkin-core/src/data/advancement_data.rs b/crates/pumpkin-core/src/data/advancement_data.rs
+index c69c399f8..6a386150a 100644
+--- a/crates/pumpkin-core/src/data/advancement_data.rs
++++ b/crates/pumpkin-core/src/data/advancement_data.rs
+@@ -1,3 +1,4 @@
++use crate::data::custom_advancements::CustomAdvancements;
+ use crate::entity::player::Player;
+ use crate::entity::player::advancement::{AdvancementDataError, PlayerAdvancement};
+ use pumpkin_data::Advancement;
+@@ -14,6 +15,8 @@ pub struct AdvancementManager {
+     pub advancement_path: PathBuf,
+     pub enabled: bool,
+     pub save_enabled: bool,
++    /// The advancements plugins added.
++    pub custom: CustomAdvancements,
+ }
+ 
+ impl AdvancementManager {
+@@ -32,6 +35,7 @@ impl AdvancementManager {
+             advancement_path: path,
+             enabled,
+             save_enabled: enabled && save_enabled,
++            custom: CustomAdvancements::default(),
+         }
+     }
+ 
+@@ -39,7 +43,9 @@ impl AdvancementManager {
+     #[must_use]
+     #[inline]
+     pub fn get_advancements(&self) -> Vec<Identifier> {
+-        Advancement::get_identifier_list().to_vec()
++        let mut ids = Advancement::get_identifier_list().to_vec();
++        ids.extend(self.custom.ids());
++        ids
+     }
+ 
+     /// Creates and returns a new instance of `PlayerAdvancement` with the configured path.
+diff --git a/crates/pumpkin-core/src/data/custom_advancements.rs b/crates/pumpkin-core/src/data/custom_advancements.rs
+new file mode 100644
+index 000000000..fd73a1185
+--- /dev/null
++++ b/crates/pumpkin-core/src/data/custom_advancements.rs
+@@ -0,0 +1,349 @@
++//! Advancements added at run time by plugins, next to the generated vanilla ones.
++//!
++//! The rest of the server holds advancements as `&'static`, so each registration is leaked. The
++//! cost is a few hundred bytes per registration, including each time a plugin is loaded again.
++
++use indexmap::IndexMap;
++use pumpkin_data::advancement_data::{
++    AdvancementDisplay, AdvancementNode, AdvancementReward, AdvancementTree, FrameType,
++    set_custom_text,
++};
++use pumpkin_data::item::Item;
++use pumpkin_data::item_stack::ItemStack;
++use pumpkin_data::{ADVANCEMENT_TREE, Advancement};
++use pumpkin_util::identifier::Identifier;
++use pumpkin_util::text::TextComponent;
++use std::sync::{Arc, PoisonError, RwLock};
++
++/// What a plugin says about an advancement of its own. Its criteria are only met when a plugin
++/// (or `/advancement`) awards them.
++pub struct CustomAdvancement {
++    pub id: String,
++    pub parent: Option<String>,
++    /// Registry key of the item drawn as the icon.
++    pub icon: String,
++    pub title: TextComponent,
++    pub description: TextComponent,
++    pub frame: FrameType,
++    pub show_toast: bool,
++    pub hidden: bool,
++    pub announce_to_chat: bool,
++    /// Background of the tab, used by roots.
++    pub background: Option<String>,
++    pub x: f32,
++    pub y: f32,
++    pub criteria: Vec<String>,
++    /// Groups of criteria, one of each group is needed. Empty means every criterion.
++    pub requirements: Vec<Vec<String>>,
++    pub experience: i32,
++}
++
++struct Entry {
++    owner: String,
++    advancement: &'static Advancement,
++}
++
++#[derive(Default)]
++struct Registered {
++    entries: IndexMap<Identifier, Entry>,
++    /// The vanilla tree plus the entries; `None` while there are no entries.
++    tree: Option<Arc<AdvancementTree>>,
++}
++
++#[derive(Default)]
++pub struct CustomAdvancements(RwLock<Registered>);
++
++fn leak_str(value: String) -> &'static str {
++    Box::leak(value.into_boxed_str())
++}
++
++fn leak_strs(values: Vec<String>) -> &'static [&'static str] {
++    Box::leak(values.into_iter().map(leak_str).collect())
++}
++
++impl CustomAdvancements {
++    fn read(&self) -> std::sync::RwLockReadGuard<'_, Registered> {
++        self.0.read().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// The tree with the registered advancements, or `None` when it is the vanilla one.
++    #[must_use]
++    pub fn tree(&self) -> Option<Arc<AdvancementTree>> {
++        self.read().tree.clone()
++    }
++
++    /// An advancement by its namespaced id, vanilla or registered.
++    #[must_use]
++    pub fn find(&self, id: &str) -> Option<&'static Advancement> {
++        Advancement::from_minecraft_name(id).or_else(|| {
++            let id = Identifier::parse(id).ok()?;
++            self.read().entries.get(&id).map(|entry| entry.advancement)
++        })
++    }
++
++    /// The ids of the registered advancements.
++    #[must_use]
++    pub fn ids(&self) -> Vec<Identifier> {
++        self.read().entries.keys().cloned().collect()
++    }
++
++    /// The registered advancements.
++    #[must_use]
++    pub fn all(&self) -> Vec<&'static Advancement> {
++        self.read()
++            .entries
++            .values()
++            .map(|entry| entry.advancement)
++            .collect()
++    }
++
++    /// Adds an advancement, or replaces the one `owner` registered under the same id.
++    pub fn register(&self, owner: &str, definition: CustomAdvancement) -> Result<(), String> {
++        let id = Identifier::parse(&definition.id)
++            .map_err(|_| format!("invalid advancement id \"{}\"", definition.id))?;
++        if !definition.id.contains(':') || id.is_vanilla() {
++            return Err("the advancement id needs a namespace other than \"minecraft\"".into());
++        }
++        if definition.criteria.is_empty() {
++            return Err("an advancement needs at least one criterion".into());
++        }
++        let requirements = if definition.requirements.is_empty() {
++            definition
++                .criteria
++                .iter()
++                .map(|name| vec![name.clone()])
++                .collect()
++        } else {
++            definition.requirements
++        };
++        if requirements
++            .iter()
++            .any(|group| group.is_empty() || !group.iter().all(|n| definition.criteria.contains(n)))
++        {
++            return Err("every requirement group needs criteria of this advancement".into());
++        }
++        let icon = Item::from_registry_key(&definition.icon)
++            .ok_or_else(|| format!("unknown icon item \"{}\"", definition.icon))?;
++
++        let mut registered = self.0.write().unwrap_or_else(PoisonError::into_inner);
++        if registered
++            .entries
++            .get(&id)
++            .is_some_and(|entry| entry.owner != owner)
++        {
++            return Err("another plugin registered this advancement id".into());
++        }
++        let parent = match &definition.parent {
++            None => None,
++            Some(name) => {
++                let parent = Advancement::from_minecraft_name(name)
++                    .or_else(|| {
++                        let name = Identifier::parse(name).ok()?;
++                        registered.entries.get(&name).map(|entry| entry.advancement)
++                    })
++                    .ok_or_else(|| format!("unknown parent advancement \"{name}\""))?;
++                let mut ancestor = Some(parent.id.clone());
++                while let Some(current) = ancestor {
++                    if current == id {
++                        return Err("an advancement cannot be its own ancestor".into());
++                    }
++                    ancestor = registered
++                        .entries
++                        .get(&current)
++                        .and_then(|entry| entry.advancement.parent.clone());
++                }
++                Some(parent.id.clone())
++            }
++        };
++
++        let title_key = leak_str(format!("blueberry.custom.{id}.title"));
++        let description_key = leak_str(format!("blueberry.custom.{id}.description"));
++        set_custom_text(title_key, definition.title);
++        set_custom_text(description_key, definition.description);
++        let display = Box::leak(Box::new(AdvancementDisplay {
++            title: title_key,
++            description: description_key,
++            item_icon: ItemStack::new(1, icon),
++            frame_type: definition.frame,
++            background_texture: definition.background.map(leak_str),
++            show_toast: definition.show_toast,
++            hidden: definition.hidden,
++            announce_to_chat: definition.announce_to_chat,
++            x: definition.x,
++            y: definition.y,
++        }));
++        let groups: Vec<&'static [&'static str]> =
++            requirements.into_iter().map(leak_strs).collect();
++        let advancement: &'static Advancement = Box::leak(Box::new(Advancement {
++            id: id.clone(),
++            parent,
++            send_telemetry: false,
++            display: Some(display),
++            reward: Box::leak(Box::new(AdvancementReward {
++                experience: definition.experience,
++                recipes: &[],
++            })),
++            requirements: Box::leak(groups.into_boxed_slice()),
++            criteria: leak_strs(definition.criteria),
++            criteria_definitions: &[],
++        }));
++        registered.entries.insert(
++            id,
++            Entry {
++                owner: owner.to_string(),
++                advancement,
++            },
++        );
++        registered.rebuild_tree();
++        Ok(())
++    }
++
++    /// Removes an advancement `owner` registered, and every registered one under it. Returns
++    /// whether it was there.
++    pub fn unregister(&self, owner: &str, id: &str) -> bool {
++        let Ok(id) = Identifier::parse(id) else {
++            return false;
++        };
++        let mut registered = self.0.write().unwrap_or_else(PoisonError::into_inner);
++        if registered
++            .entries
++            .get(&id)
++            .is_none_or(|entry| entry.owner != owner)
++        {
++            return false;
++        }
++        registered.entries.shift_remove(&id);
++        registered.remove_orphans();
++        registered.rebuild_tree();
++        true
++    }
++
++    /// Removes everything `owner` registered. Returns whether there was anything.
++    pub fn unregister_owner(&self, owner: &str) -> bool {
++        let mut registered = self.0.write().unwrap_or_else(PoisonError::into_inner);
++        let before = registered.entries.len();
++        registered.entries.retain(|_, entry| entry.owner != owner);
++        if registered.entries.len() == before {
++            return false;
++        }
++        registered.remove_orphans();
++        registered.rebuild_tree();
++        true
++    }
++}
++
++impl Registered {
++    fn remove_orphans(&mut self) {
++        loop {
++            let orphans: Vec<Identifier> = self
++                .entries
++                .iter()
++                .filter(|(_, entry)| {
++                    entry.advancement.parent.as_ref().is_some_and(|parent| {
++                        !self.entries.contains_key(parent)
++                            && !ADVANCEMENT_TREE.nodes.contains_key(parent)
++                    })
++                })
++                .map(|(id, _)| id.clone())
++                .collect();
++            if orphans.is_empty() {
++                return;
++            }
++            for id in orphans {
++                self.entries.shift_remove(&id);
++            }
++        }
++    }
++
++    /// The vanilla nodes keep their places, the criteria table counts on it.
++    fn rebuild_tree(&mut self) {
++        if self.entries.is_empty() {
++            self.tree = None;
++            return;
++        }
++        let vanilla = &*ADVANCEMENT_TREE;
++        let mut tree = AdvancementTree {
++            nodes: vanilla.nodes.clone(),
++            nodes_vector: vanilla
++                .nodes_vector
++                .iter()
++                .map(|node| {
++                    let mut copy = AdvancementNode::new(node.value, node.parent);
++                    copy.children.clone_from(&node.children);
++                    copy
++                })
++                .collect(),
++            roots: vanilla.roots.clone(),
++            tasks: vanilla.tasks.clone(),
++        };
++        let first = tree.nodes_vector.len();
++        for entry in self.entries.values() {
++            tree.nodes
++                .insert(entry.advancement.id.clone(), tree.nodes_vector.len());
++            tree.nodes_vector
++                .push(AdvancementNode::new(entry.advancement, None));
++        }
++        for index in first..tree.nodes_vector.len() {
++            let parent = tree.nodes_vector[index].value.parent.as_ref();
++            match parent.and_then(|id| tree.nodes.get(id).copied()) {
++                Some(parent) => {
++                    tree.nodes_vector[index].parent = Some(parent);
++                    tree.nodes_vector[parent].add_child(index);
++                }
++                None => tree.roots.push(index),
++            }
++        }
++        self.tree = Some(Arc::new(tree));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn definition(id: &str, parent: Option<&str>) -> CustomAdvancement {
++        CustomAdvancement {
++            id: id.into(),
++            parent: parent.map(Into::into),
++            icon: "minecraft:stone".into(),
++            title: TextComponent::text("Title".to_string()),
++            description: TextComponent::text("Description".to_string()),
++            frame: FrameType::Task,
++            show_toast: true,
++            hidden: false,
++            announce_to_chat: false,
++            background: None,
++            x: 0.0,
++            y: 0.0,
++            criteria: vec!["done".into()],
++            requirements: Vec::new(),
++            experience: 0,
++        }
++    }
++
++    #[test]
++    fn register_and_unregister() {
++        let custom = CustomAdvancements::default();
++        custom.register("a", definition("test:root", None)).unwrap();
++        custom
++            .register("a", definition("test:child", Some("test:root")))
++            .unwrap();
++        let tree = custom.tree().unwrap();
++        let child = tree
++            .get_node_from_id(&Identifier::parse("test:child").unwrap())
++            .unwrap();
++        assert_eq!(tree.root_of(child).value.id.to_string(), "test:root");
++        assert!(custom.find("test:child").is_some());
++
++        assert!(custom.register("b", definition("test:root", None)).is_err());
++        assert!(
++            custom
++                .register("a", definition("test:root", Some("test:child")))
++                .is_err()
++        );
++        assert!(!custom.unregister("b", "test:root"));
++        assert!(custom.unregister("a", "test:root"));
++        assert!(custom.find("test:child").is_none());
++        assert!(custom.tree().is_none());
++    }
++}
+diff --git a/crates/pumpkin-core/src/data/mod.rs b/crates/pumpkin-core/src/data/mod.rs
+index 2dc554681..cd46ebf6a 100644
+--- a/crates/pumpkin-core/src/data/mod.rs
++++ b/crates/pumpkin-core/src/data/mod.rs
+@@ -11,6 +11,7 @@ pub mod advancement_data;
+ pub mod banlist_serializer;
+ pub mod banned_ip;
+ pub mod banned_player;
++pub mod custom_advancements;
+ pub mod datapack;
+ pub mod player_server;
+ pub mod usercache;
+diff --git a/crates/pumpkin-core/src/entity/player/advancement.rs b/crates/pumpkin-core/src/entity/player/advancement.rs
+index 5b823d52f..0508f26f3 100644
+--- a/crates/pumpkin-core/src/entity/player/advancement.rs
++++ b/crates/pumpkin-core/src/entity/player/advancement.rs
+@@ -9,7 +9,7 @@ use crate::entity::EntityBase;
+ use crate::entity::player::Player;
+ use indexmap::IndexMap;
+ use pumpkin_data::advancement_data::{
+-    AdvancementNode, AdvancementProgressData, AdvancementRequirement, AdvancementReward, Criteria,
++    AdvancementProgressData, AdvancementRequirement, AdvancementReward, AdvancementTree, Criteria,
+ };
+ use pumpkin_data::{ADVANCEMENT_TREE, Advancement, translation};
+ use pumpkin_protocol::bedrock::server::text::SText;
+@@ -206,7 +206,9 @@ impl AdvancementProgressMap {
+ pub struct PlayerAdvancement {
+     pub progress: AdvancementProgressMap,
+     pub is_first_packet: bool,
+-    pub roots_to_update: HashSet<&'static AdvancementNode>,
++    pub roots_to_update: HashSet<&'static Advancement>,
++    /// The client has to drop what it holds, the advancements of the server changed.
++    needs_reset: bool,
+     pub visible: HashSet<&'static Advancement>,
+     pub progress_changed: HashSet<&'static Advancement>,
+     pub manager: Arc<AdvancementManager>,
+@@ -269,6 +271,7 @@ impl PlayerAdvancement {
+             player: Weak::new(),
+             is_first_packet: true,
+             roots_to_update: HashSet::default(),
++            needs_reset: false,
+             visible: HashSet::default(),
+             progress_changed: HashSet::default(),
+             last_selected_tab: None,
+@@ -333,20 +336,7 @@ impl PlayerAdvancement {
+         if !self.is_save_enabled() || self.load_failed {
+             return Ok(None);
+         }
+-        let mut records = self.unloaded_progress.clone();
+-        for (&advancement, progress) in &self.progress.map {
+-            if !progress.has_progress() && !records.contains_key(&advancement.id) {
+-                continue;
+-            }
+-            let entry = records.entry(advancement.id.clone()).or_default();
+-            entry
+-                .criteria
+-                .extend(progress.criteria.iter().filter_map(|(name, criterion)| {
+-                    criterion.0.map(|date| (name.clone(), disk::Date(date)))
+-                }));
+-            entry.done = progress.is_done();
+-        }
+-        disk::encode(records).map(Some)
++        disk::encode(self.records()).map(Some)
+     }
+ 
+     /// Saves the player's advancement progress to disk as JSON.
+@@ -390,10 +380,33 @@ impl PlayerAdvancement {
+         let loaded_data = disk::decode(&json)?;
+         self.load_failed = false;
+ 
++        self.apply_records(loaded_data);
++        Ok(())
++    }
++
++    /// The progress in the form it is saved in.
++    fn records(&self) -> BTreeMap<Identifier, disk::Progress> {
++        let mut records = self.unloaded_progress.clone();
++        for (&advancement, progress) in &self.progress.map {
++            if !progress.has_progress() && !records.contains_key(&advancement.id) {
++                continue;
++            }
++            let entry = records.entry(advancement.id.clone()).or_default();
++            entry
++                .criteria
++                .extend(progress.criteria.iter().filter_map(|(name, criterion)| {
++                    criterion.0.map(|date| (name.clone(), disk::Date(date)))
++                }));
++            entry.done = progress.is_done();
++        }
++        records
++    }
++
++    fn apply_records(&mut self, records: BTreeMap<Identifier, disk::Progress>) {
+         self.progress.clear();
+         self.unloaded_progress.clear();
+-        for (id, mut record) in loaded_data {
+-            if let Some(advancement) = Advancement::from_minecraft_name(&id.to_string()) {
++        for (id, mut record) in records {
++            if let Some(advancement) = self.manager.custom.find(&id.to_string()) {
+                 let mut progress = AdvancementProgress::default();
+                 progress.update(AdvancementRequirement::from_const(advancement.requirements));
+                 record.criteria.retain(|name, date| {
+@@ -415,23 +428,48 @@ impl PlayerAdvancement {
+             }
+         }
+         self.register_all_listeners();
+-        Ok(())
++    }
++
++    /// Carries the progress over after advancements were added or removed, and has the client
++    /// shown everything again on the next flush.
++    pub fn refresh(&mut self) {
++        let records = self.records();
++        self.visible.clear();
++        self.roots_to_update.clear();
++        self.progress_changed.clear();
++        self.apply_records(records);
++        self.last_selected_tab = self
++            .last_selected_tab
++            .and_then(|tab| self.manager.custom.find(&tab.id.to_string()));
++        self.is_first_packet = true;
++        self.needs_reset = true;
++    }
++
++    fn tree(&self) -> Option<Arc<AdvancementTree>> {
++        self.manager.custom.tree()
+     }
+ 
+     fn mark_for_visibility_update(&mut self, advancement: &'static Advancement) {
+-        let node = ADVANCEMENT_TREE.get_node_from_id(&advancement.id);
+-        if let Some(node) = node {
+-            self.roots_to_update.insert(node.root());
++        let custom = self.tree();
++        let tree = custom.as_deref().unwrap_or(&ADVANCEMENT_TREE);
++        if let Some(node) = tree.get_node_from_id(&advancement.id) {
++            self.roots_to_update.insert(tree.root_of(node).value);
+         }
+     }
+ 
+     fn update_tree_visibility(
+         &mut self,
+-        root: &AdvancementNode,
++        root: &'static Advancement,
+         added: &mut Vec<&'static Advancement>,
+         removed: &mut Vec<Identifier>,
+     ) {
++        let custom = self.tree();
++        let tree = custom.as_deref().unwrap_or(&ADVANCEMENT_TREE);
++        let Some(root) = tree.get_node_from_id(&root.id) else {
++            return;
++        };
+         visibility_evaluator::evaluate_visibility(
++            tree,
+             root,
+             self,
+             &mut |player_advancement, node| {
+@@ -478,7 +516,8 @@ impl PlayerAdvancement {
+                 }
+             }
+             self.progress_changed.clear();
+-            if !progress.is_empty() || !added.is_empty() || !removed.is_empty() {
++            if self.needs_reset || !progress.is_empty() || !added.is_empty() || !removed.is_empty()
++            {
+                 let parsed_progress: Vec<AdvancementProgressData> = progress
+                     .into_iter()
+                     .map(|(key, val)| AdvancementProgressData {
+@@ -506,6 +545,7 @@ impl PlayerAdvancement {
+             }
+         }
+         self.is_first_packet = false;
++        self.needs_reset = false;
+     }
+ 
+     /// Grants the rewards (like experience) associated with completing an advancement.
+diff --git a/crates/pumpkin-core/src/entity/player/advancement/visibility_evaluator.rs b/crates/pumpkin-core/src/entity/player/advancement/visibility_evaluator.rs
+index be60ff6e4..7b7c42d8b 100644
+--- a/crates/pumpkin-core/src/entity/player/advancement/visibility_evaluator.rs
++++ b/crates/pumpkin-core/src/entity/player/advancement/visibility_evaluator.rs
+@@ -1,6 +1,6 @@
+ use crate::entity::player::advancement::PlayerAdvancement;
+-use pumpkin_data::advancement_data::AdvancementNode;
+-use pumpkin_data::{ADVANCEMENT_TREE, Advancement};
++use pumpkin_data::Advancement;
++use pumpkin_data::advancement_data::{AdvancementNode, AdvancementTree};
+ use std::cmp::PartialEq;
+ 
+ static VISIBILITY_DEPTH: usize = 3;
+@@ -32,13 +32,13 @@ fn evaluate_visibility_for_unfinished_node(ascendants: &[VisibilityRule]) -> boo
+ }
+ 
+ pub fn evaluate_visibility_with_rules(
++    tree: &AdvancementTree,
+     node: &AdvancementNode,
+     player_advancement: &mut PlayerAdvancement,
+     ascendants: &mut Vec<VisibilityRule>,
+     is_done_test: &mut impl FnMut(&mut PlayerAdvancement, &AdvancementNode) -> bool,
+     output: &mut impl FnMut(&mut PlayerAdvancement, &AdvancementNode, bool),
+ ) -> bool {
+-    let tree = &ADVANCEMENT_TREE.nodes_vector;
+     let is_self_done = is_done_test(player_advancement, node);
+     let descendant_visibility = evaluate_visibility_rule(node.value, is_self_done);
+     let mut is_self_or_descendant_done = is_self_done;
+@@ -46,7 +46,8 @@ pub fn evaluate_visibility_with_rules(
+ 
+     for child in &node.children {
+         is_self_or_descendant_done |= evaluate_visibility_with_rules(
+-            &tree[*child],
++            tree,
++            &tree.nodes_vector[*child],
+             player_advancement,
+             ascendants,
+             is_done_test,
+@@ -62,14 +63,16 @@ pub fn evaluate_visibility_with_rules(
+ }
+ 
+ pub fn evaluate_visibility(
++    tree: &AdvancementTree,
+     node: &AdvancementNode,
+     player_advancement: &mut PlayerAdvancement,
+     is_done: &mut impl FnMut(&mut PlayerAdvancement, &AdvancementNode) -> bool,
+     output: &mut impl FnMut(&mut PlayerAdvancement, &AdvancementNode, bool),
+ ) -> bool {
+-    let root = node.root();
++    let root = tree.root_of(node);
+     let mut visibility_stack: Vec<VisibilityRule> = Vec::new();
+     evaluate_visibility_with_rules(
++        tree,
+         root,
+         player_advancement,
+         &mut visibility_stack,
+diff --git a/crates/pumpkin-core/src/net/java/play/mod.rs b/crates/pumpkin-core/src/net/java/play/mod.rs
+index 86d0e1dcb..f323c5f50 100644
+--- a/crates/pumpkin-core/src/net/java/play/mod.rs
++++ b/crates/pumpkin-core/src/net/java/play/mod.rs
+@@ -40,7 +40,7 @@ use pumpkin_data::data_component_impl::{
+ use pumpkin_data::item::Item;
+ use pumpkin_data::item_stack::ItemStack;
+ use pumpkin_data::sound::{Sound, SoundCategory};
+-use pumpkin_data::{Advancement, Block, BlockDirection, translation};
++use pumpkin_data::{Block, BlockDirection, translation};
+ use pumpkin_inventory::InventoryError;
+ use pumpkin_inventory::merchant::merchant_screen_handler::MerchantScreenHandler;
+ use pumpkin_inventory::player::player_inventory::PlayerInventory;
+diff --git a/crates/pumpkin-core/src/net/java/play/seen_advancement.rs b/crates/pumpkin-core/src/net/java/play/seen_advancement.rs
+index 2cd863631..3360ff2d6 100644
+--- a/crates/pumpkin-core/src/net/java/play/seen_advancement.rs
++++ b/crates/pumpkin-core/src/net/java/play/seen_advancement.rs
+@@ -4,13 +4,13 @@ use super::*;
+ impl JavaClient {
+     pub fn handle_seen_advancement(&self, player: &Arc<Player>, packet: &SSeenAdvancement) {
+         if let SSeenAdvancement::OpenTab(tab) = packet {
+-            let advancement = Advancement::from_minecraft_name(&tab.to_string());
++            let mut advancements = player
++                .advancements
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            let advancement = advancements.manager.custom.find(&tab.to_string());
+             if advancement.is_some() {
+-                player
+-                    .advancements
+-                    .lock()
+-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+-                    .set_selected_tab(advancement);
++                advancements.set_selected_tab(advancement);
+             }
+         }
+     }
+diff --git a/crates/pumpkin-core/src/plugin/api/context.rs b/crates/pumpkin-core/src/plugin/api/context.rs
+index cdbc7f0ba..e62c9e23e 100644
+--- a/crates/pumpkin-core/src/plugin/api/context.rs
++++ b/crates/pumpkin-core/src/plugin/api/context.rs
+@@ -1,3 +1,4 @@
++use crate::data::custom_advancements::CustomAdvancement;
+ use std::{
+     fs,
+     path::{Path, PathBuf},
+@@ -393,6 +394,24 @@ impl Context {
+             .unregister_namespace(&self.metadata.name);
+     }
+ 
++    /// Adds an advancement of this plugin, or replaces one it added, and shows it to the players.
++    pub fn register_advancement(&self, advancement: CustomAdvancement) -> Result<(), String> {
++        self.server
++            .advancement_manager
++            .custom
++            .register(&self.metadata.name, advancement)?;
++        self.server.refresh_advancements();
++        Ok(())
++    }
++
++    /// Removes the advancements this plugin added.
++    pub(crate) fn unregister_advancements(&self) {
++        let custom = &self.server.advancement_manager.custom;
++        if custom.unregister_owner(&self.metadata.name) {
++            self.server.refresh_advancements();
++        }
++    }
++
+     /// Removes the worldgen overlays this plugin added to any world.
+     pub(crate) fn unregister_worldgen_overlays(&self) {
+         use pumpkin_world::generation::generator::WorldGenerator;
+diff --git a/crates/pumpkin-core/src/plugin/mod.rs b/crates/pumpkin-core/src/plugin/mod.rs
+index f63122cbc..3e99d81e8 100644
+--- a/crates/pumpkin-core/src/plugin/mod.rs
++++ b/crates/pumpkin-core/src/plugin/mod.rs
+@@ -1255,6 +1255,7 @@ impl PluginManager {
+                     context.unregister_commands();
+                     context.unregister_permissions();
+                     context.unregister_worldgen_overlays();
++                    context.unregister_advancements();
+                     // Unloading too: an owner unload its on_unload waits on gives up right away
+                     let mut unloading =
+                         UNLOADING_PLUGINS.try_with(Clone::clone).unwrap_or_default();
+@@ -1273,6 +1274,7 @@ impl PluginManager {
+                     context.unregister_commands();
+                     context.unregister_permissions();
+                     context.unregister_worldgen_overlays();
++                    context.unregister_advancements();
+                     self_ref_clone.pin_owner(&context, owner.as_deref());
+                     // The instance's code lives in the library, so drop it before unloading
+                     drop(instance);
+diff --git a/crates/pumpkin-core/src/plugin/unload.rs b/crates/pumpkin-core/src/plugin/unload.rs
+index 78fd37edc..a11b62247 100644
+--- a/crates/pumpkin-core/src/plugin/unload.rs
++++ b/crates/pumpkin-core/src/plugin/unload.rs
+@@ -406,6 +406,7 @@ impl PluginManager {
+         context.unregister_commands();
+         context.unregister_permissions();
+         context.unregister_worldgen_overlays();
++        context.unregister_advancements();
+ 
+         if let Some(instance) = &instance {
+             let mut unloading = UNLOADING_PLUGINS.try_with(Clone::clone).unwrap_or_default();
+@@ -430,6 +431,7 @@ impl PluginManager {
+         context.unregister_commands();
+         context.unregister_permissions();
+         context.unregister_worldgen_overlays();
++        context.unregister_advancements();
+         self.pin_owner(&context, owner.as_deref());
+ 
+         // The loader keeps the library, so the record stays as an inactive copy until restart
+diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
+index 6ca9b71ab..b9b54ac82 100644
+--- a/crates/pumpkin-core/src/server/mod.rs
++++ b/crates/pumpkin-core/src/server/mod.rs
+@@ -1862,6 +1862,18 @@ impl Server {
+         players
+     }
+ 
++    /// Sends every player the advancements again after a plugin added or removed some.
++    pub fn refresh_advancements(&self) {
++        for player in self.get_all_players() {
++            let mut advancements = player
++                .advancements
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            advancements.refresh();
++            advancements.flush_dirty(&player, false);
++        }
++    }
++
+     /// Returns all players from all worlds, also those watching the end credits.
+     pub fn get_all_players(&self) -> Vec<Arc<Player>> {
+         let mut players = Vec::<Arc<Player>>::new();
+diff --git a/crates/pumpkin-data/src/advancement_data.rs b/crates/pumpkin-data/src/advancement_data.rs
+index 224d5a782..ce024e14a 100644
+--- a/crates/pumpkin-data/src/advancement_data.rs
++++ b/crates/pumpkin-data/src/advancement_data.rs
+@@ -11,7 +11,32 @@ use serde::{Deserialize, Serialize};
+ use std::collections::BTreeMap;
+ use std::fmt::Display;
+ use std::hash::{Hash, Hasher};
+-use std::sync::Arc;
++use std::sync::{Arc, LazyLock, PoisonError, RwLock};
++
++/// Titles and descriptions of advancements added at run time, under the keys their displays hold.
++static CUSTOM_TEXTS: LazyLock<RwLock<std::collections::HashMap<&'static str, TextComponent>>> =
++    LazyLock::new(RwLock::default);
++
++const CUSTOM_TEXT_PREFIX: &str = "blueberry.custom.";
++
++/// Sets the text of a display key starting with `blueberry.custom.`.
++pub fn set_custom_text(key: &'static str, text: TextComponent) {
++    CUSTOM_TEXTS
++        .write()
++        .unwrap_or_else(PoisonError::into_inner)
++        .insert(key, text);
++}
++
++fn custom_text(key: &str) -> Option<TextComponent> {
++    if !key.starts_with(CUSTOM_TEXT_PREFIX) {
++        return None;
++    }
++    CUSTOM_TEXTS
++        .read()
++        .unwrap_or_else(PoisonError::into_inner)
++        .get(key)
++        .cloned()
++}
+ 
+ #[derive(Clone)]
+ pub struct AdvancementDisplay {
+@@ -30,12 +55,13 @@ pub struct AdvancementDisplay {
+ impl AdvancementDisplay {
+     #[allow(deprecated)]
+     pub fn get_title(&self) -> TextComponent {
+-        TextComponent::translate(self.title, [])
++        custom_text(self.title).unwrap_or_else(|| TextComponent::translate(self.title, []))
+     }
+ 
+     #[allow(deprecated)]
+     pub fn get_description(&self) -> TextComponent {
+-        TextComponent::translate(self.description, [])
++        custom_text(self.description)
++            .unwrap_or_else(|| TextComponent::translate(self.description, []))
+     }
+ 
+     pub fn has_background(&self) -> bool {
+@@ -181,6 +207,15 @@ impl AdvancementTree {
+     pub fn get_idx(&self, id: &Identifier) -> Option<usize> {
+         self.nodes.get(id).copied()
+     }
++
++    /// The root above a node of this tree.
++    #[must_use]
++    pub fn root_of<'a>(&'a self, mut node: &'a AdvancementNode) -> &'a AdvancementNode {
++        while let Some(parent) = node.parent {
++            node = &self.nodes_vector[parent];
++        }
++        node
++    }
+ }
+ 
+ #[derive(Serialize)]
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index 682883ae9..390abc9ff 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -148,7 +148,7 @@ pub use worldgen::{ChunkGenerator, GeneratorManager, register_chunk_generator};
+ /// Advancement WIT API re-exports.
+ pub mod advancement {
+     pub use crate::wit::pumpkin::plugin::advancement::{
+-        AdvancementDisplay, AdvancementInfo, AdvancementProgress, FrameType,
++        AdvancementDisplay, AdvancementInfo, AdvancementProgress, CustomAdvancement, FrameType,
+     };
+ }
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/advancement.wit b/crates/pumpkin-plugin-wit/v0.2/advancement.wit
+index 5598f4a34..560ef0c4d 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/advancement.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/advancement.wit
+@@ -39,4 +39,21 @@ interface advancement {
+         awarded-criteria: list<string>,
+         remaining-criteria: list<string>,
+     }
++
++    /// An advancement of a plugin's own. Its criteria are only met when a plugin, or the
++    /// `/advancement` command, awards them.
++    record custom-advancement {
++        /// Namespaced id, with a namespace other than `minecraft`.
++        id: string,
++        /// A vanilla advancement or one registered before. A root without it opens a new tab.
++        parent-id: option<string>,
++        /// Registry key of the item drawn as the icon.
++        icon: string,
++        display: advancement-display,
++        criteria: list<string>,
++        /// Groups of criteria, one of each group is needed. Empty means every criterion.
++        requirements: list<list<string>>,
++        /// Experience points given on completion.
++        experience: u32,
++    }
+ }
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index 5a2342432..fc42664f1 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -8,7 +8,7 @@ interface server {
+     use recipe.{recipe-manager};
+     use enchantments.{enchantment-manager, custom-enchantment};
+     use permission.{permission, permission-level};
+-    use advancement.{advancement-info};
++    use advancement.{advancement-info, custom-advancement};
+     use datapack.{datapack-manager, datapack-info};
+ 
+     /// Configuration for registering a custom biome in `minecraft:worldgen/biome`.
+@@ -343,6 +343,15 @@ interface server {
+         /// Returns a list of all registered advancement IDs on the server.
+         get-all-advancement-ids: func() -> list<string>;
+ 
++        /// Adds an advancement of this plugin, or replaces the one it added under the same id,
++        /// and shows it to the players online. A parent has to be registered before its children.
++        /// Players see a tab once they have progress in it, as with vanilla. Removed when the
++        /// plugin unloads; the progress of the players stays saved.
++        register-advancement: func(advancement: custom-advancement) -> result<_, string>;
++
++        /// Removes an advancement this plugin added, and the added ones under it.
++        unregister-advancement: func(id: string) -> bool;
++
+         /// Returns the global enchantment manager for registering and querying custom enchantments.
+         get-enchantment-manager: func() -> enchantment-manager;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/advancement.rs b/crates/pumpkin-wasm-host/src/advancement.rs
+index cd7199279..c5181419f 100644
+--- a/crates/pumpkin-wasm-host/src/advancement.rs
++++ b/crates/pumpkin-wasm-host/src/advancement.rs
+@@ -1,19 +1,32 @@
++use crate::LockIgnorePoison;
+ use crate::pumpkin::plugin::advancement::{
+     AdvancementDisplay as WitAdvancementDisplay, AdvancementInfo as WitAdvancementInfo,
+     FrameType as WitFrameType,
+ };
+ use crate::state::PluginHostState;
++use pumpkin_core::data::custom_advancements::CustomAdvancements;
++use pumpkin_core::entity::player::Player;
+ use pumpkin_data::Advancement;
+ use pumpkin_data::advancement_data::FrameType;
+ 
+ #[must_use]
+-pub fn find_advancement(id: &str) -> Option<&'static Advancement> {
+-    Advancement::from_name(id)
+-        .or_else(|| Advancement::from_minecraft_name(id))
+-        .or_else(|| {
+-            id.strip_prefix("minecraft:")
+-                .and_then(Advancement::from_name)
+-        })
++pub fn find_advancement(custom: &CustomAdvancements, id: &str) -> Option<&'static Advancement> {
++    Advancement::from_name(id).or_else(|| custom.find(id))
++}
++
++/// [`find_advancement`] for code that holds a player.
++#[must_use]
++pub fn find_for_player(player: &Player, id: &str) -> Option<&'static Advancement> {
++    let manager = player.advancements.lock_ignore_poison().manager.clone();
++    find_advancement(&manager.custom, id)
++}
++
++pub const fn from_wasm_frame_type(frame: WitFrameType) -> FrameType {
++    match frame {
++        WitFrameType::Task => FrameType::Task,
++        WitFrameType::Challenge => FrameType::Challenge,
++        WitFrameType::Goal => FrameType::Goal,
++    }
+ }
+ 
+ #[must_use]
+diff --git a/crates/pumpkin-wasm-host/src/player.rs b/crates/pumpkin-wasm-host/src/player.rs
+index 576d0074e..ce4d5f57f 100644
+--- a/crates/pumpkin-wasm-host/src/player.rs
++++ b/crates/pumpkin-wasm-host/src/player.rs
+@@ -2736,7 +2736,8 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+         advancement_id: String,
+     ) -> wasmtime::Result<Option<pumpkin::plugin::advancement::AdvancementProgress>> {
+         let player = self.get(&player)?;
+-        let Some(advancement) = crate::advancement::find_advancement(&advancement_id) else {
++        let Some(advancement) = crate::advancement::find_for_player(&player, &advancement_id)
++        else {
+             return Ok(None);
+         };
+         let guard = player.advancements.lock_ignore_poison();
+@@ -2774,7 +2775,8 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+         criterion: String,
+     ) -> wasmtime::Result<bool> {
+         let player = self.get(&player)?;
+-        let Some(advancement) = crate::advancement::find_advancement(&advancement_id) else {
++        let Some(advancement) = crate::advancement::find_for_player(&player, &advancement_id)
++        else {
+             return Ok(false);
+         };
+         let mut guard = player.advancements.lock_ignore_poison();
+@@ -2791,7 +2793,8 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+         advancement_id: String,
+     ) -> wasmtime::Result<bool> {
+         let player = self.get(&player)?;
+-        let Some(advancement) = crate::advancement::find_advancement(&advancement_id) else {
++        let Some(advancement) = crate::advancement::find_for_player(&player, &advancement_id)
++        else {
+             return Ok(false);
+         };
+         let mut guard = player.advancements.lock_ignore_poison();
+@@ -2818,7 +2821,8 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+         advancement_id: String,
+     ) -> wasmtime::Result<bool> {
+         let player = self.get(&player)?;
+-        let Some(advancement) = crate::advancement::find_advancement(&advancement_id) else {
++        let Some(advancement) = crate::advancement::find_for_player(&player, &advancement_id)
++        else {
+             return Ok(false);
+         };
+         let guard = player.advancements.lock_ignore_poison();
+@@ -2862,7 +2866,7 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+         let player = self.get(&player)?;
+         let target_adv = tab_id
+             .as_deref()
+-            .and_then(crate::advancement::find_advancement);
++            .and_then(|id| crate::advancement::find_for_player(&player, &id));
+         let mut guard = player.advancements.lock_ignore_poison();
+         guard.set_selected_tab(target_adv);
+         Ok(())
+@@ -3949,7 +3953,8 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
+         criterion: String,
+     ) -> wasmtime::Result<bool> {
+         let player = accessor.get_res(&player)?;
+-        let Some(advancement) = crate::advancement::find_advancement(&advancement_id) else {
++        let Some(advancement) = crate::advancement::find_for_player(&player, &advancement_id)
++        else {
+             return Ok(false);
+         };
+ 
+@@ -3975,7 +3980,8 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
+         advancement_id: String,
+     ) -> wasmtime::Result<bool> {
+         let player = accessor.get_res(&player)?;
+-        let Some(advancement) = crate::advancement::find_advancement(&advancement_id) else {
++        let Some(advancement) = crate::advancement::find_for_player(&player, &advancement_id)
++        else {
+             return Ok(false);
+         };
+ 
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index 1eeab8f7f..583ad2a21 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -2,6 +2,7 @@ use super::{AccessorExt, in_active_context, run_blocking};
+ use crate::LockIgnorePoison;
+ use crate::RequireServer;
+ use crate::RwLockIgnorePoison;
++use pumpkin_core::data::custom_advancements::CustomAdvancement;
+ 
+ use pumpkin_util::text::TextComponent;
+ use wasmtime::component::{Accessor, HasSelf, Resource};
+@@ -366,20 +367,77 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
+         _rep: Resource<Server>,
+         id: String,
+     ) -> wasmtime::Result<Option<pumpkin::plugin::advancement::AdvancementInfo>> {
+-        let Some(advancement) = crate::advancement::find_advancement(&id) else {
++        let server = self.require_server()?;
++        let custom = &server.advancement_manager.custom;
++        let Some(advancement) = crate::advancement::find_advancement(custom, &id) else {
+             return Ok(None);
+         };
+         crate::advancement::to_wasm_advancement_info(self, advancement).map(Some)
+     }
+ 
+     fn get_all_advancement_ids(&mut self, _rep: Resource<Server>) -> wasmtime::Result<Vec<String>> {
+-        let ids = pumpkin_data::Advancement::get_identifier_list()
++        let ids = self
++            .require_server()?
++            .advancement_manager
++            .get_advancements()
+             .iter()
+             .map(ToString::to_string)
+             .collect();
+         Ok(ids)
+     }
+ 
++    fn register_advancement(
++        &mut self,
++        _rep: Resource<Server>,
++        advancement: pumpkin::plugin::advancement::CustomAdvancement,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let server = self.require_server()?.clone();
++        let owner = self.name.clone().unwrap_or_default();
++        let display = advancement.display;
++        // The record owns its two texts.
++        let title = self.take(display.title)?;
++        let description = self.take(display.description)?;
++        let definition = CustomAdvancement {
++            id: advancement.id,
++            parent: advancement.parent_id,
++            icon: advancement.icon,
++            title,
++            description,
++            frame: crate::advancement::from_wasm_frame_type(display.frame),
++            show_toast: display.show_toast,
++            hidden: display.hidden,
++            announce_to_chat: display.announce_to_chat,
++            background: display.background,
++            x: display.x,
++            y: display.y,
++            criteria: advancement.criteria,
++            requirements: advancement.requirements,
++            experience: i32::try_from(advancement.experience).unwrap_or(i32::MAX),
++        };
++        let registered = server
++            .advancement_manager
++            .custom
++            .register(&owner, definition);
++        if registered.is_ok() {
++            server.refresh_advancements();
++        }
++        Ok(registered)
++    }
++
++    fn unregister_advancement(
++        &mut self,
++        _rep: Resource<Server>,
++        id: String,
++    ) -> wasmtime::Result<bool> {
++        let server = self.require_server()?.clone();
++        let owner = self.name.clone().unwrap_or_default();
++        let removed = server.advancement_manager.custom.unregister(&owner, &id);
++        if removed {
++            server.refresh_advancements();
++        }
++        Ok(removed)
++    }
++
+     fn get_enchantment_manager(
+         &mut self,
+         _rep: Resource<Server>,

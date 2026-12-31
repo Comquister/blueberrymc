@@ -68,6 +68,12 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: conquistas proprias no WebAssembly
+
+- feat(wasm): a WebAssembly plugin registers advancements of its own, with their tabs, icons and criteria, and removes them
+
+Claude-Session: https://claude.ai/code/session_01DXommUjxgpGpFwTjWEsAc1
+
 ## desempenho
 
 ### desempenho: chunks e mundo
