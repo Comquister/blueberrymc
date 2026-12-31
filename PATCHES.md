@@ -198,6 +198,14 @@ Claude-Session: https://claude.ai/code/session_01DXommTZQQV6VtTPxaqG9xy
 
 Claude-Session: https://claude.ai/code/session_01DXommUjxgpGpFwTjWEsAc1
 
+### ganchos: plugins Blueberry ao lado de plugins Pumpkin
+
+- feat(wasm): pacote `blueberry:plugin@0.1.0` e crate `blueberry-plugin-api` com `register_blueberry_plugin!`
+- feat(wasm): o servidor reconhece a declaração Blueberry e carrega arquivos `.wasm` ou `.bbmc`
+- feat(comandos): `/plugins` lista plugins Blueberry e Pumpkin em separado
+
+Claude-Session: https://claude.ai/code/session_01DXommRP5k6gXXmCzFQW2UV
+
 ## desempenho
 
 ### desempenho: chunks e mundo

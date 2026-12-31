@@ -1,0 +1,813 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 22:28:00 +0000
+Subject: [PATCH 36/36] ganchos: plugins Blueberry ao lado de plugins Pumpkin
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- feat(wasm): pacote `blueberry:plugin@0.1.0` e crate `blueberry-plugin-api` com `register_blueberry_plugin!`
+- feat(wasm): o servidor reconhece a declaração Blueberry e carrega arquivos `.wasm` ou `.bbmc`
+- feat(comandos): `/plugins` lista plugins Blueberry e Pumpkin em separado
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommRP5k6gXXmCzFQW2UV
+---
+ Cargo.lock                                    |   8 ++
+ Cargo.toml                                    |   1 +
+ crates/blueberry-plugin-api/Cargo.toml        |  21 ++++
+ .../examples/blueberry_fixture.rs             |  31 +++++
+ .../examples/pumpkin_fixture.rs               |  24 ++++
+ crates/blueberry-plugin-api/src/lib.rs        |  50 ++++++++
+ .../src/command/commands/plugins.rs           | 110 ++++++++++++------
+ crates/pumpkin-core/src/plugin/loader/mod.rs  |   5 +
+ crates/pumpkin-core/src/plugin/mod.rs         |  22 +++-
+ crates/pumpkin-core/src/plugin/reloading.rs   |   5 +-
+ .../blueberry-v0.1/plugin.wit                 |  16 +++
+ crates/pumpkin-wasm-host/src/lib.rs           |  66 ++++++++++-
+ .../pumpkin-wasm-host/src/platform_tests.rs   |  72 ++++++++++++
+ crates/pumpkin-wasm-host/src/plugin.rs        |  35 +++++-
+ crates/pumpkin-wasm-host/src/runtime.rs       |  33 +++++-
+ 15 files changed, 451 insertions(+), 48 deletions(-)
+ create mode 100644 crates/blueberry-plugin-api/Cargo.toml
+ create mode 100644 crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+ create mode 100644 crates/blueberry-plugin-api/examples/pumpkin_fixture.rs
+ create mode 100644 crates/blueberry-plugin-api/src/lib.rs
+ create mode 100644 crates/pumpkin-plugin-wit/blueberry-v0.1/plugin.wit
+ create mode 100644 crates/pumpkin-wasm-host/src/platform_tests.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 517685968..4b0c16b48 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -417,6 +417,14 @@ dependencies = [
+  "zeroize",
+ ]
+ 
++[[package]]
++name = "blueberry-plugin-api"
++version = "0.3.0+26.4.1-26.70"
++dependencies = [
++ "pumpkin-plugin-api",
++ "wit-bindgen 0.64.1",
++]
++
+ [[package]]
+ name = "bumpalo"
+ version = "3.20.4"
+diff --git a/Cargo.toml b/Cargo.toml
+index 8cd496652..5f44ae214 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -3,6 +3,7 @@ resolver = "3"
+ members = [
+     "crates/pumpkin",
+     "crates/pumpkin-core",
++    "crates/blueberry-plugin-api",
+     "crates/pumpkin-api-macros",
+     "crates/pumpkin-auth",
+     "crates/pumpkin-codecs",
+diff --git a/crates/blueberry-plugin-api/Cargo.toml b/crates/blueberry-plugin-api/Cargo.toml
+new file mode 100644
+index 000000000..aeccd4bed
+--- /dev/null
++++ b/crates/blueberry-plugin-api/Cargo.toml
+@@ -0,0 +1,21 @@
++[package]
++name = "blueberry-plugin-api"
++version.workspace = true
++edition.workspace = true
++license = "MIT OR Apache-2.0"
++description = "SDK for Blueberry WebAssembly plugins: the Pumpkin SDK plus the Blueberry declaration"
++
++[dependencies]
++pumpkin-plugin-api.workspace = true
++wit-bindgen.workspace = true
++
++[[example]]
++name = "blueberry_fixture"
++crate-type = ["cdylib"]
++
++[[example]]
++name = "pumpkin_fixture"
++crate-type = ["cdylib"]
++
++[lints]
++workspace = true
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+new file mode 100644
+index 000000000..516f4a2dd
+--- /dev/null
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -0,0 +1,31 @@
++//! The blueberry plugin the host's loading test builds and loads.
++
++use blueberry_plugin_api::{BlueberryPlugin, register_blueberry_plugin};
++use pumpkin_plugin_api::{Plugin, PluginMetadata};
++
++struct Fixture;
++
++impl Plugin for Fixture {
++    fn new() -> Self {
++        Self
++    }
++
++    fn metadata(&self) -> PluginMetadata {
++        PluginMetadata {
++            name: "blueberry-fixture".into(),
++            version: "0.1.0".into(),
++            authors: Vec::new(),
++            description: "Loading test fixture".into(),
++            dependencies: Vec::new(),
++            permissions: Vec::new(),
++        }
++    }
++}
++
++impl BlueberryPlugin for Fixture {
++    fn experimental_areas() -> Vec<String> {
++        vec!["example".to_string()]
++    }
++}
++
++register_blueberry_plugin!(Fixture);
+diff --git a/crates/blueberry-plugin-api/examples/pumpkin_fixture.rs b/crates/blueberry-plugin-api/examples/pumpkin_fixture.rs
+new file mode 100644
+index 000000000..d1dc1788e
+--- /dev/null
++++ b/crates/blueberry-plugin-api/examples/pumpkin_fixture.rs
+@@ -0,0 +1,24 @@
++//! The pumpkin plugin the host's loading test builds and loads.
++
++use pumpkin_plugin_api::{Plugin, PluginMetadata, register_plugin};
++
++struct Fixture;
++
++impl Plugin for Fixture {
++    fn new() -> Self {
++        Self
++    }
++
++    fn metadata(&self) -> PluginMetadata {
++        PluginMetadata {
++            name: "pumpkin-fixture".into(),
++            version: "0.1.0".into(),
++            authors: Vec::new(),
++            description: "Loading test fixture".into(),
++            dependencies: Vec::new(),
++            permissions: Vec::new(),
++        }
++    }
++}
++
++register_plugin!(Fixture);
+diff --git a/crates/blueberry-plugin-api/src/lib.rs b/crates/blueberry-plugin-api/src/lib.rs
+new file mode 100644
+index 000000000..57dfbc84e
+--- /dev/null
++++ b/crates/blueberry-plugin-api/src/lib.rs
+@@ -0,0 +1,50 @@
++//! SDK for plugins written for Blueberry.
++//!
++//! It is the Pumpkin SDK plus one declaration: [`register_blueberry_plugin!`] exports
++//! `blueberry:plugin/metadata`, which is how the server tells the two kinds apart. A plugin
++//! file is named `<name>.bbmc`.
++
++pub use pumpkin_plugin_api::{self as pumpkin, Plugin};
++
++/// The bindings of `blueberry:plugin`, not part of the public API.
++#[doc(hidden)]
++pub mod wit {
++    wit_bindgen::generate!({
++        path: "../pumpkin-plugin-wit/blueberry-v0.1",
++        world: "blueberry-plugin",
++        pub_export_macro: true,
++        export_macro_name: "export_blueberry",
++        default_bindings_module: "blueberry_plugin_api::wit",
++    });
++}
++
++/// A plugin written for Blueberry.
++pub trait BlueberryPlugin: Plugin {
++    /// The unstable areas of the Blueberry API this plugin uses.
++    #[must_use]
++    fn experimental_areas() -> Vec<String> {
++        Vec::new()
++    }
++}
++
++/// Exports a [`BlueberryPlugin`], in place of `pumpkin_plugin_api::register_plugin!`.
++///
++/// The crate that calls it depends on both `blueberry-plugin-api` and `pumpkin-plugin-api`.
++#[macro_export]
++macro_rules! register_blueberry_plugin {
++    ($plugin_type:ty) => {
++        ::pumpkin_plugin_api::register_plugin!($plugin_type);
++
++        const _: () = {
++            struct BlueberryComponent;
++
++            impl $crate::wit::exports::blueberry::plugin::metadata::Guest for BlueberryComponent {
++                fn experimental_areas() -> ::std::vec::Vec<::std::string::String> {
++                    <$plugin_type as $crate::BlueberryPlugin>::experimental_areas()
++                }
++            }
++
++    $crate::wit::export_blueberry!(BlueberryComponent with_types_in $crate::wit);
++        };
++    };
++}
+diff --git a/crates/pumpkin-core/src/command/commands/plugins.rs b/crates/pumpkin-core/src/command/commands/plugins.rs
+index 036e99acc..2ee903704 100644
+--- a/crates/pumpkin-core/src/command/commands/plugins.rs
++++ b/crates/pumpkin-core/src/command/commands/plugins.rs
+@@ -8,6 +8,7 @@ use crate::command::argument_builder::{ArgumentBuilder, command};
+ use crate::command::context::command_context::CommandContext;
+ use crate::command::node::dispatcher::CommandDispatcher;
+ use crate::command::node::{CommandExecutor, CommandExecutorResult};
++use crate::plugin::PluginMetadata;
+ 
+ const DESCRIPTION: &str = "Lists all plugins loaded on the server.";
+ const PERMISSION: &str = "pumpkin:command.plugins";
+@@ -17,47 +18,51 @@ struct PluginsExecutor;
+ impl CommandExecutor for PluginsExecutor {
+     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+         let server_arc = context.server();
+-        let plugins = server_arc.plugin_manager.active_plugins();
+-
+-        let message_text = if plugins.is_empty() {
+-            TextComponent::text("No plugins are loaded on the server.").color_named(NamedColor::Red)
+-        } else {
+-            let mut base_message = TextComponent::text(format!("Plugins ({}): ", plugins.len()))
+-                .color_named(NamedColor::White);
+-
+-            for (i, plugin) in plugins.iter().enumerate() {
+-                let name = &plugin.name;
+-                let version = plugin.version.strip_prefix('v').unwrap_or(&plugin.version);
+-                let author_text = plugin.authors.join(", ");
+-                let description = &plugin.description;
+-
+-                let hover_text = format!(
+-                    "Version: {version}\nAuthors: {author_text}\nDescription: {description}"
+-                );
+-
+-                let plugin_component = TextComponent::text(name.clone())
+-                    .color_named(NamedColor::Green)
+-                    .hover_event(HoverEvent::show_text(TextComponent::text(hover_text)));
+-
+-                if i > 0 {
+-                    base_message = base_message
+-                        .add_child(TextComponent::text(", ").color_named(NamedColor::White));
+-                } else {
+-                    base_message = base_message
+-                        .add_child(TextComponent::text(" ").color_named(NamedColor::White));
+-                }
+-                base_message = base_message.add_child(plugin_component);
+-            }
+-
+-            base_message
+-        };
+-
+-        context.source.send_feedback(message_text, false);
++        let (blueberry, pumpkin) = server_arc.plugin_manager.active_plugins_by_platform();
++
++        context
++            .source
++            .send_feedback(listing(&blueberry, &pumpkin), false);
+ 
+         Ok(1)
+     }
+ }
+ 
++/// One line for the Blueberry plugins and one for the Pumpkin plugins.
++fn listing(blueberry: &[PluginMetadata], pumpkin: &[PluginMetadata]) -> TextComponent {
++    if blueberry.is_empty() && pumpkin.is_empty() {
++        return TextComponent::text("No plugins are loaded on the server.")
++            .color_named(NamedColor::Red);
++    }
++    group("Blueberry", NamedColor::Blue, blueberry)
++        .add_child(TextComponent::text("\n"))
++        .add_child(group("Pumpkin", NamedColor::Gold, pumpkin))
++}
++
++fn group(platform: &str, color: NamedColor, plugins: &[PluginMetadata]) -> TextComponent {
++    let mut line =
++        TextComponent::text(format!("{platform} plugins ({}): ", plugins.len())).color_named(color);
++
++    for (i, plugin) in plugins.iter().enumerate() {
++        let version = plugin.version.strip_prefix('v').unwrap_or(&plugin.version);
++        let author_text = plugin.authors.join(", ");
++        let description = &plugin.description;
++        let hover_text =
++            format!("Version: {version}\nAuthors: {author_text}\nDescription: {description}");
++
++        if i > 0 {
++            line = line.add_child(TextComponent::text(", ").color_named(NamedColor::White));
++        }
++        line = line.add_child(
++            TextComponent::text(plugin.name.clone())
++                .color_named(NamedColor::Green)
++                .hover_event(HoverEvent::show_text(TextComponent::text(hover_text))),
++        );
++    }
++
++    line
++}
++
+ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
+     registry.register_permission_or_panic(Permission::new(
+         PERMISSION,
+@@ -71,3 +76,36 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
+             .executes(PluginsExecutor),
+     );
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{PluginMetadata, listing};
++
++    fn plugin(name: &str) -> PluginMetadata {
++        PluginMetadata {
++            name: name.to_string(),
++            version: "1.0.0".to_string(),
++            authors: Vec::new(),
++            description: String::new(),
++            dependencies: Vec::new(),
++            permissions: Vec::new(),
++        }
++    }
++
++    #[test]
++    fn blueberry_and_pumpkin_plugins_are_listed_apart() {
++        let text = listing(&[plugin("claims"), plugin("shop")], &[plugin("other")]).get_text();
++        assert_eq!(
++            text,
++            "Blueberry plugins (2): claims, shop\nPumpkin plugins (1): other"
++        );
++    }
++
++    #[test]
++    fn no_plugins_says_so() {
++        assert_eq!(
++            listing(&[], &[]).get_text(),
++            "No plugins are loaded on the server."
++        );
++    }
++}
+diff --git a/crates/pumpkin-core/src/plugin/loader/mod.rs b/crates/pumpkin-core/src/plugin/loader/mod.rs
+index 07a12ecca..a1b3dccc9 100644
+--- a/crates/pumpkin-core/src/plugin/loader/mod.rs
++++ b/crates/pumpkin-core/src/plugin/loader/mod.rs
+@@ -60,6 +60,11 @@ pub trait PluginLoader: Send + Sync {
+     /// Called once per server tick for loaders that run work of their own, like scheduled plugin tasks.
+     fn on_tick(&self, _server: &Arc<Server>) {}
+ 
++    /// The Blueberry API version a loaded plugin declares; `None` for a Pumpkin plugin.
++    fn blueberry_api(&self, _data: &(dyn Any + Send + Sync)) -> Option<String> {
++        None
++    }
++
+     /// Returns the guest binding language or runtime for a loaded plugin, if known.
+     fn binding_language(&self, _data: &(dyn Any + Send + Sync)) -> Option<String> {
+         None
+diff --git a/crates/pumpkin-core/src/plugin/mod.rs b/crates/pumpkin-core/src/plugin/mod.rs
+index a5f35c6ab..21c8d91fe 100644
+--- a/crates/pumpkin-core/src/plugin/mod.rs
++++ b/crates/pumpkin-core/src/plugin/mod.rs
+@@ -405,7 +405,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
+ /// Whether a file claims to be a plugin, by extension.
+ fn is_plugin_file(path: &Path) -> bool {
+     path.extension().is_some_and(|ext| {
+-        ["wasm", "so", "dll", "dylib"]
++        ["wasm", "bbmc", "so", "dll", "dylib"]
+             .iter()
+             .any(|known| ext.eq_ignore_ascii_case(known))
+     })
+@@ -2091,6 +2091,26 @@ impl PluginManager {
+         plugins.iter().any(|p| p.path == path)
+     }
+ 
++    /// The active plugins that declare themselves Blueberry plugins, then the Pumpkin ones.
++    #[must_use]
++    pub fn active_plugins_by_platform(&self) -> (Vec<PluginMetadata>, Vec<PluginMetadata>) {
++        let plugins = self
++            .plugins
++            .read()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        let (blueberry, pumpkin): (Vec<_>, Vec<_>) = plugins
++            .iter()
++            .filter(|p| p.is_active && p.instance.is_some())
++            .partition(|p| {
++                p.loader_data
++                    .as_deref()
++                    .and_then(|data| p.loader.blueberry_api(data))
++                    .is_some()
++            });
++        let metadata = |list: Vec<&LoadedPlugin>| list.iter().map(|p| p.metadata.clone()).collect();
++        (metadata(blueberry), metadata(pumpkin))
++    }
++
+     /// Get telemetry information for all active plugins.
+     #[must_use]
+     pub fn active_plugins_telemetry(&self) -> Vec<crate::telemetry::PluginInfo> {
+diff --git a/crates/pumpkin-core/src/plugin/reloading.rs b/crates/pumpkin-core/src/plugin/reloading.rs
+index dd13d211b..19b0f2dfb 100644
+--- a/crates/pumpkin-core/src/plugin/reloading.rs
++++ b/crates/pumpkin-core/src/plugin/reloading.rs
+@@ -24,7 +24,10 @@ pub(super) fn changed_plugin_files(event: &notify::Event) -> Vec<PathBuf> {
+     event
+         .paths
+         .iter()
+-        .filter(|path| path.extension().is_some_and(|ext| ext == "wasm"))
++        .filter(|path| {
++            path.extension()
++                .is_some_and(|ext| ext == "wasm" || ext == "bbmc")
++        })
+         // The watch is not recursive, so every file is directly in the plugin directory
+         .filter_map(|path| path.file_name())
+         .map(|name| Path::new(PLUGIN_DIR).join(name))
+diff --git a/crates/pumpkin-plugin-wit/blueberry-v0.1/plugin.wit b/crates/pumpkin-plugin-wit/blueberry-v0.1/plugin.wit
+new file mode 100644
+index 000000000..7fe32c809
+--- /dev/null
++++ b/crates/pumpkin-plugin-wit/blueberry-v0.1/plugin.wit
+@@ -0,0 +1,16 @@
++/// What a plugin written for Blueberry declares, on top of `pumpkin:plugin`.
++///
++/// The package is separate so that `pumpkin:plugin` stays as Pumpkin publishes it.
++package blueberry:plugin@0.1.0;
++
++/// Exporting this interface is what makes a component a Blueberry plugin.
++interface metadata {
++    /// The unstable areas of the Blueberry API the plugin uses, logged when it loads.
++    ///
++    /// A pure snapshot: it must not call host imports.
++    experimental-areas: func() -> list<string>;
++}
++
++world blueberry-plugin {
++    export metadata;
++}
+diff --git a/crates/pumpkin-wasm-host/src/lib.rs b/crates/pumpkin-wasm-host/src/lib.rs
+index ca16b517d..579c50259 100644
+--- a/crates/pumpkin-wasm-host/src/lib.rs
++++ b/crates/pumpkin-wasm-host/src/lib.rs
+@@ -264,11 +264,15 @@ impl PluginLoader for WasmPluginLoader {
+                 .binding_language
+                 .clone()
+                 .unwrap_or_else(|| "wasm".to_string());
++            let data = WasmLoaderData {
++                language,
++                blueberry_api: plugin.blueberry_version.clone(),
++            };
+ 
+             Ok((
+                 Arc::new(WasmPluginHandle(plugin)) as Arc<dyn CorePlugin>,
+                 metadata,
+-                Box::new(HashedPluginData::new(&bytes, Box::new(language)))
++                Box::new(HashedPluginData::new(&bytes, Box::new(data)))
+                     as Box<dyn Any + Send + Sync>,
+             ))
+         })
+@@ -277,7 +281,8 @@ impl PluginLoader for WasmPluginLoader {
+     fn can_load(&self, path: &Path) -> bool {
+         let ext = path.extension().unwrap_or_default();
+ 
+-        ext.eq_ignore_ascii_case("wasm")
++        // `.bbmc` is only a name for whoever handles the files; it loads like `.wasm`.
++        ext.eq_ignore_ascii_case("wasm") || ext.eq_ignore_ascii_case("bbmc")
+     }
+ 
+     fn unload(&self, _data: Box<dyn Any + Send + Sync>) -> PluginUnloadFuture<'_> {
+@@ -298,7 +303,13 @@ impl PluginLoader for WasmPluginLoader {
+     }
+ 
+     fn binding_language(&self, data: &(dyn Any + Send + Sync)) -> Option<String> {
+-        data.downcast_ref::<String>().cloned()
++        data.downcast_ref::<WasmLoaderData>()
++            .map(|data| data.language.clone())
++    }
++
++    fn blueberry_api(&self, data: &(dyn Any + Send + Sync)) -> Option<String> {
++        data.downcast_ref::<WasmLoaderData>()
++            .and_then(|data| data.blueberry_api.clone())
+     }
+ }
+ 
+@@ -1137,6 +1148,7 @@ pub async fn init_plugin(
+     plugin_pre: PluginPre<PluginHostState>,
+     legacy_sync_reentry: &LegacySyncReentry,
+     cache_dir: &std::path::Path,
++    blueberry_version: Option<&str>,
+ ) -> Result<(Plugin, Store<PluginHostState>, PluginMetadata), PluginInitError> {
+     let mut store = Store::new(
+         engine,
+@@ -1146,10 +1158,12 @@ pub async fn init_plugin(
+         },
+     );
+     store.limiter(|state| &mut state.limits);
+-    let plugin = legacy_sync_reentry
+-        .scope_bootstrap(plugin_pre.instantiate_async(&mut store))
++    let instance = legacy_sync_reentry
++        .scope_bootstrap(plugin_pre.instance_pre().instantiate_async(&mut store))
+         .await
+         .map_err(PluginInitError::InstantiationFailed)?;
++    let plugin = bindings::Plugin::new(&mut store, &instance)
++        .map_err(PluginInitError::InstantiationFailed)?;
+ 
+     store
+         .run_concurrent(async |accessor| {
+@@ -1188,9 +1202,51 @@ pub async fn init_plugin(
+         .permissions
+         .clone_from(&metadata.permissions);
+ 
++    if let Some(version) = blueberry_version {
++        let areas = legacy_sync_reentry
++            .scope_bootstrap(experimental_areas(&mut store, &instance, version))
++            .await
++            .map_err(PluginInitError::BlueberryMetadataFailed)?;
++        if !areas.is_empty() {
++            warn!(
++                "Plugin {} uses experimental parts of the Blueberry API, which may change: {}",
++                metadata.name,
++                areas.join(", ")
++            );
++        }
++    }
++
+     Ok((Plugin::Wasm(Box::new(plugin)), store, metadata))
+ }
+ 
++/// Calls `experimental-areas` of the `blueberry:plugin/metadata` the component exports.
++async fn experimental_areas(
++    store: &mut Store<PluginHostState>,
++    instance: &wasmtime::component::Instance,
++    version: &str,
++) -> wasmtime::Result<Vec<String>> {
++    let interface = format!("blueberry:plugin/metadata@{version}");
++    let missing = || wasmtime::Error::msg(format!("{interface} has no experimental-areas"));
++    let parent = instance
++        .get_export_index(&mut *store, None, &interface)
++        .ok_or_else(missing)?;
++    let function = instance
++        .get_export_index(&mut *store, Some(&parent), "experimental-areas")
++        .ok_or_else(missing)?;
++    let function = instance.get_typed_func::<(), (Vec<String>,)>(&mut *store, function)?;
++    let (areas,) = function.call_async(store, ()).await?;
++    Ok(areas)
++}
++
++/// What the loader keeps about a loaded WebAssembly plugin.
++struct WasmLoaderData {
++    language: String,
++    blueberry_api: Option<String>,
++}
++
++#[cfg(test)]
++mod platform_tests;
++
+ #[cfg(test)]
+ mod tests {
+     use super::WasmPluginLoader;
+diff --git a/crates/pumpkin-wasm-host/src/platform_tests.rs b/crates/pumpkin-wasm-host/src/platform_tests.rs
+new file mode 100644
+index 000000000..14887f192
+--- /dev/null
++++ b/crates/pumpkin-wasm-host/src/platform_tests.rs
+@@ -0,0 +1,72 @@
++//! Loads one Blueberry plugin and one Pumpkin plugin through the real plugin runtime.
++//!
++//! The fixtures are compiled for `wasm32-wasip3`, so this needs
++//! `rustup target add wasm32-wasip3`.
++
++#![cfg(not(target_os = "android"))]
++
++use std::{path::Path, path::PathBuf, process::Command, sync::Arc};
++
++use pumpkin_core::plugin::loader::PluginLoader;
++
++use crate::{
++    WasmPluginLoader,
++    concurrent_store::{LegacySyncReentry, TokioSpawner},
++    runtime::PluginRuntime,
++    scheduler::TaskScheduler,
++};
++
++fn build_fixture(name: &str) -> PathBuf {
++    let target_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/platform-fixtures");
++    let status = Command::new(env!("CARGO"))
++        .args(["build", "--locked", "--package", "blueberry-plugin-api"])
++        .args([
++            "--example",
++            name,
++            "--target",
++            "wasm32-wasip3",
++            "--target-dir",
++        ])
++        .arg(&target_dir)
++        .status()
++        .expect("failed to run cargo to build the fixture");
++    assert!(status.success(), "building {name} failed");
++    target_dir.join(format!("wasm32-wasip3/debug/examples/{name}.wasm"))
++}
++
++async fn load(runtime: &PluginRuntime, path: &Path) -> (String, Option<String>) {
++    let bytes = std::fs::read(path).unwrap();
++    let (plugin, metadata) = runtime.init_plugin(path, &bytes, false).await.unwrap();
++    (metadata.name, plugin.blueberry_version.clone())
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_blueberry_and_a_pumpkin_plugin_load_side_by_side() {
++    let blueberry = build_fixture("blueberry_fixture");
++    let pumpkin = build_fixture("pumpkin_fixture");
++    let cache = tempfile::tempdir().unwrap();
++    let runtime = PluginRuntime::new(
++        cache.path().join("plugin.wasm"),
++        LegacySyncReentry::default(),
++        Arc::new(TaskScheduler::new()),
++        Arc::new(TokioSpawner::new(tokio::runtime::Handle::current())),
++    )
++    .unwrap();
++
++    assert_eq!(
++        load(&runtime, &blueberry).await,
++        ("blueberry-fixture".to_string(), Some("0.1.0".to_string()))
++    );
++    assert_eq!(
++        load(&runtime, &pumpkin).await,
++        ("pumpkin-fixture".to_string(), None)
++    );
++}
++
++#[test]
++fn a_bbmc_file_loads_like_a_wasm_file() {
++    let loader = WasmPluginLoader::new(false);
++    assert!(loader.can_load(Path::new("plugins/claims.bbmc")));
++    assert!(loader.can_load(Path::new("plugins/claims.wasm")));
++    assert!(!loader.can_load(Path::new("plugins/claims.txt")));
++}
+diff --git a/crates/pumpkin-wasm-host/src/plugin.rs b/crates/pumpkin-wasm-host/src/plugin.rs
+index f8c197a94..0a715fe63 100644
+--- a/crates/pumpkin-wasm-host/src/plugin.rs
++++ b/crates/pumpkin-wasm-host/src/plugin.rs
+@@ -13,6 +13,10 @@ pub enum PluginInitError {
+     UnknownApiVersion(),
+     #[error("Plugin is built against an unsupported version of the API: {0}")]
+     UnsupportedApiVersion(String),
++    #[error("Plugin is built against an unsupported version of the Blueberry API: {0}")]
++    UnsupportedBlueberryApiVersion(String),
++    #[error("Calling the Blueberry metadata of the plugin failed: {0}")]
++    BlueberryMetadataFailed(wasmtime::Error),
+     #[error("Plugin was built against a different iteration of the API: {0}")]
+     ApiMismatch(wasmtime::Error),
+     #[error("Failed to read plugin file: {0}")]
+@@ -48,6 +52,9 @@ pub struct ComponentNames {
+     pub metadata_version: Option<String>,
+     /// The guest binding language inferred from the WebAssembly `producers` custom section.
+     pub binding_language: Option<String>,
++    /// The version of the exported `blueberry:plugin/metadata` interface. A component that
++    /// exports it is a Blueberry plugin, whatever its file is called.
++    pub blueberry_version: Option<String>,
+ }
+ 
+ /// Scans the top-level imports and exports of a component binary, along with any `producers`
+@@ -74,6 +81,9 @@ pub fn scan_component_names(wasm_bytes: &[u8]) -> Result<ComponentNames, PluginI
+                     if let Some(version) = name.strip_prefix("pumpkin:plugin/metadata@") {
+                         names.metadata_version = Some(version.to_owned());
+                     }
++                    if let Some(version) = name.strip_prefix("blueberry:plugin/metadata@") {
++                        names.blueberry_version = Some(version.to_owned());
++                    }
+                 }
+             }
+             wasmparser::Payload::CustomSection(section) => {
+@@ -204,6 +214,8 @@ pub struct WasmPlugin {
+     pub plugin_instance: Arc<dyn Any + Send + Sync>,
+     pub api_version: String,
+     pub binding_language: Option<String>,
++    /// The Blueberry API version the plugin declares; `None` for a Pumpkin plugin.
++    pub blueberry_version: Option<String>,
+     pub store: LegacyStore,
+     pub task_scheduler: Arc<TaskScheduler>,
+ }
+@@ -229,7 +241,10 @@ impl Drop for WasmPlugin {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use wasm_encoder::{ComponentBuilder, Module, ProducersField, ProducersSection};
++    use wasm_encoder::{
++        ComponentBuilder, ComponentExportKind, ComponentTypeRef, InstanceType, Module,
++        ProducersField, ProducersSection,
++    };
+ 
+     use super::scan_component_names;
+ 
+@@ -322,6 +337,24 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn scan_reads_the_blueberry_declaration() {
++        let mut component = ComponentBuilder::default();
++        let ty = component.type_instance(None, &InstanceType::new());
++        let instance = component.import("unused:dep/dep@0.0.1", ComponentTypeRef::Instance(ty));
++        component.export(
++            "blueberry:plugin/metadata@0.1.0",
++            ComponentExportKind::Instance,
++            instance,
++            None,
++        );
++        let names = scan_component_names(&component.finish()).unwrap();
++        assert_eq!(names.blueberry_version.as_deref(), Some("0.1.0"));
++
++        let plain = scan_component_names(&ComponentBuilder::default().finish()).unwrap();
++        assert_eq!(plain.blueberry_version, None);
++    }
++
+     #[test]
+     fn scan_rejects_bytes_that_are_not_a_component() {
+         assert!(scan_component_names(b"not wasm").is_err());
+diff --git a/crates/pumpkin-wasm-host/src/runtime.rs b/crates/pumpkin-wasm-host/src/runtime.rs
+index f7aaddd56..811531906 100644
+--- a/crates/pumpkin-wasm-host/src/runtime.rs
++++ b/crates/pumpkin-wasm-host/src/runtime.rs
+@@ -136,7 +136,11 @@ impl PluginRuntime {
+         let stripped = signature::strip_pumpkin_sections(wasm_bytes);
+         let wasm_bytes = stripped.as_deref().unwrap_or(wasm_bytes);
+ 
+-        let (api_version, binding_language) = inspect_plugin(wasm_bytes)?;
++        let PluginIdentity {
++            api_version,
++            binding_language,
++            blueberry_version,
++        } = inspect_plugin(wasm_bytes)?;
+         let engine = &self.engine;
+         let component = load_component(engine, wasm_bytes, &self.cache_dir)?;
+ 
+@@ -154,6 +158,7 @@ impl PluginRuntime {
+                 plugin_pre,
+                 &self.legacy_sync_reentry,
+                 &self.cache_dir,
++                blueberry_version.as_deref(),
+             )
+             .await?;
+             (
+@@ -174,6 +179,7 @@ impl PluginRuntime {
+             plugin_instance,
+             api_version,
+             binding_language,
++            blueberry_version,
+             store,
+             task_scheduler: Arc::clone(&self.task_scheduler),
+         });
+@@ -261,6 +267,7 @@ pub async fn init_native_plugin<P: AsRef<Path>>(
+             plugin_instance: Arc::clone(&plugin) as Arc<dyn Any + Send + Sync>,
+             api_version,
+             binding_language: Some("native-wit".to_string()),
++            blueberry_version: None,
+             store,
+             task_scheduler,
+         });
+@@ -334,7 +341,7 @@ where
+ 
+ /// Reads the plugin's API version and detected binding language from its bytes, before choosing
+ /// the engine to compile it on.
+-fn inspect_plugin(wasm_bytes: &[u8]) -> Result<(String, Option<String>), PluginInitError> {
++fn inspect_plugin(wasm_bytes: &[u8]) -> Result<PluginIdentity, PluginInitError> {
+     let names = scan_component_names(wasm_bytes)?;
+     let Some(version) = names.metadata_version else {
+         return Err(PluginInitError::UnknownApiVersion());
+@@ -347,12 +354,30 @@ fn inspect_plugin(wasm_bytes: &[u8]) -> Result<(String, Option<String>), PluginI
+     } else {
+         return Err(PluginInitError::UnsupportedApiVersion(version));
+     };
+-    Ok((api_version, names.binding_language))
++    if let Some(version) = names.blueberry_version.as_deref()
++        && !version.starts_with("0.1.")
++    {
++        return Err(PluginInitError::UnsupportedBlueberryApiVersion(
++            version.to_owned(),
++        ));
++    }
++    Ok(PluginIdentity {
++        api_version,
++        binding_language: names.binding_language,
++        blueberry_version: names.blueberry_version,
++    })
++}
++
++/// What a component says it is, read before it is compiled.
++struct PluginIdentity {
++    api_version: String,
++    binding_language: Option<String>,
++    blueberry_version: Option<String>,
+ }
+ 
+ #[cfg(test)]
+ fn plugin_api_version(wasm_bytes: &[u8]) -> Result<String, PluginInitError> {
+-    inspect_plugin(wasm_bytes).map(|(api_version, _)| api_version)
++    inspect_plugin(wasm_bytes).map(|identity| identity.api_version)
+ }
+ 
+ /// Builds the engine with component concurrency enabled.
