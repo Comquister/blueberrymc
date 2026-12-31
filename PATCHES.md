@@ -68,6 +68,12 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: entrada do jogador no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hears when a player turns, and left clicks on entities only the client knows
+
+Claude-Session: https://claude.ai/code/session_01DXommRVRyuuY1emuXtdnEJ
+
 ## desempenho
 
 ### desempenho: chunks e mundo
