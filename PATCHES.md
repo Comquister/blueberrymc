@@ -68,6 +68,14 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: explosoes, projeteis e morte de mobs no WebAssembly
+
+- feat(wasm): a WebAssembly plugin sets off an explosion of an entity, and create-explosion honours create-fire
+- feat(wasm): a WebAssembly plugin shoots a projectile of an entity
+- feat(wasm): the death event names the killer, the cause and what drops, and a lethal blow can be cancelled
+
+Claude-Session: https://claude.ai/code/session_01DXommRJfaVq2vgXmiVjapP
+
 ## desempenho
 
 ### desempenho: chunks e mundo

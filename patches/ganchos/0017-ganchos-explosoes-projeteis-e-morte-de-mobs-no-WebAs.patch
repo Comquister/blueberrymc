@@ -1,0 +1,479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:18:09 +0000
+Subject: [PATCH 17/17] ganchos: explosoes, projeteis e morte de mobs no
+ WebAssembly
+
+- feat(wasm): a WebAssembly plugin sets off an explosion of an entity, and create-explosion honours create-fire
+- feat(wasm): a WebAssembly plugin shoots a projectile of an entity
+- feat(wasm): the death event names the killer, the cause and what drops, and a lethal blow can be cancelled
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommRJfaVq2vgXmiVjapP
+---
+ .../src/entity/projectile/launch.rs           | 108 ++++++++++++++++++
+ .../pumpkin-core/src/entity/projectile/mod.rs |   1 +
+ crates/pumpkin-plugin-api/src/events/kinds.rs |   1 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      |  29 ++++-
+ crates/pumpkin-plugin-wit/v0.2/world.wit      |   9 ++
+ crates/pumpkin-wasm-host/src/context.rs       |   2 +
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |   4 +
+ crates/pumpkin-wasm-host/src/events/entity.rs |  45 +++++++-
+ crates/pumpkin-wasm-host/src/events/mod.rs    |   5 +
+ crates/pumpkin-wasm-host/src/world.rs         |  86 ++++++++++++--
+ 10 files changed, 278 insertions(+), 12 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/entity/projectile/launch.rs
+
+diff --git a/crates/pumpkin-core/src/entity/projectile/launch.rs b/crates/pumpkin-core/src/entity/projectile/launch.rs
+new file mode 100644
+index 000000000..3d38aafd3
+--- /dev/null
++++ b/crates/pumpkin-core/src/entity/projectile/launch.rs
+@@ -0,0 +1,108 @@
++//! Shooting a projectile by its type, for plugins.
++
++use std::sync::Arc;
++
++use pumpkin_data::entity::EntityType;
++use pumpkin_util::math::vector3::Vector3;
++use uuid::Uuid;
++
++use crate::entity::{Entity, EntityBase};
++use crate::plugin::api::events::entity::projectile_launch::ProjectileLaunchEvent;
++use crate::world::World;
++
++use super::{
++    ThrownItemEntity, arrow::ArrowEntity, dragon_fireball::DragonFireballEntity, egg::EggEntity,
++    ender_pearl::EnderPearlEntity, experience_bottle::ExperienceBottleEntity,
++    fireball::FireballEntity, ice_ball::IceBallEntity, lingering_potion::LingeringPotionEntity,
++    llama_spit::LlamaSpitEntity, small_fireball::SmallFireballEntity, snowball::SnowballEntity,
++    splash_potion::SplashPotionEntity, trident::TridentEntity, wind_charge::WindChargeEntity,
++    wither_skull::WitherSkullEntity,
++};
++
++/// Shoots a projectile of `entity_type` owned by `shooter` from `position`, after asking the
++/// plugins (`ProjectileLaunchEvent`). `None` when the type cannot be shot, or a plugin said no.
++pub fn launch_projectile(
++    world: &Arc<World>,
++    shooter: &Entity,
++    entity_type: &'static EntityType,
++    position: Vector3<f64>,
++    velocity: Vector3<f64>,
++) -> Option<Arc<dyn EntityBase>> {
++    let entity = Entity::from_uuid(Uuid::new_v4(), world.clone(), position, entity_type);
++    let projectile = build(entity, shooter, velocity)?;
++
++    let launched = projectile.get_entity();
++    // Some of the constructors move the projectile to the shooter's eyes.
++    launched.set_pos(position);
++    // Fireballs and skulls start at their own acceleration; the caller's speed wins.
++    launched.set_velocity(velocity);
++    let horizontal = velocity.horizontal_length();
++    launched.set_rotation(
++        velocity.x.atan2(velocity.z).to_degrees() as f32,
++        velocity.y.atan2(horizontal).to_degrees() as f32,
++    );
++
++    if let Some(server) = world.server.upgrade() {
++        let event = server.plugin_manager.fire_blocking(
++            &server,
++            ProjectileLaunchEvent::new(launched.entity_id, Some(shooter.entity_id)),
++        );
++        if event.cancelled {
++            return None;
++        }
++    }
++    world
++        .spawn_entity(projectile.clone())
++        .then_some(projectile)
++}
++
++/// The projectile itself. None of these constructors fires `ProjectileLaunchEvent`.
++fn build(entity: Entity, shooter: &Entity, direction: Vector3<f64>) -> Option<Arc<dyn EntityBase>> {
++    let kind = entity.entity_type.id;
++    let projectile: Arc<dyn EntityBase> = match kind {
++        id if id == EntityType::ARROW.id || id == EntityType::SPECTRAL_ARROW.id => {
++            Arc::new(ArrowEntity::new(entity, Some(shooter)))
++        }
++        id if id == EntityType::TRIDENT.id => {
++            Arc::new(TridentEntity::new(entity, Some(shooter)))
++        }
++        id if id == EntityType::SNOWBALL.id => Arc::new(SnowballEntity::new_shot(entity, shooter)),
++        id if id == EntityType::ICE_BALL.id => Arc::new(IceBallEntity::new_shot(entity, shooter)),
++        id if id == EntityType::EGG.id => Arc::new(EggEntity::new_shot(entity, shooter)),
++        id if id == EntityType::ENDER_PEARL.id => {
++            Arc::new(EnderPearlEntity::new_shot(entity, shooter))
++        }
++        id if id == EntityType::SPLASH_POTION.id => {
++            Arc::new(SplashPotionEntity::new_shot(entity, shooter))
++        }
++        id if id == EntityType::LINGERING_POTION.id => {
++            Arc::new(LingeringPotionEntity::new_shot(entity, shooter))
++        }
++        id if id == EntityType::EXPERIENCE_BOTTLE.id => {
++            Arc::new(ExperienceBottleEntity::new_shot(entity, shooter))
++        }
++        id if id == EntityType::LLAMA_SPIT.id => {
++            Arc::new(LlamaSpitEntity::new_shot(entity, shooter))
++        }
++        id if id == EntityType::FIREBALL.id => {
++            Arc::new(FireballEntity::new_shot(entity, shooter, direction))
++        }
++        id if id == EntityType::SMALL_FIREBALL.id => {
++            Arc::new(SmallFireballEntity::new_shot(entity, shooter, direction))
++        }
++        id if id == EntityType::DRAGON_FIREBALL.id => {
++            Arc::new(DragonFireballEntity::new_shot(entity, shooter, direction))
++        }
++        id if id == EntityType::WITHER_SKULL.id => Arc::new(WitherSkullEntity::new_shot(
++            entity, shooter, false, direction,
++        )),
++        id if id == EntityType::WIND_CHARGE.id => Arc::new(WindChargeEntity::new_normal(
++            ThrownItemEntity::owned(entity, shooter, 0.0),
++        )),
++        id if id == EntityType::BREEZE_WIND_CHARGE.id => Arc::new(WindChargeEntity::new_breeze(
++            ThrownItemEntity::owned(entity, shooter, 0.0),
++        )),
++        _ => return None,
++    };
++    Some(projectile)
++}
+diff --git a/crates/pumpkin-core/src/entity/projectile/mod.rs b/crates/pumpkin-core/src/entity/projectile/mod.rs
+index ecdddde15..8e268c8c1 100644
+--- a/crates/pumpkin-core/src/entity/projectile/mod.rs
++++ b/crates/pumpkin-core/src/entity/projectile/mod.rs
+@@ -27,6 +27,7 @@ pub mod fireball;
+ pub mod firework_rocket;
+ pub mod fishing_bobber;
+ pub mod ice_ball;
++pub mod launch;
+ pub mod lingering_potion;
+ pub mod llama_spit;
+ pub mod owner;
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index d73ee7e0a..959e9dfa0 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -66,6 +66,7 @@ event_kinds! {
+         ChunkSendEvent => ChunkSend, get_chunk_send, set_chunk_send;
+         EntityDamageEvent => EntityDamage, get_entity_damage, set_entity_damage;
+         EntityDeathEvent => EntityDeath, get_entity_death, set_entity_death;
++        EntityPreDeathEvent => EntityPreDeath, get_entity_pre_death, set_entity_pre_death;
+         PlayerDeathEvent => PlayerDeath, get_player_death, set_player_death;
+         EntitySpawnEvent => EntitySpawn, get_entity_spawn, set_entity_spawn;
+         EntityCombustEvent => EntityCombust, get_entity_combust, set_entity_combust;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index 24a944348..90765dddc 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -536,9 +536,32 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// An entity died, before it drops its loot and experience. Not cancellable.
+     record entity-death-event {
+         entity-id: s32,
+-        dropped-exp: s32
++        /// What is here when the handlers return is what drops.
++        dropped-exp: s32,
++        /// Who is credited with the kill: the attacker, or the owner of a projectile.
++        killer-id: option<s32>,
++        /// What dealt the final blow itself: the arrow, or the attacker in melee.
++        direct-id: option<s32>,
++        damage-type: option<damage-type>,
++        killed-by-player: bool,
++        /// Set to `false` to drop nothing from the loot table.
++        drop-loot: bool,
++        /// Set to `false` to drop nothing of what the entity wears.
++        drop-equipment: bool
++    }
++
++    /// A blow would take an entity's health to zero. Cancel it and the entity lives on with
++    /// `health`.
++    record entity-pre-death-event {
++        entity-id: s32,
++        killer-id: option<s32>,
++        direct-id: option<s32>,
++        damage-type: damage-type,
++        health: f32,
++        cancelled: bool
+     }
+ 
+     record player-death-event {
+@@ -2171,6 +2194,7 @@ interface event {
+         chunk-send,
+         entity-damage,
+         entity-death,
++        entity-pre-death,
+         player-death,
+         entity-spawn,
+         entity-combust,
+@@ -2585,6 +2609,9 @@ interface event {
+         get-entity-death: func() -> result<entity-death-event>;
+         set-entity-death: func(data: entity-death-event) -> result;
+ 
++        get-entity-pre-death: func() -> result<entity-pre-death-event>;
++        set-entity-pre-death: func(data: entity-pre-death-event) -> result;
++
+         get-player-death: func() -> result<player-death-event>;
+         set-player-death: func(data: player-death-event) -> result;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/world.wit b/crates/pumpkin-plugin-wit/v0.2/world.wit
+index fd24bc2df..8fa8e47fb 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/world.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/world.wit
+@@ -1083,6 +1083,15 @@ interface %world {
+         /// Creates an explosion at the specified position.
+         create-explosion: async func(pos: position, power: f32, create-fire: bool, interaction: explosion-interaction);
+ 
++        /// An explosion of `source`: it is credited with the damage and `entity-explode` is asked
++        /// before any block breaks.
++        create-explosion-from: async func(source: borrow<entity>, pos: position, power: f32, create-fire: bool, interaction: explosion-interaction);
++
++        /// Shoots a projectile of `shooter` from `pos`. The velocity is in blocks per tick.
++        /// Fireballs and wither skulls take its direction and keep accelerating along it.
++        /// `none` when the type cannot be shot or a plugin cancelled `projectile-launch`.
++        launch-projectile: async func(shooter: borrow<entity>, entity-type: entity-type, pos: position, velocity: position) -> option<entity>;
++
+         /// Returns the sea level of this world.
+         get-sea-level: func() -> s32;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index d981209d2..d2e937ecc 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -91,6 +91,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+             entity_damage_by_block::EntityDamageByBlockEvent,
+             entity_damage_by_entity::EntityDamageByEntityEvent,
+             entity_death::{EntityDeathEvent, PlayerDeathEvent},
++            entity_pre_death::EntityPreDeathEvent,
+             entity_dismount::EntityDismountEvent,
+             entity_drop_item::EntityDropItemEvent,
+             entity_dye::EntityDyeEvent,
+@@ -383,6 +384,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         EventType::EntityDamageByBlock => EntityDamageByBlockEvent::get_name_static(),
+         EventType::EntityDamageByEntity => EntityDamageByEntityEvent::get_name_static(),
+         EventType::EntityDeath => EntityDeathEvent::get_name_static(),
++        EventType::EntityPreDeath => EntityPreDeathEvent::get_name_static(),
+         EventType::PlayerDeath => PlayerDeathEvent::get_name_static(),
+         EventType::EntityDismount => EntityDismountEvent::get_name_static(),
+         EventType::EntityDropItem => EntityDropItemEvent::get_name_static(),
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index ab819b00c..9e6094d72 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -427,6 +427,10 @@ impl CleanupEvent for wit_event::EntityDeathEvent {
+     fn cleanup_event(&self, _state: &mut PluginHostState) {}
+ }
+ 
++impl CleanupEvent for wit_event::EntityPreDeathEvent {
++    fn cleanup_event(&self, _state: &mut PluginHostState) {}
++}
++
+ impl CleanupEvent for wit_event::PlayerDeathEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_player(state, &self.player);
+diff --git a/crates/pumpkin-wasm-host/src/events/entity.rs b/crates/pumpkin-wasm-host/src/events/entity.rs
+index 7b2b35516..a0d28f625 100644
+--- a/crates/pumpkin-wasm-host/src/events/entity.rs
++++ b/crates/pumpkin-wasm-host/src/events/entity.rs
+@@ -23,6 +23,7 @@ use crate::{
+         EntityDamageByBlockEvent as EntityDamageByBlockEventData,
+         EntityDamageByEntityEvent as EntityDamageByEntityEventData,
+         EntityDamageEvent as EntityDamageEventData, EntityDeathEvent as EntityDeathEventData,
++        EntityPreDeathEvent as EntityPreDeathEventData,
+         EntityDismountEvent as EntityDismountEventData,
+         EntityDropItemEvent as EntityDropItemEventData, EntityDyeEvent as EntityDyeEventData,
+         EntityEnterBlockEvent as EntityEnterBlockEventData,
+@@ -91,6 +92,7 @@ use pumpkin_core::plugin::entity::{
+     entity_damage_by_block::EntityDamageByBlockEvent,
+     entity_damage_by_entity::EntityDamageByEntityEvent,
+     entity_death::{EntityDeathEvent, PlayerDeathEvent},
++    entity_pre_death::EntityPreDeathEvent,
+     entity_drop_item::EntityDropItemEvent,
+     entity_enter_block::EntityEnterBlockEvent,
+     entity_exhaustion::EntityExhaustionEvent,
+@@ -174,11 +176,52 @@ impl ToFromWasmEvent for EntityDeathEvent {
+         Self::Wit {
+             entity_id: self.entity_id,
+             dropped_exp: self.dropped_exp,
++            killer_id: self.killer_id,
++            direct_id: self.direct_id,
++            damage_type: self.damage_type.as_ref().map(to_wit_damage_type),
++            killed_by_player: self.killed_by_player,
++            drop_loot: self.drop_loot,
++            drop_equipment: self.drop_equipment,
+         }
+     }
+ 
+     fn from_wasm_event(data: Self::Wit, _state: &mut PluginHostState) -> Self {
+-        Self::new(data.entity_id, data.dropped_exp)
++        Self {
++            entity_id: data.entity_id,
++            dropped_exp: data.dropped_exp,
++            killer_id: data.killer_id,
++            direct_id: data.direct_id,
++            damage_type: data.damage_type.map(from_wit_damage_type),
++            killed_by_player: data.killed_by_player,
++            drop_loot: data.drop_loot,
++            drop_equipment: data.drop_equipment,
++        }
++    }
++}
++
++impl ToFromWasmEvent for EntityPreDeathEvent {
++    type Wit = EntityPreDeathEventData;
++
++    fn to_wasm_event(&self, _state: &mut PluginHostState) -> Self::Wit {
++        Self::Wit {
++            entity_id: self.entity_id,
++            killer_id: self.killer_id,
++            direct_id: self.direct_id,
++            damage_type: to_wit_damage_type(&self.damage_type),
++            health: self.health,
++            cancelled: self.cancelled,
++        }
++    }
++
++    fn from_wasm_event(data: Self::Wit, _state: &mut PluginHostState) -> Self {
++        Self {
++            entity_id: data.entity_id,
++            killer_id: data.killer_id,
++            direct_id: data.direct_id,
++            damage_type: from_wit_damage_type(data.damage_type),
++            health: data.health,
++            cancelled: data.cancelled,
++        }
+     }
+ }
+ 
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index 1f5cd881b..186a80f3d 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -475,6 +475,11 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_entity_death,
+         set_entity_death
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::entity::EntityPreDeathEvent,
++        get_entity_pre_death,
++        set_entity_pre_death
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::entity::PlayerDeathEvent,
+         get_player_death,
+diff --git a/crates/pumpkin-wasm-host/src/world.rs b/crates/pumpkin-wasm-host/src/world.rs
+index e0b67dfe3..3c5a4e74c 100644
+--- a/crates/pumpkin-wasm-host/src/world.rs
++++ b/crates/pumpkin-wasm-host/src/world.rs
+@@ -9,6 +9,7 @@ use pumpkin_util::math::position::BlockPos;
+ use pumpkin_world::chunk::ChunkHeightmapType;
+ use pumpkin_world::chunk::io::Dirtiable;
+ use pumpkin_world::world::BlockFlags;
++use pumpkin_core::world::explosion::Explosion;
+ use std::sync::{Arc, Mutex as StdMutex};
+ use wasmtime::component::{Accessor, HasSelf, Resource};
+ 
+@@ -1729,6 +1730,18 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
+ }
+ 
+ /// Cubes only get their size and matching stats when their spawn is finalized.
++const fn from_wit_explosion_interaction(
++    interaction: pumpkin::plugin::world::ExplosionInteraction,
++) -> ExplosionInteraction {
++    match interaction {
++        pumpkin::plugin::world::ExplosionInteraction::None => ExplosionInteraction::None,
++        pumpkin::plugin::world::ExplosionInteraction::Block => ExplosionInteraction::Block,
++        pumpkin::plugin::world::ExplosionInteraction::Mob => ExplosionInteraction::Mob,
++        pumpkin::plugin::world::ExplosionInteraction::Tnt => ExplosionInteraction::Tnt,
++        pumpkin::plugin::world::ExplosionInteraction::Trigger => ExplosionInteraction::Trigger,
++    }
++}
++
+ fn size_cube_mob(
+     entity: &Arc<dyn pumpkin_core::entity::EntityBase>,
+     world: &Arc<pumpkin_core::world::World>,
+@@ -1941,19 +1954,72 @@ impl pumpkin::plugin::world::HostWorldWithStore<PluginHostState> for HasSelf<Plu
+         world: Resource<World>,
+         pos: pumpkin::plugin::common::Position,
+         power: f32,
+-        _create_fire: bool,
++        create_fire: bool,
+         interaction: pumpkin::plugin::world::ExplosionInteraction,
+     ) -> wasmtime::Result<()> {
+         let world = accessor.with(|mut host| world_from_state(host.get(), &world))?;
+-        let interaction = match interaction {
+-            pumpkin::plugin::world::ExplosionInteraction::None => ExplosionInteraction::None,
+-            pumpkin::plugin::world::ExplosionInteraction::Block => ExplosionInteraction::Block,
+-            pumpkin::plugin::world::ExplosionInteraction::Mob => ExplosionInteraction::Mob,
+-            pumpkin::plugin::world::ExplosionInteraction::Tnt => ExplosionInteraction::Tnt,
+-            pumpkin::plugin::world::ExplosionInteraction::Trigger => ExplosionInteraction::Trigger,
+-        };
+-        let pos = pumpkin_util::math::vector3::Vector3::new(pos.0, pos.1, pos.2);
+-        run_blocking(accessor, move || world.explode(pos, power, interaction)).await
++        let interaction = from_wit_explosion_interaction(interaction);
++        let pos = super::events::from_wasm_position(pos);
++        run_blocking(accessor, move || {
++            let explosion = Explosion::new(power, pos, world.get_block_interaction(interaction))
++                .with_fire(create_fire);
++            world.run_explosion(&explosion);
++        })
++        .await
++    }
++
++    async fn create_explosion_from(
++        accessor: &Accessor<PluginHostState, Self>,
++        world: Resource<World>,
++        source: Resource<pumpkin::plugin::world::Entity>,
++        pos: WitPosition,
++        power: f32,
++        create_fire: bool,
++        interaction: pumpkin::plugin::world::ExplosionInteraction,
++    ) -> wasmtime::Result<()> {
++        let (world, source) = accessor.with(|mut host| -> wasmtime::Result<_> {
++            let state = host.get();
++            let world = world_from_state(state, &world)?;
++            Ok((world, state.get(&source)?.clone()))
++        })?;
++        let interaction = from_wit_explosion_interaction(interaction);
++        let pos = super::events::from_wasm_position(pos);
++        run_blocking(accessor, move || {
++            let explosion = Explosion::new(power, pos, world.get_block_interaction(interaction))
++                .with_fire(create_fire)
++                .with_source(source.as_ref());
++            world.run_explosion(&explosion);
++        })
++        .await
++    }
++
++    async fn launch_projectile(
++        accessor: &Accessor<PluginHostState, Self>,
++        world: Resource<World>,
++        shooter: Resource<pumpkin::plugin::world::Entity>,
++        entity_type: pumpkin::plugin::entity_types::EntityType,
++        pos: WitPosition,
++        velocity: WitPosition,
++    ) -> wasmtime::Result<Option<Resource<pumpkin::plugin::world::Entity>>> {
++        let (world, shooter) = accessor.with(|mut host| -> wasmtime::Result<_> {
++            let state = host.get();
++            let world = world_from_state(state, &world)?;
++            Ok((world, state.get(&shooter)?.clone()))
++        })?;
++        let internal_type = super::entity::from_wit_entity_type(entity_type)?;
++        let pos = super::events::from_wasm_position(pos);
++        let velocity = super::events::from_wasm_position(velocity);
++        let launched = run_blocking(accessor, move || {
++            pumpkin_core::entity::projectile::launch::launch_projectile(
++                &world,
++                shooter.get_entity(),
++                internal_type,
++                pos,
++                velocity,
++            )
++        })
++        .await?;
++        launched.map(|entity| accessor.add_res(entity)).transpose()
+     }
+ 
+     async fn spawn_entity(
