@@ -54,6 +54,12 @@ Gerado por `scripts/rebuild.sh`; não edite à mão.
 
 - feat(hooks): a plugin hears which chunks each player's client holds
 
+### ganchos: chunks do jogador no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hears which chunks each player's client holds
+
+Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
+
 ## desempenho
 
 ### desempenho: chunks e mundo

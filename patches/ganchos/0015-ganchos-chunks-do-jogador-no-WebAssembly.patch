@@ -1,0 +1,364 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:50:38 +0000
+Subject: [PATCH 15/15] ganchos: chunks do jogador no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hears which chunks each player's client holds
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
+---
+ crates/pumpkin-core/src/entity/player.rs      | 19 ++++++-
+ crates/pumpkin-core/src/hooks.rs              | 10 +++-
+ .../src/plugin/api/events/player/mod.rs       |  2 +
+ .../api/events/player/player_chunk_watch.rs   | 28 ++++++++++
+ crates/pumpkin-core/src/plugin/mod.rs         | 11 ++++
+ crates/pumpkin-plugin-api/src/events/kinds.rs |  1 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      | 25 +++++++++
+ crates/pumpkin-wasm-host/src/context.rs       |  2 +
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |  6 ++
+ crates/pumpkin-wasm-host/src/events/mod.rs    |  5 ++
+ crates/pumpkin-wasm-host/src/events/player.rs | 56 +++++++++++++++++++
+ 11 files changed, 162 insertions(+), 3 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/player/player_chunk_watch.rs
+
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index 6df3e9b32..67110675d 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -1626,8 +1626,23 @@ impl Player {
+         else {
+             return;
+         };
+-        if !changes.is_empty() {
+-            crate::hooks::chunks_watched(&player, &changes);
++        if changes.is_empty() {
++            return;
++        }
++        crate::hooks::chunks_watched(&player, &changes);
++        if let Some(server) = world.server.upgrade()
++            && server
++                .plugin_manager
++                .has_handlers::<crate::plugin::player::PlayerChunkWatchEvent>()
++        {
++            server.plugin_manager.fire_blocking(
++                &server,
++                crate::plugin::player::PlayerChunkWatchEvent {
++                    player: player.clone(),
++                    changes,
++                    cancelled: false,
++                },
++            );
+         }
+     }
+ 
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index bfa87cc19..caa6ba795 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -296,10 +296,18 @@ pub type ChunkWatched = dyn Fn(&Arc<Player>, &[ChunkWatch]) + Send + Sync;
+ 
+ pub static CHUNK_WATCH: Slot<ChunkWatched> = Slot::new();
+ 
++/// Set while a plugin handles `PlayerChunkWatchEvent`.
++static CHUNK_WATCH_EVENTS: AtomicBool = AtomicBool::new(false);
++
++/// Called by the plugin manager as handlers of `PlayerChunkWatchEvent` come and go.
++pub fn set_chunk_watch_events(listening: bool) {
++    CHUNK_WATCH_EVENTS.store(listening, Ordering::Relaxed);
++}
++
+ /// `true` while somebody listens: nothing is noted down otherwise.
+ #[must_use]
+ pub fn watches_chunks() -> bool {
+-    CHUNK_WATCH.is_set()
++    CHUNK_WATCH.is_set() || CHUNK_WATCH_EVENTS.load(Ordering::Relaxed)
+ }
+ 
+ /// Tells the chunk watch hook, if one is installed, of `changes`.
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+index 706759f69..61c24ffd5 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+@@ -15,6 +15,7 @@ pub mod player_bed;
+ pub mod player_bucket;
+ pub mod player_bucket_entity;
+ pub mod player_change_world;
++pub mod player_chunk_watch;
+ pub mod player_changed_world;
+ pub mod player_channel;
+ pub mod player_chat;
+@@ -105,6 +106,7 @@ pub use player_elytra_boost::*;
+ pub use player_exp_cooldown_change::*;
+ pub use player_gamemode_change::*;
+ pub use player_harvest_block::*;
++pub use player_chunk_watch::*;
+ pub use player_hide_entity::*;
+ pub use player_input::*;
+ pub use player_interact_at_entity::*;
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/player_chunk_watch.rs b/crates/pumpkin-core/src/plugin/api/events/player/player_chunk_watch.rs
+new file mode 100644
+index 000000000..ece7d94cb
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/player/player_chunk_watch.rs
+@@ -0,0 +1,28 @@
++use pumpkin_macros::{Event, cancellable};
++use std::sync::Arc;
++
++use super::PlayerEvent;
++use crate::entity::player::Player;
++use crate::hooks::ChunkWatch;
++
++/// What changed about the chunks a player's client holds since the last tick, in the order it
++/// happened.
++///
++/// It tells the plugin when a chunk reaches the client or leaves it, so that whatever is drawn per
++/// chunk can follow the player instead of asking where everybody is. It is only a notice: cancelling
++/// it or changing it has no effect.
++#[cancellable]
++#[derive(Event, Clone)]
++pub struct PlayerChunkWatchEvent {
++    /// The player whose client holds the chunks.
++    pub player: Arc<Player>,
++
++    /// The changes, oldest first.
++    pub changes: Vec<ChunkWatch>,
++}
++
++impl PlayerEvent for PlayerChunkWatchEvent {
++    fn get_player(&self) -> &Arc<Player> {
++        &self.player
++    }
++}
+diff --git a/crates/pumpkin-core/src/plugin/mod.rs b/crates/pumpkin-core/src/plugin/mod.rs
+index b8e975dc1..f63122cbc 100644
+--- a/crates/pumpkin-core/src/plugin/mod.rs
++++ b/crates/pumpkin-core/src/plugin/mod.rs
+@@ -42,6 +42,7 @@ use unload::{UnloadGuard, release_library};
+ use crate::{
+     LOGGER_IMPL,
+     net::{bedrock::BedrockVersions, java::JavaVersions},
++    plugin::player::PlayerChunkWatchEvent,
+     plugin::server::packet::{PacketReceivedEvent, PacketSentEvent},
+     server::Server,
+ };
+@@ -2315,6 +2316,7 @@ impl PluginManager {
+             Arc::new(new_handlers)
+         });
+         self.refresh_packet_interest();
++        self.refresh_chunk_watch_interest();
+         removed
+     }
+ 
+@@ -2444,6 +2446,15 @@ impl PluginManager {
+         {
+             self.refresh_packet_interest();
+         }
++        if event_type == PlayerChunkWatchEvent::get_name_static() {
++            self.refresh_chunk_watch_interest();
++        }
++    }
++
++    /// Tells the chunk watch hook whether a plugin handles [`PlayerChunkWatchEvent`], so that what
++    /// the clients hold is only noted down while somebody listens.
++    pub fn refresh_chunk_watch_interest(&self) {
++        crate::hooks::set_chunk_watch_events(self.has_handlers::<PlayerChunkWatchEvent>());
+     }
+ 
+     /// Asks the handlers of the packet events again which packets they want. For a plugin whose
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index 2fa42878f..e49df05f5 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -230,6 +230,7 @@ event_kinds! {
+         PlayerPreLoginEvent => PlayerPreLogin, get_player_pre_login, set_player_pre_login;
+         PlayerRiptideEvent => PlayerRiptide, get_player_riptide, set_player_riptide;
+         PlayerShearEntityEvent => PlayerShearEntity, get_player_shear_entity, set_player_shear_entity;
++        PlayerChunkWatchEvent => PlayerChunkWatch, get_player_chunk_watch, set_player_chunk_watch;
+         PlayerShowEntityEvent => PlayerShowEntity, get_player_show_entity, set_player_show_entity;
+         PlayerSpawnChangeEvent => PlayerSpawnChange, get_player_spawn_change, set_player_spawn_change;
+         PlayerStatisticIncrementEvent => PlayerStatisticIncrement, get_player_statistic_increment, set_player_statistic_increment;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index 1a0a13d64..d4587d1f1 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -1291,6 +1291,27 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// What changed about one chunk, or the whole set, that a player's client holds.
++    variant chunk-watch-change {
++        /// The chunk reached the client (again, when it is re-sent): x and z.
++        watch(tuple<s32, s32>),
++        /// The client no longer holds the chunk: x and z.
++        unwatch(tuple<s32, s32>),
++        /// The player is in this chunk now: x and z.
++        center(tuple<s32, s32>),
++        /// The client threw its whole world away, it holds no chunk and none of the entities
++        /// that were sent to it.
++        reset,
++    }
++
++    /// The changes since the last tick of the chunks a player's client holds, oldest first. It is
++    /// only a notice: changing or cancelling it has no effect.
++    record player-chunk-watch-event {
++        player: player,
++        changes: list<chunk-watch-change>,
++        cancelled: bool
++    }
++
+     record player-show-entity-event {
+         player: player,
+         entity-id: s32,
+@@ -2328,6 +2349,7 @@ interface event {
+         player-riptide,
+         player-shear-entity,
+         player-show-entity,
++        player-chunk-watch,
+         player-spawn-change,
+         player-statistic-increment,
+         player-swap-hands,
+@@ -3141,6 +3163,9 @@ interface event {
+         get-player-shear-entity: func() -> result<player-shear-entity-event>;
+         set-player-shear-entity: func(data: player-shear-entity-event) -> result;
+ 
++        get-player-chunk-watch: func() -> result<player-chunk-watch-event>;
++        set-player-chunk-watch: func(data: player-chunk-watch-event) -> result;
++
+         get-player-show-entity: func() -> result<player-show-entity-event>;
+         set-player-show-entity: func(data: player-show-entity-event) -> result;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index cd05861f7..a256ef630 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -233,6 +233,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+             player_respawn::PlayerRespawnEvent,
+             player_riptide::PlayerRiptideEvent,
+             player_shear_entity::PlayerShearEntityEvent,
++            player_chunk_watch::PlayerChunkWatchEvent,
+             player_show_entity::PlayerShowEntityEvent,
+             player_spawn_change::PlayerSpawnChangeEvent,
+             player_spawn_location::PlayerSpawnLocationEvent,
+@@ -538,6 +539,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         EventType::PlayerRespawn => PlayerRespawnEvent::get_name_static(),
+         EventType::PlayerRiptide => PlayerRiptideEvent::get_name_static(),
+         EventType::PlayerShearEntity => PlayerShearEntityEvent::get_name_static(),
++        EventType::PlayerChunkWatch => PlayerChunkWatchEvent::get_name_static(),
+         EventType::PlayerShowEntity => PlayerShowEntityEvent::get_name_static(),
+         EventType::PlayerSpawnChange => PlayerSpawnChangeEvent::get_name_static(),
+         EventType::PlayerSpawnLocation => PlayerSpawnLocationEvent::get_name_static(),
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index e3eb729b5..b0bdb0ea9 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -1486,6 +1486,12 @@ impl CleanupEvent for wit_event::PlayerShearEntityEvent {
+     }
+ }
+ 
++impl CleanupEvent for wit_event::PlayerChunkWatchEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_player(state, &self.player);
++    }
++}
++
+ impl CleanupEvent for wit_event::PlayerShowEntityEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_player(state, &self.player);
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index 7d7b905bf..67f92db8d 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -1485,6 +1485,11 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_player_shear_entity,
+         set_player_shear_entity
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::player::PlayerChunkWatchEvent,
++        get_player_chunk_watch,
++        set_player_chunk_watch
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::player::PlayerShowEntityEvent,
+         get_player_show_entity,
+diff --git a/crates/pumpkin-wasm-host/src/events/player.rs b/crates/pumpkin-wasm-host/src/events/player.rs
+index 4780c2bdb..7541e620a 100644
+--- a/crates/pumpkin-wasm-host/src/events/player.rs
++++ b/crates/pumpkin-wasm-host/src/events/player.rs
+@@ -75,6 +75,7 @@ use crate::{
+             PlayerRespawnEvent as PlayerRespawnEventData,
+             PlayerRiptideEvent as PlayerRiptideEventData,
+             PlayerShearEntityEvent as PlayerShearEntityEventData,
++            PlayerChunkWatchEvent as PlayerChunkWatchEventData,
+             PlayerShowEntityEvent as PlayerShowEntityEventData,
+             PlayerSpawnChangeEvent as PlayerSpawnChangeEventData,
+             PlayerSpawnLocationEvent as PlayerSpawnLocationEventData,
+@@ -153,6 +154,7 @@ use pumpkin_core::plugin::player::{
+     player_respawn::PlayerRespawnEvent,
+     player_riptide::PlayerRiptideEvent,
+     player_shear_entity::PlayerShearEntityEvent,
++    player_chunk_watch::PlayerChunkWatchEvent,
+     player_show_entity::PlayerShowEntityEvent,
+     player_spawn_change::PlayerSpawnChangeEvent,
+     player_spawn_location::PlayerSpawnLocationEvent,
+@@ -2031,6 +2033,60 @@ impl ToFromWasmEvent for PlayerShearEntityEvent {
+     }
+ }
+ 
++impl ToFromWasmEvent for PlayerChunkWatchEvent {
++    type Wit = PlayerChunkWatchEventData;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        use pumpkin_core::hooks::ChunkWatch;
++        use crate::pumpkin::plugin::event::ChunkWatchChange;
++
++        let player = state
++            .add(self.player.clone())
++            .expect("failed to add player resource");
++        let changes = self
++            .changes
++            .iter()
++            .map(|change| match *change {
++                ChunkWatch::Watch(pos) => ChunkWatchChange::Watch((pos.x, pos.y)),
++                ChunkWatch::Unwatch(pos) => ChunkWatchChange::Unwatch((pos.x, pos.y)),
++                ChunkWatch::Center(pos) => ChunkWatchChange::Center((pos.x, pos.y)),
++                ChunkWatch::Reset => ChunkWatchChange::Reset,
++            })
++            .collect();
++        Self::Wit {
++            player,
++            changes,
++            cancelled: self.cancelled,
++        }
++    }
++
++    // Only a notice: what the plugin writes back is dropped.
++    fn apply_wasm_event(&mut self, data: Self::Wit, state: &mut PluginHostState) {
++        data.cleanup_event(state);
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        use pumpkin_core::hooks::ChunkWatch;
++        use pumpkin_util::math::vector2::Vector2;
++        use crate::pumpkin::plugin::event::ChunkWatchChange;
++
++        Self {
++            player: consume_player(state, &data.player),
++            changes: data
++                .changes
++                .into_iter()
++                .map(|change| match change {
++                    ChunkWatchChange::Watch((x, z)) => ChunkWatch::Watch(Vector2::new(x, z)),
++                    ChunkWatchChange::Unwatch((x, z)) => ChunkWatch::Unwatch(Vector2::new(x, z)),
++                    ChunkWatchChange::Center((x, z)) => ChunkWatch::Center(Vector2::new(x, z)),
++                    ChunkWatchChange::Reset => ChunkWatch::Reset,
++                })
++                .collect(),
++            cancelled: data.cancelled,
++        }
++    }
++}
++
+ impl ToFromWasmEvent for PlayerShowEntityEvent {
+     type Wit = PlayerShowEntityEventData;
+ 
