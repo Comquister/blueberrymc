@@ -9,7 +9,7 @@ A lista do que falta está na [issue #1](https://github.com/Comquister/blueberry
 
 ## Filtro de chunks (anti X-ray)
 
-`context.register_chunk_filter(rules)` esconde estados de bloco enquanto estão enterrados (os seis vizinhos são cubos opacos inteiros) e os mostra quando uma mudança ao lado os descobre. Cada regra lista os ids escondidos, o substituto e uma faixa de altura. O próprio servidor aplica as regras, então os chunks são montados sem chamar o plugin e todos os jogadores veem o mesmo. Só clientes Java; chunks já enviados ficam como estavam.
+`context.register_chunk_filter(rules)` esconde estados de bloco enquanto estão enterrados (os seis vizinhos são cubos opacos inteiros) e os mostra quando uma mudança ao lado os descobre. Cada regra lista os ids escondidos, o substituto e uma faixa de altura. O próprio servidor aplica as regras, então os chunks são montados sem chamar o plugin e todos os jogadores veem o mesmo. `skip_worlds` lista mundos (nome ou chave da dimensão) em que a regra fica desligada, como um lobby. Quando as regras de um mundo mudam, os jogadores recebem os chunks de novo. Só clientes Java.
 
 ## Chamadas síncronas
 

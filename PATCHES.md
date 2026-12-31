@@ -198,6 +198,12 @@ Claude-Session: https://claude.ai/code/session_01DXommTZQQV6VtTPxaqG9xy
 
 Claude-Session: https://claude.ai/code/session_01DXommUjxgpGpFwTjWEsAc1
 
+### ganchos: mundos fora do filtro de chunks no WebAssembly
+
+- feat(wasm): a chunk filter rule can leave chosen worlds alone (worldskip), and players get their chunks again when the rules of their world change
+
+Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
+
 ## desempenho
 
 ### desempenho: chunks e mundo

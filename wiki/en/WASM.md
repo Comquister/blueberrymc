@@ -9,7 +9,7 @@ What is missing is listed in [issue #1](https://github.com/Comquister/blueberrym
 
 ## Chunk filter (anti X-ray)
 
-`context.register_chunk_filter(rules)` hides block states while they are buried (all six neighbors are full opaque cubes) and shows them once a change next to them uncovers them. Each rule lists the hidden state ids, the replacement and a height range. The server applies the rules itself, so chunks are encoded without calling the plugin and every player gets the same view. Java clients only; chunks already sent stay as they were.
+`context.register_chunk_filter(rules)` hides block states while they are buried (all six neighbors are full opaque cubes) and shows them once a change next to them uncovers them. Each rule lists the hidden state ids, the replacement and a height range. The server applies the rules itself, so chunks are encoded without calling the plugin and every player gets the same view. `skip_worlds` lists worlds (name or dimension key) where the rule is off, such as a lobby. When the rules of a world change, its players get their chunks again. Java clients only.
 
 ## Synchronous calls
 

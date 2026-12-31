@@ -1,0 +1,454 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 20:36:29 +0000
+Subject: [PATCH 36/36] ganchos: mundos fora do filtro de chunks no WebAssembly
+
+- feat(wasm): a chunk filter rule can leave chosen worlds alone (worldskip), and players get their chunks again when the rules of their world change
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
+---
+ crates/pumpkin-core/src/chunk_filter.rs       | 41 ++++++++++++++-
+ .../src/command/commands/fillbiome.rs         |  3 +-
+ crates/pumpkin-core/src/entity/player.rs      |  1 +
+ crates/pumpkin-core/src/net/chunk_sender.rs   | 25 +++++++--
+ .../src/net/java/chunk_data/level_chunk.rs    | 14 ++++-
+ crates/pumpkin-core/src/net/java/mod.rs       |  3 +-
+ crates/pumpkin-core/src/world/mod.rs          | 51 ++++++++++++++-----
+ crates/pumpkin-plugin-wit/v0.2/context.wit    |  8 ++-
+ crates/pumpkin-wasm-host/src/context.rs       |  1 +
+ 9 files changed, 125 insertions(+), 22 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/chunk_filter.rs b/crates/pumpkin-core/src/chunk_filter.rs
+index df6e8ebc0..3f6a84b9c 100644
+--- a/crates/pumpkin-core/src/chunk_filter.rs
++++ b/crates/pumpkin-core/src/chunk_filter.rs
+@@ -2,6 +2,8 @@
+ //!
+ //! The rules are plain data applied here, so encoding a chunk never calls into a plugin: it runs
+ //! on the pool threads while the sections are locked, and the packet is shared by every player.
++//! A rule can leave chosen worlds out (`worldskip`): there the real blocks are sent.
++//!
+ //! A hidden block is sent as its replacement while all six of its neighbours are full opaque
+ //! cubes, and is told to the clients once a change next to it could uncover it.
+ 
+@@ -32,9 +34,11 @@ pub struct ChunkFilterRule {
+     pub min_y: i32,
+     /// Highest block y the rule applies to.
+     pub max_y: i32,
++    /// Worlds the rule leaves alone, by world name or dimension key.
++    pub skip_worlds: Vec<String>,
+ }
+ 
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, PartialEq, Eq)]
+ struct Target {
+     replacement: BlockStateId,
+     min_y: i32,
+@@ -42,6 +46,7 @@ struct Target {
+ }
+ 
+ /// The rules of every plugin, by hidden state.
++#[derive(PartialEq, Eq)]
+ pub struct ChunkFilter {
+     targets: HashMap<BlockStateId, Target>,
+ }
+@@ -56,6 +61,24 @@ pub fn active() -> Option<Arc<ChunkFilter>> {
+     ACTIVE.get()
+ }
+ 
++/// The rules in force in a world known by `keys` (its name and dimension key), `None` where none
++/// applies.
++#[must_use]
++pub fn for_world(keys: &[&str]) -> Option<Arc<ChunkFilter>> {
++    let filter = active()?;
++    let owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
++    let skips = |rule: &ChunkFilterRule| {
++        rule.skip_worlds
++            .iter()
++            .any(|world| keys.contains(&world.as_str()))
++    };
++    if !owners.values().flatten().any(skips) {
++        return Some(filter);
++    }
++    let kept = ChunkFilter::new(owners.values().flatten().filter(|rule| !skips(rule)));
++    (!kept.targets.is_empty()).then(|| Arc::new(kept))
++}
++
+ /// Changes whenever the rules do: chunk packets encoded before are stale then.
+ #[must_use]
+ pub fn generation() -> u64 {
+@@ -291,6 +314,7 @@ mod tests {
+                 replacement: Block::STONE.default_state.id,
+                 min_y: 0,
+                 max_y: 31,
++                skip_worlds: Vec::new(),
+             }]
+             .iter(),
+         )
+@@ -313,6 +337,21 @@ mod tests {
+         hidden
+     }
+ 
++    #[test]
++    fn a_skipped_world_gets_the_real_blocks() {
++        let rule = ChunkFilterRule {
++            hidden: vec![Block::DIAMOND_ORE.default_state.id],
++            replacement: Block::STONE.default_state.id,
++            min_y: 0,
++            max_y: 31,
++            skip_worlds: vec!["lobby".to_string()],
++        };
++        register_if("worldskip-test", vec![rule], || true);
++        assert!(for_world(&["lobby", "minecraft:overworld"]).is_none());
++        assert!(for_world(&["world", "minecraft:overworld"]).is_some());
++        unregister("worldskip-test");
++    }
++
+     #[test]
+     fn only_buried_blocks_are_hidden() {
+         let ore = Block::DIAMOND_ORE.default_state.id;
+diff --git a/crates/pumpkin-core/src/command/commands/fillbiome.rs b/crates/pumpkin-core/src/command/commands/fillbiome.rs
+index b1990aaa9..970bd7137 100644
+--- a/crates/pumpkin-core/src/command/commands/fillbiome.rs
++++ b/crates/pumpkin-core/src/command/commands/fillbiome.rs
+@@ -124,7 +124,8 @@ impl CommandExecutor for FillBiomeExecutor {
+                 world.refresh_block_entities(&chunk);
+                 let biomes = section_biomes(&chunk, &world.level);
+                 let packet = CChunkData::new(&chunk, &biomes, world.dimension.has_skylight)
+-                    .with_loaded_chunks(&world.level.loaded_chunks);
++                    .with_loaded_chunks(&world.level.loaded_chunks)
++                    .with_filter(world.chunk_filter());
+                 world.broadcast_to_chunk_except(chunk_pos, &[], &packet);
+             }
+         }
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index 6c0f00678..ea1bd7431 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -1729,6 +1729,7 @@ impl Player {
+                     let Some(client) = receiver.client.java() else {
+                         return;
+                     };
++                    batch.filter = chunk_world.chunk_filter();
+                     let outcome = commit.build_and_queue(
+                         &batch,
+                         slot,
+diff --git a/crates/pumpkin-core/src/net/chunk_sender.rs b/crates/pumpkin-core/src/net/chunk_sender.rs
+index cf241b8c3..fe961e1ee 100644
+--- a/crates/pumpkin-core/src/net/chunk_sender.rs
++++ b/crates/pumpkin-core/src/net/chunk_sender.rs
+@@ -23,7 +23,7 @@ use pumpkin_world::chunk::ChunkData;
+ use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
+ use pumpkin_world::level::{Level, SyncChunk};
+ 
+-use crate::chunk_filter::LoadedChunks;
++use crate::chunk_filter::{ChunkFilter, LoadedChunks};
+ use crate::hooks::{self, ChunkWatch};
+ use crate::net::ClientPlatform;
+ use crate::net::java::{ChunkSlot, Enqueued, JavaClient};
+@@ -235,6 +235,8 @@ pub struct PreparedBatch {
+     pub loaded_chunks: Arc<DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>>,
+     pub biome_zoom_seed: i64,
+     pub has_skylight: bool,
++    /// The chunk filter of the world, set before the packets are built.
++    pub filter: Option<Arc<ChunkFilter>>,
+     pub epoch_snapshot: u32,
+     /// Client protocol, only for batch flow -> chunks are always encoded as `CURRENT_MC_VERSION`.
+     pub target_version: JavaMinecraftVersion,
+@@ -323,6 +325,7 @@ fn shared_payload(
+         &biomes,
+         batch.has_skylight,
+         Some(&batch.loaded_chunks),
++        batch.filter.clone(),
+     );
+     finish_build(cache, position, build, payload.as_ref());
+     payload
+@@ -378,11 +381,13 @@ fn encode_payload(
+     biomes: &[SectionBiomePalette],
+     has_skylight: bool,
+     loaded_chunks: Option<&LoadedChunks>,
++    filter: Option<Arc<ChunkFilter>>,
+ ) -> Option<Bytes> {
+     PACKET_SCRATCH.with_borrow_mut(|buf| {
+         buf.clear();
+         let mut packet = CChunkData::new(chunk, biomes, has_skylight);
+         packet.loaded_chunks = loaded_chunks;
++        packet.filter = filter;
+         JavaClient::write_packet(&packet, &mut *buf).ok()?;
+         Some(Bytes::copy_from_slice(buf))
+     })
+@@ -658,6 +663,14 @@ impl ChunkSender {
+         true
+     }
+ 
++    /// Queues every chunk the client holds to be sent again.
++    pub fn resend_held(&mut self) {
++        for pos in &self.sent_chunks {
++            self.parked_chunks.remove(pos);
++            self.pending_chunks.insert(*pos);
++        }
++    }
++
+     /// Vanilla `ChunkMap.markChunkPendingToSend` -> a held copy stays tracked while re-queued.
+     pub fn enqueue_chunk(&mut self, pos: Vector2<i32>) {
+         // A dispatch still encoding keeps its marker until it resolves
+@@ -790,6 +803,7 @@ impl ChunkSender {
+             loaded_chunks: level.loaded_chunks.clone(),
+             biome_zoom_seed: level.biome_zoom_seed(),
+             has_skylight: level.world_gen.load().dimension().has_skylight,
++            filter: None,
+             epoch_snapshot: epoch,
+             target_version: version,
+         })
+@@ -826,6 +840,7 @@ impl ChunkSender {
+                         &biomes,
+                         batch.has_skylight,
+                         Some(&batch.loaded_chunks),
++                        batch.filter.clone(),
+                     )?,
+                     chunk_ref: Arc::downgrade(chunk),
+                     building: None,
+@@ -983,7 +998,7 @@ mod tests {
+         // A new thread has new scratch buffers.
+         let fresh = |chunk: &Arc<ChunkData>| {
+             let chunk = chunk.clone();
+-            std::thread::spawn(move || encode_payload(&chunk, &test_biomes(&chunk), true, None))
++            std::thread::spawn(move || encode_payload(&chunk, &test_biomes(&chunk), true, None, None))
+                 .join()
+                 .unwrap()
+                 .unwrap()
+@@ -991,7 +1006,7 @@ mod tests {
+ 
+         for chunk in [&large, &small, &large] {
+             assert_eq!(
+-                encode_payload(chunk, &test_biomes(chunk), true, None).unwrap(),
++                encode_payload(chunk, &test_biomes(chunk), true, None, None).unwrap(),
+                 fresh(chunk)
+             );
+         }
+@@ -1077,6 +1092,7 @@ mod tests {
+             loaded_chunks: Arc::default(),
+             biome_zoom_seed: 0,
+             has_skylight: true,
++            filter: None,
+         };
+         let mut sender = ChunkSender::new();
+         sender.enqueue_chunk(position);
+@@ -1111,6 +1127,7 @@ mod tests {
+             loaded_chunks: Arc::default(),
+             biome_zoom_seed: 0,
+             has_skylight: true,
++            filter: None,
+         };
+         let mut sender = ChunkSender::new();
+         sender.enqueue_chunk(position);
+@@ -1135,6 +1152,7 @@ mod tests {
+             loaded_chunks: Arc::default(),
+             biome_zoom_seed: 0,
+             has_skylight: true,
++            filter: None,
+         };
+         let mut first = ChunkSender::new();
+         let mut second = ChunkSender::new();
+@@ -1608,6 +1626,7 @@ mod tests {
+             loaded_chunks: Arc::default(),
+             biome_zoom_seed: 0,
+             has_skylight: true,
++            filter: None,
+         }
+     }
+ }
+diff --git a/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs b/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs
+index 5d988c42c..1eb1cdce7 100644
+--- a/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs
++++ b/crates/pumpkin-core/src/net/java/chunk_data/level_chunk.rs
+@@ -3,6 +3,7 @@
+ use super::light;
+ use super::util::write_compound_nbt;
+ use crate::chunk_filter::{ChunkFilter, Edges, LoadedChunks};
++use std::sync::Arc;
+ use pumpkin_data::block_properties::{TrialSpawnerLikeProperties, TrialSpawnerState};
+ use pumpkin_data::packet::clientbound::play::LEVEL_CHUNK_WITH_LIGHT;
+ use pumpkin_nbt::compound::NbtCompound;
+@@ -37,6 +38,8 @@ pub struct CChunkData<'a> {
+     pub has_skylight: bool,
+     /// Where the chunk filter looks across chunk borders.
+     pub loaded_chunks: Option<&'a LoadedChunks>,
++    /// The chunk filter of the chunk's world, see [`crate::world::World::chunk_filter`].
++    pub filter: Option<Arc<ChunkFilter>>,
+ }
+ 
+ impl MultiVersionJavaPacket for CChunkData<'_> {
+@@ -57,9 +60,16 @@ impl<'a> CChunkData<'a> {
+             biomes,
+             has_skylight,
+             loaded_chunks: None,
++            filter: None,
+         }
+     }
+ 
++    #[must_use]
++    pub fn with_filter(mut self, filter: Option<Arc<ChunkFilter>>) -> Self {
++        self.filter = filter;
++        self
++    }
++
+     #[must_use]
+     pub const fn with_loaded_chunks(mut self, loaded_chunks: &'a LoadedChunks) -> Self {
+         self.loaded_chunks = Some(loaded_chunks);
+@@ -97,7 +107,7 @@ impl ClientPacket for CChunkData<'_> {
+             }
+         }
+ 
+-        let filter = crate::chunk_filter::active();
++        let filter = self.filter.as_ref();
+         let edges = filter
+             .as_ref()
+             .map(|_| Edges::around(chunk, self.loaded_chunks))
+@@ -105,7 +115,7 @@ impl ClientPacket for CChunkData<'_> {
+ 
+         // Snapshot NBT separately so the section and pending-entity locks never overlap.
+         let mut entities_buf = Vec::new();
+-        let hidden = self.hidden_block_entities(filter.as_deref(), &edges)?;
++        let hidden = self.hidden_block_entities(filter.map(Arc::as_ref), &edges)?;
+         let trials = self.write_block_entities(&mut entities_buf, *version, &hidden)?;
+         let mut sections_buf = SECTION_SCRATCH.take();
+         sections_buf.clear();
+diff --git a/crates/pumpkin-core/src/net/java/mod.rs b/crates/pumpkin-core/src/net/java/mod.rs
+index c7337dd55..ef62bda3c 100644
+--- a/crates/pumpkin-core/src/net/java/mod.rs
++++ b/crates/pumpkin-core/src/net/java/mod.rs
+@@ -544,7 +544,8 @@ impl JavaClient {
+                 world.refresh_block_entities(&chunk);
+                 let biomes = chunk_data::section_biomes(&chunk, &world.level);
+                 let packet = CChunkData::new(&chunk, &biomes, has_skylight)
+-                    .with_loaded_chunks(&world.level.loaded_chunks);
++                    .with_loaded_chunks(&world.level.loaded_chunks)
++                    .with_filter(world.chunk_filter());
+                 if let Err(err) = Self::write_packet(&packet, &mut buf) {
+                     error!("Failed to write chunk data: {err:?}");
+                     serialized.push((pos, None));
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index f92bc0532..9225ce48b 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -539,8 +539,10 @@ pub struct World {
+     /// Chunk packets to send again. A changed block entity only drops the packet of its chunk in
+     /// [`Self::refresh_block_entities`], so that comes before any look in here.
+     pub(crate) encoded_chunk_cache: DashMap<Vector2<i32>, crate::net::chunk_sender::EncodedChunk>,
+-    /// [`crate::chunk_filter::generation`] the cached chunk packets were encoded under.
+-    chunk_filter_generation: std::sync::atomic::AtomicU64,
++    /// The chunk filter of this world, with the [`crate::chunk_filter::generation`] it is of.
++    chunk_filter: std::sync::Mutex<(u64, Option<Arc<crate::chunk_filter::ChunkFilter>>)>,
++    /// Set when the filter of this world changed and the players have to get their chunks again.
++    chunk_filter_stale: std::sync::atomic::AtomicBool,
+     /// Cached chunks to drop next while the cache is full. Holds only keys that were cached when
+     /// it was last filled, so newer ones outlive them.
+     encoded_chunk_evictions: std::sync::Mutex<Vec<Vector2<i32>>>,
+@@ -804,7 +806,8 @@ impl World {
+             custom_data: std::sync::Mutex::new(custom_data),
+             custom_block_entity_data: DashMap::default(),
+             encoded_chunk_cache: DashMap::new(),
+-            chunk_filter_generation: std::sync::atomic::AtomicU64::new(0),
++            chunk_filter: std::sync::Mutex::default(),
++            chunk_filter_stale: std::sync::atomic::AtomicBool::new(false),
+             encoded_chunk_evictions: std::sync::Mutex::default(),
+             entity_tracker: entity_tracker::EntityTracker::new(),
+         }
+@@ -3997,6 +4000,29 @@ impl World {
+         }
+     }
+ 
++    /// The chunk filter in force here. When it changes, the cached chunk packets are dropped and
++    /// the players are sent their chunks again on the next tick.
++    pub fn chunk_filter(&self) -> Option<Arc<crate::chunk_filter::ChunkFilter>> {
++        let generation = crate::chunk_filter::generation();
++        let mut cached = self
++            .chunk_filter
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        if cached.0 != generation {
++            let filter = crate::chunk_filter::for_world(&[
++                self.get_world_name(),
++                self.dimension.minecraft_name,
++            ]);
++            if filter != cached.1 {
++                // Before anybody can read the new filter: the old packets must not go out again.
++                self.forget_encoded_chunks();
++                self.chunk_filter_stale.store(true, Ordering::Release);
++            }
++            *cached = (generation, filter);
++        }
++        cached.1.clone()
++    }
++
+     /// Sends the queued block changes, one packet per chunk section.
+     pub fn flush_block_updates(&self) {
+         let mut changes = std::mem::take(
+@@ -4011,17 +4037,18 @@ impl World {
+                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                 .drain(),
+         );
+-        // New chunk filter rules: the packets encoded under the old ones must not go out again.
+-        let generation = crate::chunk_filter::generation();
+-        if self
+-            .chunk_filter_generation
+-            .swap(generation, Ordering::AcqRel)
+-            != generation
+-        {
+-            self.forget_encoded_chunks();
++        let filter = self.chunk_filter();
++        if self.chunk_filter_stale.swap(false, Ordering::AcqRel) {
++            for player in self.players.load().iter() {
++                player
++                    .chunk_sender
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner)
++                    .resend_held();
++            }
+         }
+         if !changes.is_empty()
+-            && let Some(filter) = crate::chunk_filter::active()
++            && let Some(filter) = filter
+         {
+             filter.reveal(
+                 &mut changes,
+diff --git a/crates/pumpkin-plugin-wit/v0.2/context.wit b/crates/pumpkin-plugin-wit/v0.2/context.wit
+index 725146244..718a2209c 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/context.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/context.wit
+@@ -42,6 +42,9 @@ interface context {
+         min-y: s32,
+         /// Highest block y the rule applies to.
+         max-y: s32,
++        /// Worlds left alone (`worldskip`), by world name or dimension key: a lobby, say.
++        /// Worlds loaded later count too.
++        skip-worlds: list<string>,
+     }
+ 
+     /// A contextual handle for plugin-related operations.
+@@ -79,8 +82,9 @@ interface context {
+         register-permission: func(permission: permission) -> result<_, string>;
+ 
+         /// Hides block states from clients while all six neighbors are full opaque cubes,
+-        /// and shows them once a change next to them uncovers them. Applies to chunks sent
+-        /// from then on, in every world, to Java clients. Replaces this plugin's earlier
++        /// and shows them once a change next to them uncovers them. Applies to Java clients, in
++        /// every world a rule does not skip; players get their chunks again where the rules
++        /// in force change. Replaces this plugin's earlier
+         /// rules, an empty list drops them; dropped when it unloads. Fails on an unknown
+         /// block state id.
+         register-chunk-filter: func(rules: list<chunk-filter-rule>) -> result<_, string>;
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index 71299a91d..9fdcff7b1 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -766,6 +766,7 @@ impl pumpkin::plugin::context::HostContext for PluginHostState {
+                     replacement: state(rule.replacement)?,
+                     min_y: rule.min_y,
+                     max_y: rule.max_y,
++                    skip_worlds: rule.skip_worlds,
+                 })
+             })
+             .collect();
