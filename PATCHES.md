@@ -68,6 +68,13 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: dados de chunk e blocos colocados no WebAssembly
+
+- feat(wasm): a WebAssembly plugin can have chunks written now
+- feat(wasm): a WebAssembly plugin can ask whether a player placed a block
+
+Claude-Session: https://claude.ai/code/session_01DXommQxZN61EAD8borpUpv
+
 ## desempenho
 
 ### desempenho: chunks e mundo
