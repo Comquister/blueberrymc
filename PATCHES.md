@@ -68,6 +68,12 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: camada de geracao no WebAssembly
+
+- feat(wasm): a WebAssembly plugin lays a worldgen layer over the vanilla generator
+
+Claude-Session: https://claude.ai/code/session_01DXommT2oerw4oN6xTa8CGC
+
 ## desempenho
 
 ### desempenho: chunks e mundo

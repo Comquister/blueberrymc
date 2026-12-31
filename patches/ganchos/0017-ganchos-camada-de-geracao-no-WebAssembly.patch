@@ -1,0 +1,544 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:08:08 +0000
+Subject: [PATCH 17/17] ganchos: camada de geracao no WebAssembly
+
+- feat(wasm): a WebAssembly plugin lays a worldgen layer over the vanilla generator
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommT2oerw4oN6xTa8CGC
+---
+ crates/pumpkin-plugin-api/src/lib.rs          |   4 +
+ crates/pumpkin-plugin-wit/v0.2/world.wit      |  87 +++++++
+ crates/pumpkin-wasm-host/src/bindings.rs      |   1 +
+ crates/pumpkin-wasm-host/src/world.rs         | 117 +++++++++
+ .../src/generation/declared_layer.rs          | 240 ++++++++++++++++++
+ crates/pumpkin-world/src/generation/mod.rs    |   1 +
+ 6 files changed, 450 insertions(+)
+ create mode 100644 crates/pumpkin-world/src/generation/declared_layer.rs
+
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index 682883ae9..41acf81e8 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -143,6 +143,10 @@ pub use wit::pumpkin::plugin::world::{
+     Block, BlockDirection, BlockState, BlockStateInfo, Flammable, LivingEntity, Mob, PathNodeType,
+     RayTraceBlockResult, RayTraceEntityResult, RaycastResult, World, WorldBorder,
+ };
++pub use wit::pumpkin::plugin::world::{
++    BiomeReplacement, ClimateBiome, ClimateRange, Landform, RemovedFeatures, TerrainShape,
++    WorldgenLayer,
++};
+ pub use worldgen::{ChunkGenerator, GeneratorManager, register_chunk_generator};
+ 
+ /// Advancement WIT API re-exports.
+diff --git a/crates/pumpkin-plugin-wit/v0.2/world.wit b/crates/pumpkin-plugin-wit/v0.2/world.wit
+index fd24bc2df..90b7652b1 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/world.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/world.wit
+@@ -1209,6 +1209,15 @@ interface %world {
+         @since(version = 0.2.1)
+         remove-worldgen-worker: async func(id: u32) -> result<_, string>;
+ 
++        /// Lays a worldgen layer over the vanilla generator of this world: relief, biomes and
++        /// structures. It replaces the world's base generator, and the layer set before, and
++        /// keeps its overlays. Chunks that are already generated keep their terrain, so set it
++        /// before they are, and set the same layer on every start: it is not saved with the
++        /// world. Fails on flat worlds, on worlds with a custom generator or worker, on an
++        /// unknown biome or structure, and on a terrain shape outside the overworld.
++        @since(version = 0.2.1)
++        set-worldgen-layer: async func(layer: worldgen-layer) -> result<_, string>;
++
+         /// Sets a namespaced custom data value on this world.
+         set-custom-data: func(namespace: string, key: string, value: nbt-tree);
+         /// Returns a namespaced custom data value from this world, if set.
+@@ -1265,6 +1274,84 @@ interface %world {
+         skip,
+     }
+ 
++    /// A range of one climate value; a single value has `min` equal to `max`.
++    @since(version = 0.2.1)
++    record climate-range {
++        min: f32,
++        max: f32,
++    }
++
++    /// One entry of a climate table: the biome wins where the climate is closest to its ranges.
++    @since(version = 0.2.1)
++    record climate-biome {
++        biome: string,
++        temperature: climate-range,
++        humidity: climate-range,
++        continentalness: climate-range,
++        erosion: climate-range,
++        depth: climate-range,
++        weirdness: climate-range,
++        offset: climate-range,
++    }
++
++    /// Wherever the biome source gives `source`, the world has `replacement`.
++    @since(version = 0.2.1)
++    record biome-replacement {
++        source: string,
++        replacement: string,
++    }
++
++    /// A large 2D noise, turned into a flat-topped bump where it passes `threshold`.
++    @since(version = 0.2.1)
++    record landform {
++        /// Identity of the noise: two landforms with the same seed share it.
++        seed: u64,
++        /// Size in blocks.
++        wavelength: f64,
++        /// Noise level (about -1..1) where the bump starts.
++        threshold: f32,
++        /// The bump is at full height `1 / sharpness` past the threshold.
++        sharpness: f32,
++        /// Height in blocks, negative for a basin.
++        rise: f32,
++    }
++
++    /// Changes to the relief of the overworld. Vanilla is a pivot of 0.17 and scales of 1.0.
++    @since(version = 0.2.1)
++    record terrain-shape {
++        /// Offset (1.0 is 128 blocks) up to which land keeps its vanilla height.
++        land-pivot: f32,
++        /// Stretches land above the pivot.
++        peak-scale: f32,
++        /// Stretches land below sea level.
++        valley-scale: f32,
++        /// Ruggedness of peaks and cliffs.
++        jaggedness-scale: f32,
++        /// `(from-y, to-y)` of the slide that forces air at the top; vanilla is `(240, 256)`.
++        top-slide: option<tuple<s32, s32>>,
++        landforms: list<landform>,
++    }
++
++    /// The vanilla features of `biome` in `step` (0..=10, vegetation is 9) are left out.
++    @since(version = 0.2.1)
++    record removed-features {
++        biome: string,
++        step: u8,
++    }
++
++    /// What a worldgen layer changes over the vanilla generator. Empty lists change nothing.
++    /// Biomes are vanilla or datapack ids.
++    @since(version = 0.2.1)
++    record worldgen-layer {
++        /// Replaces the biome list of the dimension when not empty.
++        climate-biomes: list<climate-biome>,
++        biome-replacements: list<biome-replacement>,
++        terrain-shape: option<terrain-shape>,
++        /// Vanilla structures that start nowhere (e.g. "minecraft:village_plains").
++        removed-structures: list<string>,
++        removed-features: list<removed-features>,
++    }
++
+     /// Phases a worldgen overlay runs in, after the world's base generator.
+     @since(version = 0.2.1)
+     flags overlay-phases {
+diff --git a/crates/pumpkin-wasm-host/src/bindings.rs b/crates/pumpkin-wasm-host/src/bindings.rs
+index d070bbc8c..9bd0fb752 100644
+--- a/crates/pumpkin-wasm-host/src/bindings.rs
++++ b/crates/pumpkin-wasm-host/src/bindings.rs
+@@ -91,6 +91,7 @@ define_bindings! {
+         "pumpkin:plugin/world@0.2.1.[method]world.set-block-state": async | store | trappable,
+         "pumpkin:plugin/world@0.2.1.[method]world.set-raining": async | store | trappable,
+         "pumpkin:plugin/world@0.2.1.[method]world.set-thundering": async | store | trappable,
++        "pumpkin:plugin/world@0.2.1.[method]world.set-worldgen-layer": async | store | trappable,
+         "pumpkin:plugin/world@0.2.1.[method]world.set-worldgen-worker": async | store | trappable,
+         "pumpkin:plugin/world@0.2.1.[method]world.spawn-entity": async | store | trappable,
+         "pumpkin:plugin/world@0.2.1.[method]world.spawn-entity-with-uuid": async | store | trappable,
+diff --git a/crates/pumpkin-wasm-host/src/world.rs b/crates/pumpkin-wasm-host/src/world.rs
+index e0b67dfe3..e4e091c77 100644
+--- a/crates/pumpkin-wasm-host/src/world.rs
++++ b/crates/pumpkin-wasm-host/src/world.rs
+@@ -1796,6 +1796,15 @@ impl pumpkin::plugin::world::HostWorldWithStore<PluginHostState> for HasSelf<Plu
+         .await
+     }
+ 
++    async fn set_worldgen_layer(
++        accessor: &Accessor<PluginHostState, Self>,
++        world: Resource<World>,
++        layer: pumpkin::plugin::world::WorldgenLayer,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let world = accessor.with(|mut host| world_from_state(host.get(), &world))?;
++        run_blocking(accessor, move || apply_worldgen_layer(&world, layer)).await
++    }
++
+     async fn add_worldgen_worker(
+         accessor: &Accessor<PluginHostState, Self>,
+         world: Resource<World>,
+@@ -3360,6 +3369,114 @@ pub const fn from_wit_sound_category(
+     }
+ }
+ 
++fn convert_worldgen_layer(
++    layer: pumpkin::plugin::world::WorldgenLayer,
++) -> pumpkin_world::generation::declared_layer::LayerSpec {
++    use pumpkin::plugin::world::ClimateRange;
++    use pumpkin_world::generation::declared_layer::LayerSpec;
++    use pumpkin_world::generation::relief::{Landform, TerrainShape};
++
++    let range = |range: ClimateRange| (range.min, range.max);
++    let mut landforms = Vec::new();
++    let terrain_shape = layer.terrain_shape.map(|shape| {
++        landforms = shape
++            .landforms
++            .into_iter()
++            .map(|landform| Landform {
++                seed: landform.seed,
++                wavelength: landform.wavelength,
++                threshold: landform.threshold,
++                sharpness: landform.sharpness,
++                rise: landform.rise,
++            })
++            .collect();
++        TerrainShape {
++            land_pivot: shape.land_pivot,
++            peak_scale: shape.peak_scale,
++            valley_scale: shape.valley_scale,
++            jaggedness_scale: shape.jaggedness_scale,
++            top_slide: shape.top_slide,
++            landforms: &[],
++        }
++    });
++    LayerSpec {
++        climate_biomes: layer
++            .climate_biomes
++            .into_iter()
++            .map(|entry| {
++                let ranges = [
++                    range(entry.temperature),
++                    range(entry.humidity),
++                    range(entry.continentalness),
++                    range(entry.erosion),
++                    range(entry.depth),
++                    range(entry.weirdness),
++                    range(entry.offset),
++                ];
++                (entry.biome, ranges)
++            })
++            .collect(),
++        biome_replacements: layer
++            .biome_replacements
++            .into_iter()
++            .map(|entry| (entry.source, entry.replacement))
++            .collect(),
++        terrain_shape,
++        landforms,
++        removed_structures: layer.removed_structures,
++        removed_features: layer
++            .removed_features
++            .into_iter()
++            .map(|entry| (entry.biome, entry.step))
++            .collect(),
++    }
++}
++
++/// Swaps the world's base generator for the vanilla one with the layer on top.
++fn apply_worldgen_layer(
++    world: &pumpkin_core::world::World,
++    layer: pumpkin::plugin::world::WorldgenLayer,
++) -> Result<(), String> {
++    use pumpkin_world::generation::declared_layer::DeclaredLayer;
++    use pumpkin_world::generation::generator::{VanillaGenerator, WorldGenerator};
++
++    const REFUSED: &str = "flat worlds and custom generators can't take a worldgen layer";
++    let takes_layer = |generator: &WorldGenerator| match generator {
++        WorldGenerator::Noise(_) => true,
++        WorldGenerator::Hybrid(hybrid) => hybrid.base.is_none(),
++        _ => false,
++    };
++
++    let layer = DeclaredLayer::new(convert_worldgen_layer(layer))?;
++    if layer.shapes_terrain() && world.dimension != pumpkin_data::dimension::Dimension::OVERWORLD {
++        return Err("only the overworld has a relief to reshape".to_string());
++    }
++    if !takes_layer(&world.level.world_gen()) {
++        return Err(REFUSED.to_string());
++    }
++    let layered = Arc::new(VanillaGenerator::new_with_layer(
++        world.level.seed,
++        world.dimension.clone(),
++        Arc::new(layer),
++    ));
++
++    let mut result = Ok(());
++    world.level.world_gen.rcu(|current| {
++        if !takes_layer(current) {
++            result = Err(REFUSED.to_string());
++            return Arc::clone(current);
++        }
++        result = Ok(());
++        match &**current {
++            WorldGenerator::Hybrid(hybrid) => Arc::new(WorldGenerator::Hybrid(Box::new(
++                hybrid.with_base(Some(layered.clone()), None, hybrid.phases),
++            ))),
++            _ => Arc::new(WorldGenerator::Noise(layered.clone())),
++        }
++    });
++    result
++}
++
+ fn convert_generator_phases(
+     phases: pumpkin::plugin::world::GeneratorPhases,
+ ) -> pumpkin_world::generation::generator::GeneratorPhases {
+diff --git a/crates/pumpkin-world/src/generation/declared_layer.rs b/crates/pumpkin-world/src/generation/declared_layer.rs
+new file mode 100644
+index 000000000..9db5cc2b7
+--- /dev/null
++++ b/crates/pumpkin-world/src/generation/declared_layer.rs
+@@ -0,0 +1,240 @@
++//! A [`WorldgenLayer`] described as data, for whoever can't implement the trait itself (a
++//! WebAssembly plugin): the generation threads never call back into it.
++
++use std::sync::{Mutex, PoisonError};
++
++use pumpkin_data::{biome_extra, structures::StructureKeys};
++use pumpkin_util::math::block_box::BlockBox;
++
++use super::layer::WorldgenLayer;
++use super::proto_chunk::ProtoChunk;
++use super::relief::{Landform, TerrainShape};
++
++/// Generation steps of a biome's features.
++const FEATURE_STEPS: u8 = 11;
++
++/// What a layer changes. The default changes nothing.
++#[derive(Clone, Debug, Default)]
++pub struct LayerSpec {
++    /// See [`WorldgenLayer::climate_biomes`].
++    pub climate_biomes: Vec<(String, [(f32, f32); 7])>,
++    /// `(from, to)`: wherever the biome source gives `from`, the world has `to`.
++    pub biome_replacements: Vec<(String, String)>,
++    /// The relief of the overworld; its `landforms` are the ones below.
++    pub terrain_shape: Option<TerrainShape>,
++    pub landforms: Vec<Landform>,
++    /// Vanilla structures that start nowhere.
++    pub removed_structures: Vec<String>,
++    /// `(biome, step)`: the vanilla features of the biome in that generation step are left out.
++    pub removed_features: Vec<(String, u8)>,
++}
++
++/// A validated [`LayerSpec`].
++pub struct DeclaredLayer {
++    climate: Vec<(String, [(f32, f32); 7])>,
++    /// Biome id to the id that takes its place.
++    replaced: [u8; 256],
++    replacements: Vec<u8>,
++    shape: Option<TerrainShape>,
++    removed_structures: Vec<StructureKeys>,
++    removed_features: Vec<(u8, usize)>,
++}
++
++fn biome_id(name: &str) -> Result<u8, String> {
++    biome_extra::by_name(name)
++        .map(|biome| biome.id)
++        .ok_or_else(|| format!("unknown biome \"{name}\""))
++}
++
++/// Landform lists live as long as the worlds shaped with them, so equal ones are kept once.
++fn intern(landforms: Vec<Landform>) -> &'static [Landform] {
++    static LISTS: Mutex<Vec<&'static [Landform]>> = Mutex::new(Vec::new());
++    if landforms.is_empty() {
++        return &[];
++    }
++    let mut lists = LISTS.lock().unwrap_or_else(PoisonError::into_inner);
++    if let Some(list) = lists.iter().copied().find(|list| **list == *landforms) {
++        return list;
++    }
++    let list: &'static [Landform] = Vec::leak(landforms);
++    lists.push(list);
++    list
++}
++
++fn check_shape(shape: &TerrainShape, landforms: &[Landform]) -> Result<(), String> {
++    let scales = [
++        shape.land_pivot,
++        shape.peak_scale,
++        shape.valley_scale,
++        shape.jaggedness_scale,
++    ];
++    if !scales.iter().all(|value| value.is_finite()) {
++        return Err("the terrain shape has a value that is not a number".into());
++    }
++    if shape.top_slide.is_some_and(|(from, to)| from >= to) {
++        return Err("the top slide has to end above where it starts".into());
++    }
++    let valid = |landform: &Landform| {
++        landform.wavelength.is_finite()
++            && landform.wavelength > 0.0
++            && landform.threshold.is_finite()
++            && landform.sharpness.is_finite()
++            && landform.sharpness > 0.0
++            && landform.rise.is_finite()
++    };
++    if !landforms.iter().all(valid) {
++        return Err(
++            "a landform needs finite values and a positive wavelength and sharpness".into(),
++        );
++    }
++    Ok(())
++}
++
++impl DeclaredLayer {
++    /// Fails on an unknown biome or structure and on values the generator can't use.
++    pub fn new(spec: LayerSpec) -> Result<Self, String> {
++        for (name, ranges) in &spec.climate_biomes {
++            biome_id(name)?;
++            if !ranges
++                .iter()
++                .all(|(min, max)| min.is_finite() && max.is_finite() && min <= max)
++            {
++                return Err(format!("\"{name}\" has an invalid climate range"));
++            }
++        }
++
++        let mut replaced: [u8; 256] = std::array::from_fn(|id| id as u8);
++        let mut replacements = Vec::new();
++        for (from, to) in &spec.biome_replacements {
++            let to = biome_id(to)?;
++            replaced[usize::from(biome_id(from)?)] = to;
++            replacements.push(to);
++        }
++
++        let shape = match spec.terrain_shape {
++            Some(shape) => {
++                check_shape(&shape, &spec.landforms)?;
++                Some(TerrainShape {
++                    landforms: intern(spec.landforms),
++                    ..shape
++                })
++            }
++            None => None,
++        };
++
++        let removed_structures = spec
++            .removed_structures
++            .iter()
++            .map(|name| {
++                StructureKeys::from_name(name)
++                    .ok_or_else(|| format!("unknown structure \"{name}\""))
++            })
++            .collect::<Result<_, _>>()?;
++
++        let removed_features = spec
++            .removed_features
++            .iter()
++            .map(|(name, step)| {
++                if *step >= FEATURE_STEPS {
++                    return Err(format!("there is no generation step {step}"));
++                }
++                Ok((biome_id(name)?, usize::from(*step)))
++            })
++            .collect::<Result<_, _>>()?;
++
++        Ok(Self {
++            climate: spec.climate_biomes,
++            replaced,
++            replacements,
++            shape,
++            removed_structures,
++            removed_features,
++        })
++    }
++
++    /// Whether the layer reshapes the relief, which only the overworld can.
++    #[must_use]
++    pub const fn shapes_terrain(&self) -> bool {
++        self.shape.is_some()
++    }
++}
++
++impl WorldgenLayer for DeclaredLayer {
++    fn climate_biomes(&self) -> Vec<(String, [(f32, f32); 7])> {
++        self.climate.clone()
++    }
++
++    fn terrain_shape(&self) -> Option<TerrainShape> {
++        self.shape
++    }
++
++    fn adjust_biomes(&self, chunk: &mut ProtoChunk) {
++        if self.replacements.is_empty() {
++            return;
++        }
++        for cell in &mut chunk.flat_biome_map {
++            *cell = self.replaced[usize::from(*cell)];
++        }
++    }
++
++    fn biome_at(&self, vanilla: u8, _x: i32, _z: i32) -> u8 {
++        self.replaced[usize::from(vanilla)]
++    }
++
++    fn extra_biomes(&self) -> Vec<u8> {
++        self.replacements.clone()
++    }
++
++    fn replaces_vanilla_features(&self, biome: u8, step: usize) -> bool {
++        self.removed_features.contains(&(biome, step))
++    }
++
++    fn vanilla_structure_fits(&self, key: StructureKeys, _pieces: &[BlockBox]) -> bool {
++        !self.removed_structures.contains(&key)
++    }
++}
++
++#[cfg(test)]
++mod test {
++    use pumpkin_data::{chunk::Biome, structures::StructureKeys};
++
++    use super::{DeclaredLayer, LayerSpec};
++    use crate::generation::layer::WorldgenLayer;
++
++    #[test]
++    fn replaces_biomes_and_removes_what_it_names() {
++        let layer = DeclaredLayer::new(LayerSpec {
++            biome_replacements: vec![("minecraft:plains".into(), "desert".into())],
++            removed_structures: vec!["minecraft:village_plains".into()],
++            removed_features: vec![("forest".into(), 9)],
++            ..LayerSpec::default()
++        })
++        .unwrap();
++        assert_eq!(layer.biome_at(Biome::PLAINS.id, 0, 0), Biome::DESERT.id);
++        assert_eq!(layer.biome_at(Biome::FOREST.id, 0, 0), Biome::FOREST.id);
++        assert!(!layer.vanilla_structure_fits(StructureKeys::VillagePlains, &[]));
++        assert!(layer.vanilla_structure_fits(StructureKeys::Igloo, &[]));
++        assert!(layer.replaces_vanilla_features(Biome::FOREST.id, 9));
++        assert!(!layer.replaces_vanilla_features(Biome::FOREST.id, 8));
++    }
++
++    #[test]
++    fn refuses_what_it_does_not_know() {
++        for spec in [
++            LayerSpec {
++                biome_replacements: vec![("plains".into(), "nowhere".into())],
++                ..LayerSpec::default()
++            },
++            LayerSpec {
++                removed_structures: vec!["nothing".into()],
++                ..LayerSpec::default()
++            },
++            LayerSpec {
++                removed_features: vec![("plains".into(), 11)],
++                ..LayerSpec::default()
++            },
++        ] {
++            assert!(DeclaredLayer::new(spec).is_err());
++        }
++    }
++}
+diff --git a/crates/pumpkin-world/src/generation/mod.rs b/crates/pumpkin-world/src/generation/mod.rs
+index 9324c6589..7bbf5ed75 100644
+--- a/crates/pumpkin-world/src/generation/mod.rs
++++ b/crates/pumpkin-world/src/generation/mod.rs
+@@ -5,6 +5,7 @@ pub mod blender;
+ pub mod block_predicate;
+ pub mod block_state_provider;
+ pub mod carver;
++pub mod declared_layer;
+ pub mod feature;
+ mod feature_order;
+ pub mod generator;
