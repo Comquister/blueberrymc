@@ -8,16 +8,16 @@ Subject: [PATCH 17/17] ganchos: solo no WebAssembly
 Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01DXommTAZj9RH1aDn6mdd2s
 ---
- crates/pumpkin-core/src/hooks.rs              | 19 +++++-
- .../src/plugin/api/events/player/mod.rs       |  2 +
- .../api/events/player/player_ground_claim.rs  | 29 +++++++++
+ crates/pumpkin-core/src/hooks.rs              | 19 +++++++++++-
+ .../src/plugin/api/events/player/mod.rs       |  2 ++
+ .../api/events/player/player_ground_claim.rs  | 29 +++++++++++++++++++
  crates/pumpkin-plugin-api/src/events/kinds.rs |  1 +
- crates/pumpkin-plugin-wit/v0.2/event.wit      | 13 ++++
- crates/pumpkin-wasm-host/src/context.rs       |  2 +
- .../pumpkin-wasm-host/src/events/cleanup.rs   |  6 ++
- crates/pumpkin-wasm-host/src/events/mod.rs    |  5 ++
- crates/pumpkin-wasm-host/src/events/player.rs | 60 +++++++++++++++++++
- 9 files changed, 136 insertions(+), 1 deletion(-)
+ crates/pumpkin-plugin-wit/v0.2/event.wit      | 13 +++++++++
+ crates/pumpkin-wasm-host/src/context.rs       |  2 ++
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |  6 ++++
+ crates/pumpkin-wasm-host/src/events/mod.rs    |  5 ++++
+ crates/pumpkin-wasm-host/src/events/player.rs | 28 ++++++++++++++++++
+ 9 files changed, 104 insertions(+), 1 deletion(-)
  create mode 100644 crates/pumpkin-core/src/plugin/api/events/player/player_ground_claim.rs
 
 diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
@@ -209,7 +209,7 @@ index 1f5cd881b..40b2950df 100644
          pumpkin_core::plugin::events::player::PlayerTeleportEvent,
          get_player_teleport,
 diff --git a/crates/pumpkin-wasm-host/src/events/player.rs b/crates/pumpkin-wasm-host/src/events/player.rs
-index 83637f921..c9747f7fe 100644
+index 83637f921..e60484390 100644
 --- a/crates/pumpkin-wasm-host/src/events/player.rs
 +++ b/crates/pumpkin-wasm-host/src/events/player.rs
 @@ -61,6 +61,7 @@ use crate::{
@@ -228,7 +228,7 @@ index 83637f921..c9747f7fe 100644
      player_name_entity::PlayerNameEntityEvent,
      player_open_sign::PlayerOpenSignEvent,
      player_permission_check::PlayerPermissionCheckEvent,
-@@ -523,6 +525,64 @@ pub(super) const fn from_wasm_teleport_cause(cause: WasmTeleportCause) -> Telepo
+@@ -523,6 +525,32 @@ pub(super) const fn from_wasm_teleport_cause(cause: WasmTeleportCause) -> Telepo
      }
  }
  
@@ -255,38 +255,6 @@ index 83637f921..c9747f7fe 100644
 +            to: from_wasm_position(data.to_position),
 +            cancelled: data.cancelled,
 +        }
-+    }
-+}
-+
-+pub(super) const fn to_wasm_teleport_cause(cause: TeleportCause) -> WasmTeleportCause {
-+    match cause {
-+        TeleportCause::EnderPearl => WasmTeleportCause::EnderPearl,
-+        TeleportCause::Command => WasmTeleportCause::Command,
-+        TeleportCause::Plugin => WasmTeleportCause::Plugin,
-+        TeleportCause::NetherPortal => WasmTeleportCause::NetherPortal,
-+        TeleportCause::EndPortal => WasmTeleportCause::EndPortal,
-+        TeleportCause::EndGateway => WasmTeleportCause::EndGateway,
-+        TeleportCause::Spectate => WasmTeleportCause::Spectate,
-+        TeleportCause::ConsumableEffect => WasmTeleportCause::ConsumableEffect,
-+        TeleportCause::Dismount => WasmTeleportCause::Dismount,
-+        TeleportCause::ExitBed => WasmTeleportCause::ExitBed,
-+        TeleportCause::Unknown => WasmTeleportCause::Unknown,
-+    }
-+}
-+
-+pub(super) const fn from_wasm_teleport_cause(cause: WasmTeleportCause) -> TeleportCause {
-+    match cause {
-+        WasmTeleportCause::EnderPearl => TeleportCause::EnderPearl,
-+        WasmTeleportCause::Command => TeleportCause::Command,
-+        WasmTeleportCause::Plugin => TeleportCause::Plugin,
-+        WasmTeleportCause::NetherPortal => TeleportCause::NetherPortal,
-+        WasmTeleportCause::EndPortal => TeleportCause::EndPortal,
-+        WasmTeleportCause::EndGateway => TeleportCause::EndGateway,
-+        WasmTeleportCause::Spectate => TeleportCause::Spectate,
-+        WasmTeleportCause::ConsumableEffect => TeleportCause::ConsumableEffect,
-+        WasmTeleportCause::Dismount => TeleportCause::Dismount,
-+        WasmTeleportCause::ExitBed => TeleportCause::ExitBed,
-+        WasmTeleportCause::Unknown => TeleportCause::Unknown,
 +    }
 +}
 +
