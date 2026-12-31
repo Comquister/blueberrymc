@@ -68,6 +68,14 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: bancada, livro de receitas e itens de plugin no WebAssembly
+
+- feat(wasm): a WebAssembly plugin can say what a crafting grid makes
+- feat(wasm): a WebAssembly plugin can switch off vanilla recipes, in the grid and the recipe book
+- feat(wasm): /give, /clear and the other commands take the items a WebAssembly plugin registers
+
+Claude-Session: https://claude.ai/code/session_01DXommSozUZyDzFb3YLpBNd
+
 ## desempenho
 
 ### desempenho: chunks e mundo
