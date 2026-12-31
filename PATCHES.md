@@ -68,6 +68,14 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: tick por entidade, salvamento e censo no WebAssembly
+
+- feat(wasm): a WebAssembly plugin can have the ticks of the entities it watches
+- feat(wasm): a WebAssembly plugin can keep an entity out of the saved world
+- feat(wasm): a WebAssembly plugin can count the entities of chunks, and say no before an item or block makes one
+
+Claude-Session: https://claude.ai/code/session_01DXommR18t528WFUC6W6TnR
+
 ## desempenho
 
 ### desempenho: chunks e mundo
