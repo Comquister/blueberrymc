@@ -1,6 +1,6 @@
 # Ganchos
 
-Os ganchos novos existem hoje para **código Rust do servidor e plugins nativos**. Levá-los aos plugins WebAssembly é trabalho em aberto, acompanhado na [issue #1](https://github.com/Comquister/blueberrymc/issues/1).
+A maioria dos ganchos novos existe só para **código Rust do servidor e plugins nativos**. Plugins WebAssembly também têm o gate de redstone, como o evento cancelável `redstone-signal`. Levar o resto a eles é trabalho em aberto, acompanhado na [issue #1](https://github.com/Comquister/blueberrymc/issues/1).
 
 | Grupo | Exemplos |
 |---|---|

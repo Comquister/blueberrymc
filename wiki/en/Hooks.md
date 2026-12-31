@@ -1,6 +1,6 @@
 # Hooks
 
-The new hooks currently exist for **server Rust code and native plugins**. Taking them to WebAssembly plugins is open work, tracked in [issue #1](https://github.com/Comquister/blueberrymc/issues/1).
+Most new hooks exist only for **server Rust code and native plugins**. WebAssembly plugins also get the redstone gate, as the cancellable `redstone-signal` event. Taking the rest to them is open work, tracked in [issue #1](https://github.com/Comquister/blueberrymc/issues/1).
 
 | Group | Examples |
 |---|---|

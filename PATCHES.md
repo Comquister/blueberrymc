@@ -68,6 +68,12 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: redstone no WebAssembly
+
+- feat(wasm): a WebAssembly plugin can say whether a redstone signal may act
+
+Claude-Session: https://claude.ai/code/session_01DXommRPW32kWZTtkkAxLYL
+
 ## desempenho
 
 ### desempenho: chunks e mundo

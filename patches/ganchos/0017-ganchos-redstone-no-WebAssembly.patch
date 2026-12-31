@@ -1,0 +1,397 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:06:52 +0000
+Subject: [PATCH 17/17] ganchos: redstone no WebAssembly
+
+- feat(wasm): a WebAssembly plugin can say whether a redstone signal may act
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommRPW32kWZTtkkAxLYL
+---
+ crates/pumpkin-core/src/hooks.rs              | 35 ++++++++++++++++-
+ .../src/plugin/api/events/block/mod.rs        |  2 +
+ .../api/events/block/redstone_signal.rs       | 36 +++++++++++++++++
+ crates/pumpkin-core/src/plugin/mod.rs         | 11 ++++++
+ .../src/world/tests/redstone_gate_tests.rs    | 39 ++++++++++++++++++-
+ crates/pumpkin-plugin-api/src/events/kinds.rs |  1 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      | 15 +++++++
+ crates/pumpkin-wasm-host/src/context.rs       |  2 +
+ crates/pumpkin-wasm-host/src/events/block.rs  | 30 ++++++++++++++
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |  6 +++
+ crates/pumpkin-wasm-host/src/events/mod.rs    |  5 +++
+ 11 files changed, 180 insertions(+), 2 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/block/redstone_signal.rs
+
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index 269b60aac..7c67ee263 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -394,12 +394,45 @@ pub static SAVED_ENTITY: Slot<SavedEntity> = Slot::new();
+ pub static CHUNK_SAVING: Slot<ChunkSaving> = Slot::new();
+ pub static REDSTONE: Slot<RedstoneGate> = Slot::new();
+ 
+-/// `true` while no gate is installed.
++/// Set while a plugin handles `RedstoneSignalEvent`.
++static REDSTONE_EVENTS: AtomicBool = AtomicBool::new(false);
++
++/// Called by the plugin manager as handlers of `RedstoneSignalEvent` come and go.
++pub fn set_redstone_events(listening: bool) {
++    REDSTONE_EVENTS.store(listening, Ordering::Relaxed);
++}
++
++/// Whether the gate and then the plugins let the signal pass; `true` while neither is installed.
+ #[must_use]
+ pub fn redstone_passes(world: &World, from: &BlockPos, block: &Block, to: &BlockPos) -> bool {
+     REDSTONE
+         .with(|hook| hook(world, from, block, to))
+         .unwrap_or(true)
++        && !(REDSTONE_EVENTS.load(Ordering::Relaxed)
++            && redstone_cancelled(world, from, block, to))
++}
++
++/// Asks the plugins, on this thread, about a signal.
++fn redstone_cancelled(world: &World, from: &BlockPos, block: &Block, to: &BlockPos) -> bool {
++    let Some(server) = world.server.upgrade() else {
++        return false;
++    };
++    let Some(world) = server
++        .worlds
++        .load()
++        .iter()
++        .find(|candidate| candidate.uuid == world.uuid)
++        .cloned()
++    else {
++        return false;
++    };
++    world.cancelled_by_plugin(|| crate::plugin::block::redstone_signal::RedstoneSignalEvent {
++        world: world.clone(),
++        block: Block::from_state_id(block.default_state.id),
++        from: *from,
++        to: *to,
++        cancelled: false,
++    })
+ }
+ pub static DEATH_WORDS: Slot<DeathWords> = Slot::new();
+ pub static MAKE: Slot<MayMake> = Slot::new();
+diff --git a/crates/pumpkin-core/src/plugin/api/events/block/mod.rs b/crates/pumpkin-core/src/plugin/api/events/block/mod.rs
+index 43a6cbc30..846f4b7f8 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/block/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/block/mod.rs
+@@ -26,6 +26,7 @@ pub mod block_piston;
+ pub mod block_place;
+ pub mod block_receive_game;
+ pub mod block_redstone;
++pub mod redstone_signal;
+ pub mod block_shear_entity;
+ pub mod block_spread;
+ pub mod brewing_start;
+@@ -68,6 +69,7 @@ pub use block_grow::*;
+ pub use block_ignite::*;
+ pub use block_multi_place::*;
+ pub use block_physics::*;
++pub use redstone_signal::*;
+ pub use block_piston::*;
+ pub use block_place::*;
+ pub use block_receive_game::*;
+diff --git a/crates/pumpkin-core/src/plugin/api/events/block/redstone_signal.rs b/crates/pumpkin-core/src/plugin/api/events/block/redstone_signal.rs
+new file mode 100644
+index 000000000..8cc8e6531
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/block/redstone_signal.rs
+@@ -0,0 +1,36 @@
++use std::sync::Arc;
++
++use pumpkin_data::Block;
++use pumpkin_macros::{Event, cancellable};
++use pumpkin_util::math::position::BlockPos;
++
++use crate::world::World;
++
++use super::BlockEvent;
++
++/// Asked before the redstone of one block acts on another; cancelling holds the signal back.
++///
++/// It is asked where there is a signal, by a piston for every cell it would move through, and by an
++/// observer about itself (`from` is `to`) before it pulses. It runs on the thread doing the block
++/// update and can fire many times per tick: answer quickly.
++#[cancellable]
++#[derive(Event, Clone)]
++pub struct RedstoneSignalEvent {
++    /// The world of both blocks.
++    pub world: Arc<World>,
++
++    /// The block the signal comes from.
++    pub block: &'static Block,
++
++    /// Where that block is.
++    pub from: BlockPos,
++
++    /// The block the signal would act on.
++    pub to: BlockPos,
++}
++
++impl BlockEvent for RedstoneSignalEvent {
++    fn get_block(&self) -> &Block {
++        self.block
++    }
++}
+diff --git a/crates/pumpkin-core/src/plugin/mod.rs b/crates/pumpkin-core/src/plugin/mod.rs
+index f63122cbc..304a03168 100644
+--- a/crates/pumpkin-core/src/plugin/mod.rs
++++ b/crates/pumpkin-core/src/plugin/mod.rs
+@@ -42,6 +42,7 @@ use unload::{UnloadGuard, release_library};
+ use crate::{
+     LOGGER_IMPL,
+     net::{bedrock::BedrockVersions, java::JavaVersions},
++    plugin::block::redstone_signal::RedstoneSignalEvent,
+     plugin::player::PlayerChunkWatchEvent,
+     plugin::server::packet::{PacketReceivedEvent, PacketSentEvent},
+     server::Server,
+@@ -2317,6 +2318,7 @@ impl PluginManager {
+         });
+         self.refresh_packet_interest();
+         self.refresh_chunk_watch_interest();
++        self.refresh_redstone_interest();
+         removed
+     }
+ 
+@@ -2449,6 +2451,9 @@ impl PluginManager {
+         if event_type == PlayerChunkWatchEvent::get_name_static() {
+             self.refresh_chunk_watch_interest();
+         }
++        if event_type == RedstoneSignalEvent::get_name_static() {
++            self.refresh_redstone_interest();
++        }
+     }
+ 
+     /// Tells the chunk watch hook whether a plugin handles [`PlayerChunkWatchEvent`], so that what
+@@ -2457,6 +2462,12 @@ impl PluginManager {
+         crate::hooks::set_chunk_watch_events(self.has_handlers::<PlayerChunkWatchEvent>());
+     }
+ 
++    /// Tells the redstone gate whether a plugin handles [`RedstoneSignalEvent`], so that signals
++    /// only look for handlers while somebody listens.
++    pub fn refresh_redstone_interest(&self) {
++        crate::hooks::set_redstone_events(self.has_handlers::<RedstoneSignalEvent>());
++    }
++
+     /// Asks the handlers of the packet events again which packets they want. For a plugin whose
+     /// `packet_interest` answers something else than before.
+     pub fn refresh_packet_interest(&self) {
+diff --git a/crates/pumpkin-core/src/world/tests/redstone_gate_tests.rs b/crates/pumpkin-core/src/world/tests/redstone_gate_tests.rs
+index 2b9a70652..235dfb8cf 100644
+--- a/crates/pumpkin-core/src/world/tests/redstone_gate_tests.rs
++++ b/crates/pumpkin-core/src/world/tests/redstone_gate_tests.rs
+@@ -19,7 +19,16 @@ use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
+ use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+ use tempfile::TempDir;
+ 
+-use crate::{entity::ai::test_support, hooks, server::Server, world::World};
++use crate::{
++    entity::ai::test_support,
++    hooks,
++    plugin::{
++        BoxFuture, EventRwHandler,
++        api::events::{EventPriority, block::redstone_signal::RedstoneSignalEvent},
++    },
++    server::Server,
++    world::World,
++};
+ 
+ /// The gate is one for the whole process: the tests that install it take turns.
+ static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+@@ -207,6 +216,34 @@ async fn a_source_outside_the_claim_powers_nothing() -> Result<(), Box<dyn std::
+     Ok(())
+ }
+ 
++#[tokio::test(flavor = "multi_thread")]
++async fn a_plugin_can_hold_a_signal_back() -> Result<(), Box<dyn std::error::Error>> {
++    struct HoldTheEast;
++    impl EventRwHandler<RedstoneSignalEvent> for HoldTheEast {
++        fn handle<'a>(
++            &'a self,
++            _server: &'a Arc<Server>,
++            event: &'a mut RedstoneSignalEvent,
++        ) -> BoxFuture<'a, ()> {
++            event.cancelled = event.from.0.x >= 8;
++            Box::pin(std::future::ready(()))
++        }
++    }
++
++    let rig = rig().await?;
++    rig._server
++        .plugin_manager
++        .register_blocking(Arc::new(HoldTheEast), EventPriority::Normal, None);
++    for x in [2, 12] {
++        rig.block(at(x, 0), &Block::REDSTONE_LAMP);
++        rig.block(at(x + 1, 0), &Block::REDSTONE_BLOCK);
++    }
++    rig.run(2);
++    assert!(rig.lit(at(2, 0)), "a signal nobody held back");
++    assert!(!rig.lit(at(12, 0)), "the plugin cancelled it");
++    Ok(())
++}
++
+ #[tokio::test(flavor = "multi_thread")]
+ async fn a_signal_does_not_cross_the_border() -> Result<(), Box<dyn std::error::Error>> {
+     let rig = rig().await?;
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index d73ee7e0a..6a98ec64e 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -44,6 +44,7 @@ event_kinds! {
+         InventoryClickEvent => InventoryClick, get_inventory_click, set_inventory_click;
+         InventoryCloseEvent => InventoryClose, get_inventory_close, set_inventory_close;
+         BlockRedstoneEvent => BlockRedstone, get_block_redstone, set_block_redstone;
++        RedstoneSignalEvent => RedstoneSignal, get_redstone_signal, set_redstone_signal;
+         BlockBreakEvent => BlockBreak, get_block_break, set_block_break;
+         BlockBurnEvent => BlockBurn, get_block_burn, set_block_burn;
+         BlockCanBuildEvent => BlockCanBuild, get_block_can_build, set_block_can_build;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index 24a944348..f16011e5b 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -273,6 +273,17 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// Asked before the redstone of the block at `from` acts on the block at `to`; cancelling it
++    /// holds the signal back. A piston asks about every cell it would move through, an observer
++    /// about itself (`from` is `to`) before it pulses.
++    record redstone-signal-event {
++        target-world: %world,
++        block: string,
++        %from: block-pos,
++        to: block-pos,
++        cancelled: bool
++    }
++
+     record block-break-event {
+         target-world: %world,
+         player: option<player>,
+@@ -2138,6 +2149,7 @@ interface event {
+         inventory-click,
+         inventory-close,
+         block-redstone,
++        redstone-signal,
+         block-break,
+         block-burn,
+         block-destroy,
+@@ -2487,6 +2499,9 @@ interface event {
+         get-block-redstone: func() -> result<block-redstone-event>;
+         set-block-redstone: func(data: block-redstone-event) -> result;
+ 
++        get-redstone-signal: func() -> result<redstone-signal-event>;
++        set-redstone-signal: func(data: redstone-signal-event) -> result;
++
+         get-block-break: func() -> result<block-break-event>;
+         set-block-break: func(data: block-break-event) -> result;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index d981209d2..eb8d9e98d 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -51,6 +51,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+             block_place::BlockPlaceEvent,
+             block_receive_game::BlockReceiveGameEvent,
+             block_redstone::BlockRedstoneEvent,
++            redstone_signal::RedstoneSignalEvent,
+             block_shear_entity::BlockShearEntityEvent,
+             block_spread::BlockSpreadEvent,
+             brewing_start::BrewingStartEvent,
+@@ -338,6 +339,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         EventType::BlockPlace => BlockPlaceEvent::get_name_static(),
+         EventType::BlockReceiveGame => BlockReceiveGameEvent::get_name_static(),
+         EventType::BlockRedstone => BlockRedstoneEvent::get_name_static(),
++        EventType::RedstoneSignal => RedstoneSignalEvent::get_name_static(),
+         EventType::BlockShearEntity => BlockShearEntityEvent::get_name_static(),
+         EventType::BlockSpread => BlockSpreadEvent::get_name_static(),
+         EventType::BrewingStart => BrewingStartEvent::get_name_static(),
+diff --git a/crates/pumpkin-wasm-host/src/events/block.rs b/crates/pumpkin-wasm-host/src/events/block.rs
+index 5eeb67724..69a494af7 100644
+--- a/crates/pumpkin-wasm-host/src/events/block.rs
++++ b/crates/pumpkin-wasm-host/src/events/block.rs
+@@ -28,6 +28,7 @@ use crate::{
+         BlockPistonRetractEvent as BlockPistonRetractEventData,
+         BlockPlaceEvent as BlockPlaceEventData, BlockReceiveGameEvent as BlockReceiveGameEventData,
+         BlockRedstoneEvent as BlockRedstoneEventData,
++        RedstoneSignalEvent as RedstoneSignalEventData,
+         BlockShearEntityEvent as BlockShearEntityEventData,
+         BlockSpreadEvent as BlockSpreadEventData, BrewingStartEvent as BrewingStartEventData,
+         CampfireStartEvent as CampfireStartEventData,
+@@ -71,6 +72,7 @@ use pumpkin_core::plugin::block::{
+     block_place::BlockPlaceEvent,
+     block_receive_game::BlockReceiveGameEvent,
+     block_redstone::BlockRedstoneEvent,
++    redstone_signal::RedstoneSignalEvent,
+     block_shear_entity::BlockShearEntityEvent,
+     block_spread::BlockSpreadEvent,
+     brewing_start::BrewingStartEvent,
+@@ -120,6 +122,34 @@ impl ToFromWasmEvent for BlockRedstoneEvent {
+     }
+ }
+ 
++impl ToFromWasmEvent for RedstoneSignalEvent {
++    type Wit = RedstoneSignalEventData;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let target_world = state
++            .add(self.world.clone())
++            .expect("failed to add world resource");
++
++        Self::Wit {
++            target_world,
++            block: to_wasm_block_name(self.block),
++            from: to_wasm_block_position(self.from),
++            to: to_wasm_block_position(self.to),
++            cancelled: self.cancelled,
++        }
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            world: consume_world(state, &data.target_world),
++            block: from_wasm_block_name(&data.block),
++            from: from_wasm_block_position(data.from),
++            to: from_wasm_block_position(data.to),
++            cancelled: data.cancelled,
++        }
++    }
++}
++
+ impl ToFromWasmEvent for BlockBreakEvent {
+     type Wit = BlockBreakEventData;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index ab819b00c..0949dd0f7 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -205,6 +205,12 @@ impl CleanupEvent for wit_event::InventoryCloseEvent {
+     }
+ }
+ 
++impl CleanupEvent for wit_event::RedstoneSignalEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_world(state, &self.target_world);
++    }
++}
++
+ impl CleanupEvent for wit_event::BlockRedstoneEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_world(state, &self.target_world);
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index 1f5cd881b..6638d1e5c 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -305,6 +305,11 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_inventory_close,
+         set_inventory_close
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::block::redstone_signal::RedstoneSignalEvent,
++        get_redstone_signal,
++        set_redstone_signal
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::block::BlockRedstoneEvent,
+         get_block_redstone,
