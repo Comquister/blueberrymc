@@ -82,5 +82,5 @@ jobs:
           gh release create "build-${{ github.run_number }}" dist/* \
             --target "${{ github.sha }}" \
             --title "Build ${{ github.run_number }}" \
-            --notes "Pumpkin ${base:0:7} com $(ls patches/*.patch | wc -l) patches." \
+            --notes "Pumpkin ${base:0:7} com $(find patches -name '*.patch' | wc -l) patches." \
             --latest

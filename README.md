@@ -2,6 +2,18 @@
 
 Patches para o [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), o servidor de Minecraft escrito em Rust: correções, desempenho e ganchos a mais para quem constrói servidores em cima dele.
 
+## Por que isso existe
+
+Sendo sincero: este é um fork do Pumpkin que o dono, o Comquister, fez para conseguir montar os próprios servidores.
+
+- **Faltava API.** Várias coisas que os plugins dele precisavam fazer o Pumpkin ainda não permitia, então ele abriu os ganchos por conta própria.
+- **Faltava desempenho** para o que ele precisava.
+- **Ele queria os plugins junto do servidor**, sem ter que disponibilizá-los separadamente. Os plugins em si são dele e não estão neste repositório, nem a parte que os embute no executável.
+
+Também sendo sincero: **o código daqui foi feito à base de IA.** Leve isso em conta antes de usar em algo importante.
+
+Não é um projeto oficial do Pumpkin. Se o que está aqui servir para você também, fique à vontade, e **quem quiser ajudar pode ajudar**: abra uma issue ou um pull request. A [wiki](wiki/Home.md) explica por onde começar.
+
 ## Baixar
 
 A [última Release](https://github.com/Comquister/blueberrymc/releases/latest) tem o executável para Linux e Windows. O GitHub Actions publica uma nova a cada mudança na `main` que passa nos testes e compila.
@@ -45,9 +57,9 @@ cd .. && bash scripts/rebuild.sh
 
 ## O que tem
 
-Os patches ficam em [`patches/`](patches), agrupados por categoria: **ganchos** para plugins, **desempenho**, recursos do **motor** e **correções**. O que cada um contém está em [`PATCHES.md`](PATCHES.md).
+Os patches ficam em [`patches/`](patches), uma pasta por categoria (`ganchos`, `desempenho`, `motor`, `correcoes`): **ganchos** para plugins, **desempenho**, recursos do **motor** e **correções**. O que cada um contém está em [`PATCHES.md`](PATCHES.md).
 
-A ordem importa: cada patch depende dos anteriores, por isso a mesma categoria aparece em mais de um arquivo.
+A ordem importa: cada patch depende dos anteriores, por isso o número no nome do arquivo manda na ordem de aplicação, mesmo entre pastas.
 
 O host de plugins WebAssembly do Pumpkin continua incluído.
 

@@ -18,5 +18,7 @@ git config user.name >/dev/null || git config user.name blueberrymc
 git config user.email >/dev/null || git config user.email blueberrymc@users.noreply.github.com
 # The branch is recreated from scratch: run rebuild.sh before applying again.
 git checkout -q -B blueberry "$base"
-git am --3way ../patches/*.patch
+# Patches live in category folders; the number in the file name sets the order.
+mapfile -t files < <(cd .. && find patches -name '*.patch' | awk -F/ '{print $NF" "$0}' | sort | cut -d" " -f2)
+git am --3way "${files[@]/#/../}"
 echo "Applied $(git rev-list --count "$base"..HEAD) patches on $base"
