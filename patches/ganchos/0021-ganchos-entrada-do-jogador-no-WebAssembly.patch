@@ -1,0 +1,335 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:07:04 +0000
+Subject: [PATCH 21/35] ganchos: entrada do jogador no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hears when a player turns, and left clicks on entities only the client knows
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommRVRyuuY1emuXtdnEJ
+---
+ .../src/entity/player/client_move.rs          | 33 +++++++++++++++++
+ .../pumpkin-core/src/net/java/play/attack.rs  |  7 +++-
+ .../src/plugin/api/events/player/mod.rs       |  2 ++
+ .../plugin/api/events/player/player_look.rs   | 35 ++++++++++++++++++
+ crates/pumpkin-plugin-api/src/events/kinds.rs |  1 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      | 18 ++++++++++
+ crates/pumpkin-wasm-host/src/context.rs       |  2 ++
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |  6 ++++
+ crates/pumpkin-wasm-host/src/events/mod.rs    |  5 +++
+ crates/pumpkin-wasm-host/src/events/player.rs | 36 +++++++++++++++++++
+ 10 files changed, 144 insertions(+), 1 deletion(-)
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/player/player_look.rs
+
+diff --git a/crates/pumpkin-core/src/entity/player/client_move.rs b/crates/pumpkin-core/src/entity/player/client_move.rs
+index becd73731..4b5d835cd 100644
+--- a/crates/pumpkin-core/src/entity/player/client_move.rs
++++ b/crates/pumpkin-core/src/entity/player/client_move.rs
+@@ -22,6 +22,7 @@ use pumpkin_util::text::TextComponent;
+ use crate::entity::{EntityBase, MoverType};
+ use crate::net::{ClientPlatform, DisconnectReason};
+ use crate::plugin::player::player_input::PlayerInputEvent;
++use crate::plugin::player::player_look::PlayerLookEvent;
+ use crate::plugin::player::player_move::PlayerMoveEvent;
+ use crate::plugin::player::player_toggle_flight_event::PlayerToggleFlightEvent;
+ use crate::plugin::player::player_toggle_sneak_event::PlayerToggleSneakEvent;
+@@ -499,6 +500,7 @@ impl Player {
+         let any = self.look_changed(requested);
+         let before = self.packed_look();
+         let entity = self.get_entity();
++        let from = (entity.yaw.load(), entity.pitch.load());
+         match (requested.yaw, requested.pitch) {
+             (Some(yaw), Some(pitch)) => {
+                 entity.set_rotation(wrap_degrees(yaw) % 360.0, wrap_degrees(pitch));
+@@ -514,9 +516,40 @@ impl Player {
+         if let Some(head_yaw) = requested.head_yaw {
+             entity.head_yaw.store(wrap_degrees(head_yaw) % 360.0);
+         }
++        self.tell_look(from);
+         Turn::new(any, before, self.packed_look())
+     }
+ 
++    /// Fires [`PlayerLookEvent`] if the look is no longer `from`, the yaw and pitch of before.
++    fn tell_look(&self, from: (f32, f32)) {
++        let entity = self.get_entity();
++        let (to_yaw, to_pitch) = (entity.yaw.load(), entity.pitch.load());
++        if from == (to_yaw, to_pitch) {
++            return;
++        }
++        let world = self.world();
++        let Some(server) = world.server.upgrade() else {
++            return;
++        };
++        if !server.plugin_manager.has_handlers::<PlayerLookEvent>() {
++            return;
++        }
++        let Some(player) = world.get_player_by_uuid(self.gameprofile.id) else {
++            return;
++        };
++        server.plugin_manager.fire_blocking(
++            &server,
++            PlayerLookEvent {
++                player,
++                from_yaw: from.0,
++                from_pitch: from.1,
++                to_yaw,
++                to_pitch,
++                cancelled: false,
++            },
++        );
++    }
++
+     fn kick_invalid_movement(&self) {
+         self.client.try_kick(
+             DisconnectReason::Kicked,
+diff --git a/crates/pumpkin-core/src/net/java/play/attack.rs b/crates/pumpkin-core/src/net/java/play/attack.rs
+index af662ecf1..9e4828e1c 100644
+--- a/crates/pumpkin-core/src/net/java/play/attack.rs
++++ b/crates/pumpkin-core/src/net/java/play/attack.rs
+@@ -16,8 +16,13 @@ impl JavaClient {
+             .as_ref()
+             .map(|p| Arc::clone(p) as Arc<dyn EntityBase>)
+             .or_else(|| world.get_entity_or_part(entity_id.0));
+-        // Vanilla ignores a target that is gone, like a cart broken by the previous hit.
++        // Vanilla ignores a target that is gone, like a cart broken by the previous hit. Plugins
++        // still hear of it: it may be an entity only the client knows about. Nobody is kicked.
+         let Some(target) = target else {
++            server.plugin_manager.fire_blocking(
++                server,
++                PlayerInteractUnknownEntityEvent::new(player, entity_id.0, ActionType::Attack),
++            );
+             return;
+         };
+         // TODO: vanilla `handleAttack` ignores targets outside the world border and
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+index 07e3dd60d..915be3673 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+@@ -48,6 +48,7 @@ pub mod player_level_change;
+ pub mod player_links_send;
+ pub mod player_locale_change;
+ pub mod player_login;
++pub mod player_look;
+ pub mod player_move;
+ pub mod player_name_entity;
+ pub mod player_open_sign;
+@@ -131,6 +132,7 @@ pub use player_level_change::*;
+ pub use player_links_send::*;
+ pub use player_locale_change::*;
+ pub use player_login::*;
++pub use player_look::*;
+ pub use player_move::*;
+ pub use player_name_entity::*;
+ pub use player_open_sign::*;
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/player_look.rs b/crates/pumpkin-core/src/plugin/api/events/player/player_look.rs
+new file mode 100644
+index 000000000..145b08402
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/player/player_look.rs
+@@ -0,0 +1,35 @@
++use pumpkin_macros::{Event, cancellable};
++use std::sync::Arc;
++
++use super::PlayerEvent;
++use crate::entity::player::Player;
++
++/// A player's client turned: the yaw or the pitch of where they look changed.
++///
++/// It is told for every move of the client that turns, also while riding, where
++/// `PlayerMoveEvent` says nothing, so a plugin can follow the player's aim as a pointer. It is
++/// only a notice: cancelling it or changing it has no effect.
++#[cancellable]
++#[derive(Event, Clone)]
++pub struct PlayerLookEvent {
++    /// The player who turned.
++    pub player: Arc<Player>,
++
++    /// The yaw before the turn, in degrees.
++    pub from_yaw: f32,
++
++    /// The pitch before the turn, in degrees.
++    pub from_pitch: f32,
++
++    /// The yaw after the turn, in degrees.
++    pub to_yaw: f32,
++
++    /// The pitch after the turn, in degrees.
++    pub to_pitch: f32,
++}
++
++impl PlayerEvent for PlayerLookEvent {
++    fn get_player(&self) -> &Arc<Player> {
++        &self.player
++    }
++}
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index 6fa40a42e..86302fb65 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -245,6 +245,7 @@ event_kinds! {
+         PlayerUnleashEntityEvent => PlayerUnleashEntity, get_player_unleash_entity, set_player_unleash_entity;
+         PlayerVelocityEvent => PlayerVelocity, get_player_velocity, set_player_velocity;
+         PlayerInputEvent => PlayerInput, get_player_input, set_player_input;
++        PlayerLookEvent => PlayerLook, get_player_look, set_player_look;
+         PlayerInteractAtEntityEvent => PlayerInteractAtEntity, get_player_interact_at_entity, set_player_interact_at_entity;
+         PlayerLinksSendEvent => PlayerLinksSend, get_player_links_send, set_player_links_send;
+         PlayerPickupArrowEvent => PlayerPickupArrow, get_player_pickup_arrow, set_player_pickup_arrow;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index 784b63b89..4e1120adc 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -1376,8 +1376,22 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// A player's client turned: the yaw or the pitch of where they look changed. Told also while
++    /// riding. It is only a notice: changing or cancelling it has no effect.
++    record player-look-event {
++        player: player,
++        from-yaw: f32,
++        from-pitch: f32,
++        to-yaw: f32,
++        to-pitch: f32,
++        cancelled: bool
++    }
++
++    /// The movement keys a player holds, told when they change.
+     record player-input-event {
+         player: player,
++        /// The keys as a number in binary digits, without leading zeros. From the lowest bit:
++        /// forward, backward, left, right, jump, sneak, sprint.
+         input: string,
+         cancelled: bool
+     }
+@@ -2417,6 +2431,7 @@ interface event {
+         player-unleash-entity,
+         player-velocity,
+         player-input,
++        player-look,
+         player-interact-at-entity,
+         player-links-send,
+         player-pickup-arrow,
+@@ -3265,6 +3280,9 @@ interface event {
+         get-player-velocity: func() -> result<player-velocity-event>;
+         set-player-velocity: func(data: player-velocity-event) -> result;
+ 
++        get-player-look: func() -> result<player-look-event>;
++        set-player-look: func(data: player-look-event) -> result;
++
+         get-player-input: func() -> result<player-input-event>;
+         set-player-input: func(data: player-input-event) -> result;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index e648610c2..5afcb309b 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -203,6 +203,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+             player_harvest_block::PlayerHarvestBlockEvent,
+             player_hide_entity::PlayerHideEntityEvent,
+             player_input::PlayerInputEvent,
++            player_look::PlayerLookEvent,
+             player_interact_at_entity::PlayerInteractAtEntityEvent,
+             player_interact_entity_event::PlayerInteractEntityEvent,
+             player_interact_event::PlayerInteractEvent,
+@@ -510,6 +511,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         EventType::PlayerGamemodeChange => PlayerGamemodeChangeEvent::get_name_static(),
+         EventType::PlayerHarvestBlock => PlayerHarvestBlockEvent::get_name_static(),
+         EventType::PlayerHideEntity => PlayerHideEntityEvent::get_name_static(),
++        EventType::PlayerLook => PlayerLookEvent::get_name_static(),
+         EventType::PlayerInput => PlayerInputEvent::get_name_static(),
+         EventType::PlayerInteractAtEntity => PlayerInteractAtEntityEvent::get_name_static(),
+         EventType::PlayerInteractEntity => PlayerInteractEntityEvent::get_name_static(),
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index 9d47837c7..643f8989d 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -1572,6 +1572,12 @@ impl CleanupEvent for wit_event::PlayerVelocityEvent {
+     }
+ }
+ 
++impl CleanupEvent for wit_event::PlayerLookEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_player(state, &self.player);
++    }
++}
++
+ impl CleanupEvent for wit_event::PlayerInputEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_player(state, &self.player);
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index 56559ade2..f15d90e90 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -1555,6 +1555,11 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_player_velocity,
+         set_player_velocity
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::player::PlayerLookEvent,
++        get_player_look,
++        set_player_look
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::player::PlayerInputEvent,
+         get_player_input,
+diff --git a/crates/pumpkin-wasm-host/src/events/player.rs b/crates/pumpkin-wasm-host/src/events/player.rs
+index df8b1ec4a..01d2d4746 100644
+--- a/crates/pumpkin-wasm-host/src/events/player.rs
++++ b/crates/pumpkin-wasm-host/src/events/player.rs
+@@ -45,6 +45,7 @@ use crate::{
+             PlayerHarvestBlockEvent as PlayerHarvestBlockEventData,
+             PlayerHideEntityEvent as PlayerHideEntityEventData,
+             PlayerInputEvent as PlayerInputEventData,
++            PlayerLookEvent as PlayerLookEventData,
+             PlayerInteractAtEntityEvent as PlayerInteractAtEntityEventData,
+             PlayerInteractEntityEvent as PlayerInteractEntityEventData,
+             PlayerInteractEvent as PlayerInteractEventData,
+@@ -126,6 +127,7 @@ use pumpkin_core::plugin::player::{
+     player_harvest_block::PlayerHarvestBlockEvent,
+     player_hide_entity::PlayerHideEntityEvent,
+     player_input::PlayerInputEvent,
++    player_look::PlayerLookEvent,
+     player_interact_at_entity::PlayerInteractAtEntityEvent,
+     player_interact_entity_event::PlayerInteractEntityEvent,
+     player_interact_event::{InteractAction, PlayerInteractEvent},
+@@ -2396,6 +2398,40 @@ impl ToFromWasmEvent for PlayerVelocityEvent {
+     }
+ }
+ 
++impl ToFromWasmEvent for PlayerLookEvent {
++    type Wit = PlayerLookEventData;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let player = state
++            .add(self.player.clone())
++            .expect("failed to add player resource");
++        Self::Wit {
++            player,
++            from_yaw: self.from_yaw,
++            from_pitch: self.from_pitch,
++            to_yaw: self.to_yaw,
++            to_pitch: self.to_pitch,
++            cancelled: self.cancelled,
++        }
++    }
++
++    // Only a notice: what the plugin writes back is dropped.
++    fn apply_wasm_event(&mut self, data: Self::Wit, state: &mut PluginHostState) {
++        data.cleanup_event(state);
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            player: consume_player(state, &data.player),
++            from_yaw: data.from_yaw,
++            from_pitch: data.from_pitch,
++            to_yaw: data.to_yaw,
++            to_pitch: data.to_pitch,
++            cancelled: data.cancelled,
++        }
++    }
++}
++
+ impl ToFromWasmEvent for PlayerInputEvent {
+     type Wit = PlayerInputEventData;
+ 

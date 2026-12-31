@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:09:14 +0000
+Subject: [PATCH 25/35] ganchos: copiar texto, remetente console e tipo Item no
+ WebAssembly
+
+- feat(wasm): text-component clone, also as Clone in the plugin API
+- feat(wasm): CommandSender::console(), the console as a command sender
+- feat(wasm): Item registry data (get-item, get-item-by-id, Item::from_registry_key and from_id)
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommQU3NCQSm35ooA57Hb
+---
+ crates/pumpkin-plugin-api/src/item.rs         | 16 ++++-
+ crates/pumpkin-plugin-api/src/lib.rs          |  9 ++-
+ crates/pumpkin-plugin-wit/v0.2/command.wit    |  6 ++
+ crates/pumpkin-plugin-wit/v0.2/item-stack.wit | 21 +++++++
+ crates/pumpkin-plugin-wit/v0.2/text.wit       |  5 ++
+ crates/pumpkin-wasm-host/src/commands/mod.rs  |  5 ++
+ crates/pumpkin-wasm-host/src/item_stack.rs    | 58 ++++++++++++++++++-
+ crates/pumpkin-wasm-host/src/text.rs          |  9 +++
+ 8 files changed, 125 insertions(+), 4 deletions(-)
+
+diff --git a/crates/pumpkin-plugin-api/src/item.rs b/crates/pumpkin-plugin-api/src/item.rs
+index 235e7ddd8..201d549e3 100644
+--- a/crates/pumpkin-plugin-api/src/item.rs
++++ b/crates/pumpkin-plugin-api/src/item.rs
+@@ -1,6 +1,6 @@
+ #![allow(async_fn_in_trait)]
+ 
+-use crate::wit::pumpkin::plugin::item_stack::ItemStack;
++use crate::wit::pumpkin::plugin::item_stack::{Item, ItemStack, get_item, get_item_by_id};
+ 
+ /// Trait for converting types into a valid Minecraft item registry key (e.g. `"minecraft:diamond"`).
+ pub trait IntoItemKey {
+@@ -26,6 +26,20 @@ impl IntoItemKey for &String {
+     }
+ }
+ 
++impl Item {
++    /// Returns the item type registered under a plain name or a namespaced key.
++    #[must_use]
++    pub fn from_registry_key(key: impl IntoItemKey) -> Option<Self> {
++        get_item(&key.into_item_key())
++    }
++
++    /// Returns the item type with the numeric registry `id`.
++    #[must_use]
++    pub fn from_id(id: u16) -> Option<Self> {
++        get_item_by_id(id)
++    }
++}
++
+ /// Extension trait providing helper constructors and utilities on `ItemStack`.
+ pub trait ItemStackExt {
+     /// Creates an item stack from a plain name or a namespaced registry key.
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index 41acf81e8..165331cc8 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -73,6 +73,13 @@ pub mod wit {
+ /// Host interfaces, with the async and synchronous functions the WIT declares
+ pub use wit::pumpkin::plugin as host;
+ 
++impl Clone for wit::pumpkin::plugin::text::TextComponent {
++    fn clone(&self) -> Self {
++        // The inherent method, which asks the host for the copy
++        Self::clone(self)
++    }
++}
++
+ /// Command WIT API re-exports.
+ pub mod command {
+     pub use crate::wit::pumpkin::plugin::command::{
+@@ -133,7 +140,7 @@ pub use screens_wit::Screen;
+ pub use statistics_wit::{CustomStatistic, StatisticCategory};
+ pub use team::{PlayerTeamExt, ScoreboardTeamExt, Team, TeamSettingsBuilder};
+ pub use wit::pumpkin::plugin::attributes::{Attribute, AttributeModifier, ModifierOperation};
+-pub use wit::pumpkin::plugin::item_stack::{ItemAttributeModifier, ItemStack};
++pub use wit::pumpkin::plugin::item_stack::{Item, ItemAttributeModifier, ItemStack};
+ pub use wit::pumpkin::plugin::player::{
+     BedrockMinecraftVersion, BedrockPlayer, JavaMinecraftVersion, JavaPlayer, Player,
+ };
+diff --git a/crates/pumpkin-plugin-wit/v0.2/command.wit b/crates/pumpkin-plugin-wit/v0.2/command.wit
+index 751df930f..163b06500 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/command.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/command.wit
+@@ -120,6 +120,12 @@ interface command {
+     }
+ 
+     resource command-sender {
++        /// The server console, to hand to code that expects a sender.
++        ///
++        /// To run a command as the console, pass `server.command-sender.console` to
++        /// `server.execute-command`.
++        console: static func() -> command-sender;
++
+         get-command-sender-type: func() -> command-sender-type;
+         get-name: func() -> string;
+         send-message: func(text: text-component);
+diff --git a/crates/pumpkin-plugin-wit/v0.2/item-stack.wit b/crates/pumpkin-plugin-wit/v0.2/item-stack.wit
+index f68a7aa87..afbc7f6a0 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/item-stack.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/item-stack.wit
+@@ -33,6 +33,21 @@ interface item-stack {
+ 
+     use common.{nbt-entry, nbt-tree, nbt-tag};
+ 
++    /// Registry data of an item type.
++    record item {
++        /// Numeric id in the item registry.
++        id: u16,
++        /// Namespaced key, e.g. `"minecraft:diamond"`.
++        registry-key: string,
++        max-stack-size: u8,
++        /// Durability, 0 for items that take no damage.
++        max-damage: s32,
++        /// Translation key of the item's name, e.g. `"item.minecraft.diamond"`.
++        translation-key: string,
++        /// Key of the item left in the crafting grid, e.g. the bucket of a milk bucket.
++        crafting-remainder: option<string>,
++    }
++
+     resource item-stack {
+         constructor(registry-key: string, count: u8);
+ 
+@@ -164,6 +179,12 @@ interface item-stack {
+         set-raw-custom-data: async func(nbt-data: nbt-tree) -> result<_, string>;
+     }
+ 
++    /// Returns the item type registered under `key` (with or without `minecraft:`).
++    get-item: func(key: string) -> option<item>;
++
++    /// Returns the item type with the numeric registry `id`.
++    get-item-by-id: func(id: u16) -> option<item>;
++
+     /// Returns whether the item with `item-name` (e.g. `"minecraft:diamond_pickaxe"` or `"diamond_pickaxe"`) belongs to `tag` (e.g. `"#minecraft:pickaxes"` or `"c:tools"`).
+     is-item-in-tag: func(item-name: string, tag: string) -> bool;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/text.wit b/crates/pumpkin-plugin-wit/v0.2/text.wit
+index 66eeffdf1..2f2c381fb 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/text.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/text.wit
+@@ -26,6 +26,11 @@ interface text {
+         /// Serializes the text component to JSON format.
+         to-json: func() -> string;
+ 
++        /// Returns an independent copy of this component, with its style and children.
++        ///
++        /// Passing a component to a function consumes it, so copy it first to use it again.
++        clone: func() -> text-component;
++
+         add-child: func(child: text-component);
+         add-text: func(text: string);
+         get-text: func() -> string;
+diff --git a/crates/pumpkin-wasm-host/src/commands/mod.rs b/crates/pumpkin-wasm-host/src/commands/mod.rs
+index 0362e44cb..4d8373b2e 100644
+--- a/crates/pumpkin-wasm-host/src/commands/mod.rs
++++ b/crates/pumpkin-wasm-host/src/commands/mod.rs
+@@ -277,6 +277,11 @@ impl pumpkin::plugin::command::HostCommand for PluginHostState {
+ }
+ 
+ impl pumpkin::plugin::command::HostCommandSender for PluginHostState {
++    fn console(&mut self) -> wasmtime::Result<Resource<CommandSender>> {
++        self.add(pumpkin_core::command::CommandSender::Console)
++            .map_err(|_| wasmtime::Error::msg("Failed to add command sender"))
++    }
++
+     fn get_command_sender_type(
+         &mut self,
+         res: Resource<CommandSender>,
+diff --git a/crates/pumpkin-wasm-host/src/item_stack.rs b/crates/pumpkin-wasm-host/src/item_stack.rs
+index b105c8a76..e1c24245b 100644
+--- a/crates/pumpkin-wasm-host/src/item_stack.rs
++++ b/crates/pumpkin-wasm-host/src/item_stack.rs
+@@ -10,7 +10,7 @@ use crate::pumpkin::plugin::enchantments::Enchantment as WitEnchantment;
+ use crate::pumpkin::plugin::item_stack::{
+     CustomEnchantmentValue as WitCustomEnchantmentValue,
+     DataComponentValue as WitDataComponentValue, EnchantmentValue as WitEnchantmentValue,
+-    Host as ItemStackInterfaceHost, HostItemStack,
++    Host as ItemStackInterfaceHost, HostItemStack, Item as WitItem,
+     ItemAttributeModifier as WitItemAttributeModifier, ItemStack as ItemStackHandle,
+ };
+ use crate::pumpkin::plugin::text::TextComponent as WitTextComponent;
+@@ -25,12 +25,34 @@ use pumpkin_data::attributes::Attributes;
+ use pumpkin_data::data_component::DataComponent;
+ use pumpkin_data::data_component_impl::combat::{Modifier, Operation};
+ use pumpkin_data::data_component_impl::{
+-    AttributeModifiersImpl, CustomNameImpl, EnchantmentsImpl, LoreImpl, MAX_ENCHANTMENT_LEVEL,
++    AttributeModifiersImpl, CustomNameImpl, EnchantmentsImpl, ItemNameImpl, LoreImpl,
++    MAX_ENCHANTMENT_LEVEL,
+ };
+ use pumpkin_nbt::tag::NbtTag;
+ use pumpkin_protocol::codec::data_component::{deserialize, serialize};
+ use std::borrow::Cow;
+ 
++fn to_wit_item(item: &'static pumpkin_data::item::Item) -> WitItem {
++    let stack = pumpkin_data::item_stack::ItemStack::new(1, item);
++    WitItem {
++        id: item.id,
++        registry_key: format!("minecraft:{}", item.registry_key),
++        max_stack_size: stack.get_max_stack_size(),
++        max_damage: stack.get_max_damage().unwrap_or(0),
++        translation_key: item
++            .components
++            .iter()
++            .find_map(|(_, data)| data.as_any().downcast_ref::<ItemNameImpl>())
++            .map_or_else(
++                || item.registry_key.to_string(),
++                |name| name.name.to_string(),
++            ),
++        crafting_remainder: item
++            .crafting_remainder
++            .map(|rest| format!("minecraft:{}", rest.registry_key)),
++    }
++}
++
+ pub(crate) fn to_wit_data_component(id: DataComponent) -> WitDataComponent {
+     // SAFETY: WIT enum is generated in the same order as the internal enum
+     unsafe { std::mem::transmute(id as u8) }
+@@ -76,6 +98,14 @@ pub const fn to_wit_item_operation(op: Operation) -> WitModifierOperation {
+ }
+ 
+ impl ItemStackInterfaceHost for PluginHostState {
++    fn get_item(&mut self, key: String) -> wasmtime::Result<Option<WitItem>> {
++        Ok(pumpkin_data::item::Item::from_registry_key(&key).map(to_wit_item))
++    }
++
++    fn get_item_by_id(&mut self, id: u16) -> wasmtime::Result<Option<WitItem>> {
++        Ok(pumpkin_data::item::Item::from_id(id).map(to_wit_item))
++    }
++
+     fn is_item_in_tag(&mut self, item_name: String, tag: String) -> wasmtime::Result<bool> {
+         use pumpkin_data::tag::Taggable;
+         let key = item_name.strip_prefix("minecraft:").unwrap_or(&item_name);
+@@ -1023,3 +1053,27 @@ impl HostItemStackWithStore<PluginHostState> for HasSelf<PluginHostState> {
+         Ok(Ok(()))
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::to_wit_item;
++    use pumpkin_data::item::Item;
++
++    #[test]
++    fn item_registry_data() {
++        let bucket = to_wit_item(&Item::MILK_BUCKET);
++        assert_eq!(bucket.id, Item::MILK_BUCKET.id);
++        assert_eq!(bucket.registry_key, "minecraft:milk_bucket");
++        assert_eq!(bucket.max_stack_size, 1);
++        assert_eq!(bucket.max_damage, 0);
++        assert_eq!(bucket.translation_key, "item.minecraft.milk_bucket");
++        assert_eq!(
++            bucket.crafting_remainder.as_deref(),
++            Some("minecraft:bucket")
++        );
++
++        let pickaxe = to_wit_item(&Item::DIAMOND_PICKAXE);
++        assert_eq!(pickaxe.max_damage, 1561);
++        assert_eq!(pickaxe.crafting_remainder, None);
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/text.rs b/crates/pumpkin-wasm-host/src/text.rs
+index 827dadaf7..66a2d1e5f 100644
+--- a/crates/pumpkin-wasm-host/src/text.rs
++++ b/crates/pumpkin-wasm-host/src/text.rs
+@@ -123,6 +123,15 @@ impl pumpkin::plugin::text::HostTextComponent for PluginHostState {
+         Ok(serde_json::to_string(tc).unwrap_or_default())
+     }
+ 
++    fn clone(
++        &mut self,
++        text_component: Resource<TextComponent>,
++    ) -> wasmtime::Result<Resource<TextComponent>> {
++        let tc = self.get(&text_component)?.clone();
++        self.add(tc)
++            .map_err(|_| wasmtime::Error::msg("Failed to add text component"))
++    }
++
+     fn add_child(
+         &mut self,
+         text_component: Resource<TextComponent>,

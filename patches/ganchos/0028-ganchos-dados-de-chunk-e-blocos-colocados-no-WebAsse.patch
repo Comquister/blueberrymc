@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:09:54 +0000
+Subject: [PATCH 28/35] ganchos: dados de chunk e blocos colocados no
+ WebAssembly
+
+- feat(wasm): a WebAssembly plugin can have chunks written now
+- feat(wasm): a WebAssembly plugin can ask whether a player placed a block
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommQxZN61EAD8borpUpv
+---
+ .../src/block/blocks/piston/piston.rs         | 10 +++
+ crates/pumpkin-core/src/block/placement.rs    |  4 ++
+ crates/pumpkin-core/src/hooks.rs              | 13 ++++
+ crates/pumpkin-core/src/world/mod.rs          | 42 +++++++++++
+ crates/pumpkin-plugin-wit/v0.2/world.wit      | 13 ++++
+ crates/pumpkin-wasm-host/src/world.rs         | 27 +++++++
+ crates/pumpkin-world/src/chunk/format/mod.rs  | 70 +++++++++++++++++++
+ crates/pumpkin-world/src/chunk/mod.rs         | 26 +++++++
+ 8 files changed, 205 insertions(+)
+
+diff --git a/crates/pumpkin-core/src/block/blocks/piston/piston.rs b/crates/pumpkin-core/src/block/blocks/piston/piston.rs
+index 7d7a5baba..9b73628e1 100644
+--- a/crates/pumpkin-core/src/block/blocks/piston/piston.rs
++++ b/crates/pumpkin-core/src/block/blocks/piston/piston.rs
+@@ -448,6 +448,12 @@ fn move_piston(
+     let mut affected_block_states: Vec<&BlockState> =
+         Vec::with_capacity(moved_blocks.len() + broken_blocks.len());
+     let move_direction = if extend { dir } else { dir.opposite() };
++    // What a player placed stays theirs where the piston takes it.
++    let placed_targets: Vec<BlockPos> = moved_blocks
++        .iter()
++        .filter(|pos| world.is_player_placed(pos))
++        .map(|pos| pos.offset(move_direction.to_offset()))
++        .collect();
+ 
+     // TODO: vanilla destroys unconditionally, don't fire a cancellable BlockBreakEvent here,
+     // a rejected break leaves the move partially applied and the moving piston overwrites it
+@@ -580,6 +586,10 @@ fn move_piston(
+         world.update_neighbors_at(&extended_pos, &Block::PISTON_HEAD, None);
+     }
+ 
++    for target in &placed_targets {
++        world.set_player_placed(target, true);
++    }
++
+     true
+ }
+ 
+diff --git a/crates/pumpkin-core/src/block/placement.rs b/crates/pumpkin-core/src/block/placement.rs
+index 3d5275144..5120a4a59 100644
+--- a/crates/pumpkin-core/src/block/placement.rs
++++ b/crates/pumpkin-core/src/block/placement.rs
+@@ -408,6 +408,10 @@ impl BlockRegistry {
+             merge_block_entity_nbt(&world, final_block_pos, &extra);
+         }
+ 
++        if crate::hooks::tracks_placed_blocks() {
++            world.set_player_placed(&final_block_pos, true);
++        }
++
+         self.player_placed(
+             &world,
+             placed_block,
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index c073d637a..079afa51a 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -412,6 +412,19 @@ pub type ChunkWatched = dyn Fn(&Arc<Player>, &[ChunkWatch]) + Send + Sync;
+ 
+ pub static CHUNK_WATCH: Slot<ChunkWatched> = Slot::new();
+ 
++/// Set once a plugin asked for the blocks players place to be noted down.
++static PLACED_BLOCKS: AtomicBool = AtomicBool::new(false);
++
++/// Has the server note down, from now on, the blocks players place (`World::is_player_placed`).
++pub fn track_placed_blocks() {
++    PLACED_BLOCKS.store(true, Ordering::Relaxed);
++}
++
++#[must_use]
++pub fn tracks_placed_blocks() -> bool {
++    PLACED_BLOCKS.load(Ordering::Relaxed)
++}
++
+ /// Set while a plugin handles `PlayerChunkWatchEvent`.
+ static CHUNK_WATCH_EVENTS: AtomicBool = AtomicBool::new(false);
+ 
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 4e466ac32..f92bc0532 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -8890,6 +8890,11 @@ impl World {
+         let is_new_block = old_block != new_block;
+         let block_moved = flags.contains(BlockFlags::MOVED);
+ 
++        // A moving block turning into what a piston carried is not a new block.
++        if is_new_block && (old_block != &Block::MOVING_PISTON || new_block == &Block::AIR) {
++            self.set_player_placed(position, false);
++        }
++
+         if let Some(entity) = change.outgoing_entity {
+             if !flags.contains(BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK) {
+                 entity.pre_remove_side_effects(self, replaced_block_state_id);
+@@ -11836,6 +11841,43 @@ impl World {
+         Ok(())
+     }
+ 
++    /// Whether a player placed the block at `position` and it is still there. Only blocks placed
++    /// while `hooks::tracks_placed_blocks` count, and only loaded chunks answer.
++    #[must_use]
++    pub fn is_player_placed(&self, position: &BlockPos) -> bool {
++        self.level
++            .loaded_chunks
++            .get(&position.chunk_position())
++            .is_some_and(|chunk| {
++                chunk.is_player_placed(position.0.x, position.0.y, position.0.z)
++            })
++    }
++
++    pub fn set_player_placed(&self, position: &BlockPos, placed: bool) {
++        if let Some(chunk) = self.level.loaded_chunks.get(&position.chunk_position()) {
++            chunk.set_player_placed(position.0.x, position.0.y, position.0.z, placed);
++        }
++    }
++
++    /// Writes the loaded chunks of `positions` to their region files before returning, without
++    /// waiting for the next save.
++    pub async fn write_chunks_now(&self, positions: &[Vector2<i32>]) -> Result<(), String> {
++        let chunks: Vec<_> = positions
++            .iter()
++            .filter_map(|position| {
++                let chunk = self.level.loaded_chunks.get(position)?.value().clone();
++                Some((*position, chunk))
++            })
++            .collect();
++        for (_, chunk) in &chunks {
++            ChunkSaveHook::before_chunk_save(self, chunk, false);
++        }
++        self.level
++            .write_chunks_through(chunks)
++            .await
++            .map_err(|error| error.to_string())
++    }
++
+     pub fn set_custom_data(&self, namespace: &str, key: &str, value: pumpkin_nbt::tag::NbtTag) {
+         let mut custom_data = self
+             .custom_data
+diff --git a/crates/pumpkin-plugin-wit/v0.2/world.wit b/crates/pumpkin-plugin-wit/v0.2/world.wit
+index f1e36d0aa..3c08c8efd 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/world.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/world.wit
+@@ -1209,6 +1209,19 @@ interface %world {
+         /// Saves all chunk data, block entities, and entities for this world to disk.
+         save: async func() -> result<_, string>;
+ 
++        /// Writes the loaded chunks at these chunk coordinates, custom data included, to disk
++        /// before returning. Chunks that are not loaded are skipped.
++        write-chunks: async func(chunks: list<tuple<s32, s32>>) -> result<_, string>;
++
++        /// Has the server note down, from now on and until it stops, the blocks players place.
++        /// Call it when the plugin loads.
++        track-placed-blocks: func();
++
++        /// Whether a player placed the block at this position and it is still there. Pistons
++        /// carry the mark along; a block that turns into another one, or falls, loses it.
++        /// `false` where the chunk is not loaded.
++        is-placed-by-player: func(pos: block-pos) -> bool;
++
+         /// Sets a custom chunk generator for this world using a registered generator ID.
+         set-chunk-generator: func(generator-id: u32);
+ 
+diff --git a/crates/pumpkin-wasm-host/src/world.rs b/crates/pumpkin-wasm-host/src/world.rs
+index c1e3763ec..2e96622cd 100644
+--- a/crates/pumpkin-wasm-host/src/world.rs
++++ b/crates/pumpkin-wasm-host/src/world.rs
+@@ -763,6 +763,20 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
+         Ok(world_ref.level.is_chunk_loaded(&pos))
+     }
+ 
++    fn track_placed_blocks(&mut self, _world: Resource<World>) -> wasmtime::Result<()> {
++        pumpkin_core::hooks::track_placed_blocks();
++        Ok(())
++    }
++
++    fn is_placed_by_player(
++        &mut self,
++        world: Resource<World>,
++        pos: WitBlockPos,
++    ) -> wasmtime::Result<bool> {
++        let pos = BlockPos::new(pos.x, pos.y, pos.z);
++        Ok(self.get(&world)?.is_player_placed(&pos))
++    }
++
+     fn is_chunk_force_loaded(
+         &mut self,
+         world: Resource<World>,
+@@ -2056,6 +2070,19 @@ impl pumpkin::plugin::world::HostWorldWithStore<PluginHostState> for HasSelf<Plu
+         in_active_context(accessor, world.save()).await
+     }
+ 
++    async fn write_chunks(
++        accessor: &Accessor<PluginHostState, Self>,
++        world: Resource<World>,
++        chunks: Vec<(i32, i32)>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let world = accessor.with(|mut host| world_from_state(host.get(), &world))?;
++        let positions: Vec<_> = chunks
++            .into_iter()
++            .map(|(x, z)| pumpkin_util::math::vector2::Vector2::new(x, z))
++            .collect();
++        in_active_context(accessor, world.write_chunks_now(&positions)).await
++    }
++
+     async fn set_block(
+         accessor: &Accessor<PluginHostState, Self>,
+         world: Resource<World>,
+diff --git a/crates/pumpkin-world/src/chunk/format/mod.rs b/crates/pumpkin-world/src/chunk/format/mod.rs
+index 115046b61..817622236 100644
+--- a/crates/pumpkin-world/src/chunk/format/mod.rs
++++ b/crates/pumpkin-world/src/chunk/format/mod.rs
+@@ -587,6 +587,11 @@ fn check_chunk_data_version(data_version: i32) -> Result<(), ChunkParsingError>
+     }
+ }
+ 
++/// A block of a chunk as one sortable number.
++const fn placed_mark(x: i32, y: i32, z: i32) -> i32 {
++    (y << 8) | ((z & 15) << 4) | (x & 15)
++}
++
+ impl ChunkData {
+     #[allow(clippy::too_many_lines)]
+     pub fn internal_from_bytes(
+@@ -1968,6 +1973,71 @@ impl ChunkData {
+         self.dirty.store(true, Ordering::Relaxed);
+     }
+ 
++    /// Whether a player placed the block at `x`, `y`, `z` (only `x` and `z` within the chunk
++    /// count).
++    #[must_use]
++    pub fn is_player_placed(&self, x: i32, y: i32, z: i32) -> bool {
++        let custom_data = self
++            .custom_data
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        let Some(pumpkin_nbt::tag::NbtTag::Compound(data)) = custom_data.child_tags.get("blueberry")
++        else {
++            return false;
++        };
++        matches!(
++            data.child_tags.get("placed"),
++            Some(pumpkin_nbt::tag::NbtTag::IntArray(marks))
++                if marks.binary_search(&placed_mark(x, y, z)).is_ok()
++        )
++    }
++
++    /// Notes or forgets that a player placed the block at `x`, `y`, `z`. The marks are saved with
++    /// the chunk, as a sorted list in its custom data.
++    pub fn set_player_placed(&self, x: i32, y: i32, z: i32, placed: bool) {
++        use pumpkin_nbt::tag::NbtTag;
++
++        let mut custom_data = self
++            .custom_data
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        // Block changes clear marks all the time, mostly in chunks that have none.
++        if !placed && !custom_data.child_tags.contains_key("blueberry") {
++            return;
++        }
++        let mut data = match custom_data.child_tags.remove("blueberry") {
++            Some(NbtTag::Compound(data)) => data,
++            _ => pumpkin_nbt::compound::NbtCompound::new(),
++        };
++        let mut marks = match data.child_tags.remove("placed") {
++            Some(NbtTag::IntArray(marks)) => marks,
++            _ => Vec::new(),
++        };
++        let mark = placed_mark(x, y, z);
++        let changed = match (marks.binary_search(&mark), placed) {
++            (Err(at), true) => {
++                marks.insert(at, mark);
++                true
++            }
++            (Ok(at), false) => {
++                marks.remove(at);
++                true
++            }
++            _ => false,
++        };
++        if !marks.is_empty() {
++            data.child_tags.insert("placed".into(), NbtTag::IntArray(marks));
++        }
++        if !data.is_empty() {
++            custom_data
++                .child_tags
++                .insert("blueberry".into(), NbtTag::Compound(data));
++        }
++        if changed {
++            self.dirty.store(true, Ordering::Relaxed);
++        }
++    }
++
+     pub fn has_custom_data(&self, namespace: &str, key: &str) -> bool {
+         self.get_custom_data(namespace, key).is_some()
+     }
+diff --git a/crates/pumpkin-world/src/chunk/mod.rs b/crates/pumpkin-world/src/chunk/mod.rs
+index e2f337c4c..e37c500cc 100644
+--- a/crates/pumpkin-world/src/chunk/mod.rs
++++ b/crates/pumpkin-world/src/chunk/mod.rs
+@@ -1603,6 +1603,32 @@ mod tests {
+         assert!(chunk.has_custom_data("my_plugin", "number_key"));
+     }
+ 
++    #[test]
++    fn player_placed_marks_are_kept_per_block() {
++        let chunk = super::ChunkData::empty(-1, 2);
++        assert!(!chunk.is_player_placed(-1, -64, 33));
++        chunk.set_player_placed(-1, -64, 33, false);
++        let dirty = || chunk.dirty.load(std::sync::atomic::Ordering::Relaxed);
++        assert!(!dirty(), "clearing nothing changes nothing");
++
++        for (x, y, z) in [(-1, -64, 33), (-16, 319, 47), (-9, 0, 40)] {
++            chunk.set_player_placed(x, y, z, true);
++            chunk.set_player_placed(x, y, z, true);
++        }
++        assert!(dirty());
++        assert!(chunk.is_player_placed(-1, -64, 33));
++        assert!(chunk.is_player_placed(-16, 319, 47));
++        assert!(!chunk.is_player_placed(-1, -63, 33));
++
++        chunk.set_player_placed(-1, -64, 33, false);
++        assert!(!chunk.is_player_placed(-1, -64, 33));
++        assert!(chunk.is_player_placed(-9, 0, 40));
++
++        chunk.set_player_placed(-16, 319, 47, false);
++        chunk.set_player_placed(-9, 0, 40, false);
++        assert!(!chunk.has_custom_data("blueberry", "placed"));
++    }
++
+     #[test]
+     fn get_noise_biome_quart_clamps_y_and_wraps_negative_xz() {
+         let chunk = super::ChunkData::empty(-1, -1);

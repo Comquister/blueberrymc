@@ -1,0 +1,712 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:10:07 +0000
+Subject: [PATCH 29/35] ganchos: equipamento, passos e maos no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hears when what an entity wears or holds changes
+- feat(wasm): a WebAssembly plugin hears when an entity enters another block
+- feat(wasm): a WebAssembly plugin can hide what a player holds from their own screen
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommRB2TZC17voKWsTofg
+---
+ crates/pumpkin-core/src/entity/player.rs      | 107 +++++++++++++++++-
+ crates/pumpkin-core/src/hooks.rs              |  38 +++++++
+ .../events/entity/entity_equipment_change.rs  |  25 ++++
+ .../plugin/api/events/entity/entity_step.rs   |  20 ++++
+ .../src/plugin/api/events/entity/mod.rs       |   4 +
+ crates/pumpkin-plugin-api/src/events/kinds.rs |   2 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      |  27 ++++-
+ crates/pumpkin-plugin-wit/v0.2/player.wit     |   7 ++
+ crates/pumpkin-wasm-host/src/context.rs       |   4 +
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |  14 +++
+ .../src/events/enchantment.rs                 |  15 +--
+ crates/pumpkin-wasm-host/src/events/entity.rs |  68 ++++++++++-
+ crates/pumpkin-wasm-host/src/events/mod.rs    |  24 ++++
+ crates/pumpkin-wasm-host/src/living_entity.rs |  17 +++
+ crates/pumpkin-wasm-host/src/player.rs        |   9 ++
+ 15 files changed, 361 insertions(+), 20 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/entity/entity_equipment_change.rs
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/entity/entity_step.rs
+
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index 3cf8e361b..6c0f00678 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -820,6 +820,8 @@ pub struct Player {
+     pub click: crate::entity::click_guard::ClickGuard,
+     /// Whether the player-ready hook was told of this session already.
+     ready_told: AtomicBool,
++    /// See [`Player::set_hands_hidden`].
++    hands_hidden: AtomicBool,
+     /// Not 0 while their own client still has to build their player with new profile properties:
+     /// one more than the ticks in a row that found them free for it.
+     own_rebuild: AtomicU8,
+@@ -1189,6 +1191,7 @@ impl Player {
+             client_loaded: AtomicBool::new(initially_loaded),
+             click: Default::default(),
+             ready_told: AtomicBool::new(false),
++            hands_hidden: AtomicBool::new(false),
+             own_rebuild: AtomicU8::new(0),
+             bedrock_spawned: AtomicBool::new(false),
+             client_loaded_timeout: AtomicU32::new(if initially_loaded { 0 } else { 60 }),
+@@ -2512,10 +2515,32 @@ impl Player {
+         }
+     }
+ 
++    /// While hidden, the player's own Java client is shown an empty hotbar and off hand. The
++    /// inventory is not touched and the other players still see what is held.
++    pub fn set_hands_hidden(&self, hidden: bool) {
++        if self.hands_hidden.swap(hidden, Ordering::AcqRel) == hidden {
++            return;
++        }
++        for slot in (0..HOTBAR_SIZE).chain([PlayerInventory::OFF_HAND_SLOT]) {
++            let stack = ItemStackSerializer::from(self.inventory.get_slot(slot));
++            self.try_send_slot_set_packet(&CSetPlayerInventory::new((slot as i32).into(), &stack));
++        }
++    }
++
++    #[must_use]
++    pub fn hands_hidden(&self) -> bool {
++        self.hands_hidden.load(Ordering::Acquire)
++    }
++
+     pub fn try_send_slot_set_packet(&self, packet: &CSetPlayerInventory) {
+         match self.client.as_ref() {
+             ClientPlatform::Java(java) => {
+-                if let Ok(data) = java.serialize_packet(packet) {
++                let slot = packet.slot.0 as usize;
++                let hidden = self.hands_hidden()
++                    && (slot < HOTBAR_SIZE || slot == PlayerInventory::OFF_HAND_SLOT);
++                let empty = ItemStackSerializer::from(ItemStack::EMPTY.clone());
++                let blank = CSetPlayerInventory::new(packet.slot, &empty);
++                if let Ok(data) = java.serialize_packet(if hidden { &blank } else { packet }) {
+                     java.try_enqueue_packet(data);
+                 }
+             }
+@@ -10705,6 +10730,50 @@ impl MessageCache {
+     }
+ }
+ 
++/// Slots of the hotbar, `0..HOTBAR_SIZE` in the player's inventory.
++const HOTBAR_SIZE: usize = 9;
++
++/// Whether slot `index` of window `window`, which has `len` slots, is one of the player's hotbar or
++/// off hand slots.
++fn shows_in_hands(window: i32, window_type: Option<WindowType>, index: usize, len: usize) -> bool {
++    if window == 0 {
++        // The player's own screen: the hotbar is 36 to 44 and the off hand 45.
++        return (36..=45).contains(&index);
++    }
++    // A container ends with the player's main inventory, hotbar last. The crafter has its preview
++    // slot after that, and the lectern has no player slots at all.
++    let after = usize::from(window_type == Some(WindowType::Crafter3x3));
++    if len < PlayerInventory::MAIN_SIZE + after {
++        return false;
++    }
++    let end = len - after;
++    (end - HOTBAR_SIZE..end).contains(&index)
++}
++
++#[cfg(test)]
++mod hands_tests {
++    use super::*;
++
++    #[test]
++    fn only_the_hotbar_and_off_hand_are_blanked() {
++        let shown = |window, window_type, len| {
++            (0..len)
++                .filter(|&index| shows_in_hands(window, window_type, index, len))
++                .collect::<Vec<_>>()
++        };
++        assert_eq!(shown(0, None, 46), (36..46).collect::<Vec<_>>());
++        assert_eq!(
++            shown(1, Some(WindowType::Generic9x3), 63),
++            (54..63).collect::<Vec<_>>()
++        );
++        assert_eq!(
++            shown(1, Some(WindowType::Crafter3x3), 46),
++            (36..45).collect::<Vec<_>>()
++        );
++        assert!(shown(1, Some(WindowType::Lectern), 1).is_empty());
++    }
++}
++
+ impl InventoryPlayer for Player {
+     fn as_any(&self) -> &dyn std::any::Any {
+         self
+@@ -10755,6 +10824,26 @@ impl InventoryPlayer for Player {
+     ) {
+         match self.client.as_ref() {
+             ClientPlatform::Java(java) => {
++                let empty = ItemStackSerializer::from(ItemStack::EMPTY.clone());
++                let mut slots;
++                let blanked;
++                let mut packet = packet;
++                if self.hands_hidden() {
++                    let window = packet.window_id.0;
++                    slots = packet.slot_data.to_vec();
++                    for (index, slot) in slots.iter_mut().enumerate() {
++                        if shows_in_hands(window, window_type, index, packet.slot_data.len()) {
++                            *slot = empty.clone();
++                        }
++                    }
++                    blanked = CSetContainerContent::new(
++                        packet.window_id,
++                        packet.state_id,
++                        &slots,
++                        packet.carried_item,
++                    );
++                    packet = &blanked;
++                }
+                 if let Ok(data) = java.serialize_packet(packet) {
+                     java.try_enqueue_packet(data);
+                 }
+@@ -10933,7 +11022,21 @@ impl InventoryPlayer for Player {
+     ) {
+         match self.client.as_ref() {
+             ClientPlatform::Java(java) => {
+-                if let Ok(data) = java.serialize_packet(packet) {
++                let hidden = self.hands_hidden()
++                    && shows_in_hands(
++                        i32::from(packet.window_id),
++                        window_type,
++                        packet.slot as usize,
++                        total_slots,
++                    );
++                let empty = ItemStackSerializer::from(ItemStack::EMPTY.clone());
++                let blank = CSetContainerSlot::new(
++                    packet.window_id,
++                    packet.state_id.0,
++                    packet.slot,
++                    &empty,
++                );
++                if let Ok(data) = java.serialize_packet(if hidden { &blank } else { packet }) {
+                     java.try_enqueue_packet(data);
+                 }
+             }
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index 079afa51a..8810208cd 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -225,6 +225,18 @@ pub static STEP: Slot<EntityStepped> = Slot::new();
+ /// Tells the step hook, if one is installed, that `entity` left the block at `from`.
+ pub fn entity_stepped(entity: &Entity, from: BlockPos) {
+     STEP.with(|hook| hook(entity, from));
++    if let Some((server, world)) = entity_to_tell::<crate::plugin::entity::EntityStepEvent>(entity)
++    {
++        queue_event(
++            &server,
++            crate::plugin::entity::EntityStepEvent {
++                world,
++                entity_id: entity.entity_id,
++                from,
++                to: entity.block_pos.load(),
++            },
++        );
++    }
+ }
+ 
+ pub static READY: Slot<PlayerReady> = Slot::new();
+@@ -300,6 +312,18 @@ fn tell_on_server_thread<E: crate::plugin::Payload + 'static>(
+     });
+ }
+ 
++/// The world of `entity` and its server, when a plugin handles `E`.
++fn entity_to_tell<E: crate::plugin::Payload + 'static>(
++    entity: &Entity,
++) -> Option<(Arc<crate::server::Server>, Arc<World>)> {
++    let world = entity.world.load_full();
++    let server = world.server.upgrade()?;
++    server
++        .plugin_manager
++        .has_handlers::<E>()
++        .then_some((server, world))
++}
++
+ /// `player` as the `Arc` the world holds, with the server it plays on, when a plugin handles `E`.
+ fn player_to_tell<E: crate::plugin::Payload + 'static>(
+     player: &Player,
+@@ -449,6 +473,20 @@ pub static TICKED: Slot<EntityTicked> = Slot::new();
+ /// Tells the equipment hook, if one is installed, of a change.
+ pub fn equipment_changed(entity: &Entity, slot: &EquipmentSlot, old: &ItemStack, new: &ItemStack) {
+     EQUIPMENT.with(|hook| hook(entity, slot, old, new));
++    if let Some((server, world)) =
++        entity_to_tell::<crate::plugin::entity::EntityEquipmentChangeEvent>(entity)
++    {
++        queue_event(
++            &server,
++            crate::plugin::entity::EntityEquipmentChangeEvent {
++                world,
++                entity_id: entity.entity_id,
++                slot: slot.clone(),
++                old_item: old.clone(),
++                new_item: new.clone(),
++            },
++        );
++    }
+ }
+ pub static SECTION: Slot<SectionRewrite> = Slot::new();
+ pub static BLOCK_LIGHT: Slot<BlockLightRewrite> = Slot::new();
+diff --git a/crates/pumpkin-core/src/plugin/api/events/entity/entity_equipment_change.rs b/crates/pumpkin-core/src/plugin/api/events/entity/entity_equipment_change.rs
+new file mode 100644
+index 000000000..2860944d3
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/entity/entity_equipment_change.rs
+@@ -0,0 +1,25 @@
++use crate::world::World;
++use pumpkin_data::data_component_impl::EquipmentSlot;
++use pumpkin_data::item_stack::ItemStack;
++use pumpkin_macros::Event;
++use std::sync::Arc;
++
++/// Fired after what a living entity (players included) wears or holds in a slot changed, however
++/// the item got there.
++#[derive(Event, Clone)]
++pub struct EntityEquipmentChangeEvent {
++    /// The world the entity is in.
++    pub world: Arc<World>,
++
++    /// The entity's id.
++    pub entity_id: i32,
++
++    /// The slot that changed.
++    pub slot: EquipmentSlot,
++
++    /// What the slot had.
++    pub old_item: ItemStack,
++
++    /// What it has now.
++    pub new_item: ItemStack,
++}
+diff --git a/crates/pumpkin-core/src/plugin/api/events/entity/entity_step.rs b/crates/pumpkin-core/src/plugin/api/events/entity/entity_step.rs
+new file mode 100644
+index 000000000..854fe46ea
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/entity/entity_step.rs
+@@ -0,0 +1,20 @@
++use crate::world::World;
++use pumpkin_macros::Event;
++use pumpkin_util::math::position::BlockPos;
++use std::sync::Arc;
++
++/// Fired after an entity (players included) came to be in another block.
++#[derive(Event, Clone)]
++pub struct EntityStepEvent {
++    /// The world the entity is in.
++    pub world: Arc<World>,
++
++    /// The entity's id.
++    pub entity_id: i32,
++
++    /// The block it left.
++    pub from: BlockPos,
++
++    /// The block it is in now.
++    pub to: BlockPos,
++}
+diff --git a/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs b/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs
+index 3d902b561..33b206fe5 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs
+@@ -20,6 +20,7 @@ pub mod entity_drop_item;
+ pub mod entity_dye;
+ pub mod entity_enter_block;
+ pub mod entity_enter_love_mode;
++pub mod entity_equipment_change;
+ pub mod entity_exhaustion;
+ pub mod entity_explode;
+ pub mod entity_interact;
+@@ -42,6 +43,7 @@ pub mod entity_resurrect;
+ pub mod entity_shoot_bow;
+ pub mod entity_spawn;
+ pub mod entity_spell_cast;
++pub mod entity_step;
+ pub mod entity_tame;
+ pub mod entity_target;
+ pub mod entity_target_block;
+@@ -102,6 +104,7 @@ pub use entity_drop_item::*;
+ pub use entity_dye::*;
+ pub use entity_enter_block::*;
+ pub use entity_enter_love_mode::*;
++pub use entity_equipment_change::*;
+ pub use entity_exhaustion::*;
+ pub use entity_explode::*;
+ pub use entity_interact::*;
+@@ -123,6 +126,7 @@ pub use entity_resurrect::*;
+ pub use entity_shoot_bow::*;
+ pub use entity_spawn::*;
+ pub use entity_spell_cast::*;
++pub use entity_step::*;
+ pub use entity_tame::*;
+ pub use entity_target::*;
+ pub use entity_target_block::*;
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index 36e2ec702..de27ae73e 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -179,6 +179,8 @@ event_kinds! {
+         CreatureSpawnEvent => CreatureSpawn, get_creature_spawn, set_creature_spawn;
+         EntityBreakDoorEvent => EntityBreakDoor, get_entity_break_door, set_entity_break_door;
+         EntityEnterBlockEvent => EntityEnterBlock, get_entity_enter_block, set_entity_enter_block;
++        EntityEquipmentChangeEvent => EntityEquipmentChange, get_entity_equipment_change, set_entity_equipment_change;
++        EntityStepEvent => EntityStep, get_entity_step, set_entity_step;
+         EntityExhaustionEvent => EntityExhaustion, get_entity_exhaustion, set_entity_exhaustion;
+         EntityInteractEvent => EntityInteract, get_entity_interact, set_entity_interact;
+         EntityKnockbackEvent => EntityKnockback, get_entity_knockback, set_entity_knockback;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index 4e9d746a4..ea78e9ae4 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -7,7 +7,7 @@ interface event {
+     use screens.{screen};
+     use player.{player, java-minecraft-version, bedrock-minecraft-version};
+     use text.{text-component};
+-    use %world.{%world, block-direction, entity};
++    use %world.{%world, block-direction, entity, equipment-slot};
+     use java-packets.{serverbound-packet as java-serverbound-packet, clientbound-packet as java-clientbound-packet};
+     use bedrock-packets.{serverbound-packet as bedrock-serverbound-packet, clientbound-packet as bedrock-clientbound-packet};
+     use uuid.{uuid};
+@@ -805,6 +805,23 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// What a living entity wears or holds in a slot changed, however the item got there.
++    record entity-equipment-change-event {
++        target-world: %world,
++        entity-id: s32,
++        slot: equipment-slot,
++        old-item: item-stack,
++        new-item: item-stack
++    }
++
++    /// An entity came to be in another block.
++    record entity-step-event {
++        target-world: %world,
++        entity-id: s32,
++        %from: block-pos,
++        to: block-pos
++    }
++
+     record entity-exhaustion-event {
+         entity-id: s32,
+         exhaustion: f32,
+@@ -2422,6 +2439,8 @@ interface event {
+         entity-damage-by-entity,
+         entity-drop-item,
+         entity-enter-block,
++        entity-equipment-change,
++        entity-step,
+         entity-exhaustion,
+         entity-interact,
+         entity-knockback,
+@@ -3122,6 +3141,12 @@ interface event {
+         get-entity-enter-block: func() -> result<entity-enter-block-event>;
+         set-entity-enter-block: func(data: entity-enter-block-event) -> result;
+ 
++        get-entity-equipment-change: func() -> result<entity-equipment-change-event>;
++        set-entity-equipment-change: func(data: entity-equipment-change-event) -> result;
++
++        get-entity-step: func() -> result<entity-step-event>;
++        set-entity-step: func(data: entity-step-event) -> result;
++
+         get-entity-exhaustion: func() -> result<entity-exhaustion-event>;
+         set-entity-exhaustion: func(data: entity-exhaustion-event) -> result;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/player.wit b/crates/pumpkin-plugin-wit/v0.2/player.wit
+index 0e40db345..bd1aa6f39 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/player.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/player.wit
+@@ -1321,6 +1321,13 @@ interface player {
+         hide-player: func(other: player);
+         /// Shows a previously hidden player to this player.
+         show-player: func(other: player);
++        /// While `true`, this player's own client is shown an empty hotbar and off hand, so
++        /// nothing is held over what a plugin draws on the screen. The inventory is not touched and
++        /// other players still see the items. Java clients only; off again after a reconnect.
++        set-hands-hidden: func(hidden: bool);
++        /// Whether `set-hands-hidden` is on.
++        get-hands-hidden: func() -> bool;
++
+         /// Checks if this player can see another specified player.
+         can-see: func(other: player) -> bool;
+         /// Checks if this player can see another specified player.
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index 3dae768d2..213b634bf 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -97,6 +97,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+             entity_dye::EntityDyeEvent,
+             entity_enter_block::EntityEnterBlockEvent,
+             entity_enter_love_mode::EntityEnterLoveModeEvent,
++            entity_equipment_change::EntityEquipmentChangeEvent,
+             entity_exhaustion::EntityExhaustionEvent,
+             entity_explode::EntityExplodeEvent,
+             entity_interact::EntityInteractEvent,
+@@ -119,6 +120,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+             entity_make::EntityMakeEvent,
+             entity_tick::EntityTickEvent,
+             entity_spell_cast::EntitySpellCastEvent,
++            entity_step::EntityStepEvent,
+             entity_tame::EntityTameEvent,
+             entity_target::EntityTargetEvent,
+             entity_target_block::EntityTargetBlockEvent,
+@@ -399,6 +401,8 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         EventType::EntityDropItem => EntityDropItemEvent::get_name_static(),
+         EventType::EntityDye => EntityDyeEvent::get_name_static(),
+         EventType::EntityEnterBlock => EntityEnterBlockEvent::get_name_static(),
++        EventType::EntityEquipmentChange => EntityEquipmentChangeEvent::get_name_static(),
++        EventType::EntityStep => EntityStepEvent::get_name_static(),
+         EventType::EntityEnterLoveMode => EntityEnterLoveModeEvent::get_name_static(),
+         EventType::EntityExhaustion => EntityExhaustionEvent::get_name_static(),
+         EventType::EntityExplode => EntityExplodeEvent::get_name_static(),
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index f76ea88be..4112c797e 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -773,6 +773,20 @@ impl CleanupEvent for wit_event::GameRulesChangeEvent {
+     }
+ }
+ 
++impl CleanupEvent for wit_event::EntityEquipmentChangeEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_world(state, &self.target_world);
++        cleanup_item_stack(state, &self.old_item);
++        cleanup_item_stack(state, &self.new_item);
++    }
++}
++
++impl CleanupEvent for wit_event::EntityStepEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_world(state, &self.target_world);
++    }
++}
++
+ impl CleanupEvent for wit_event::WorldInitEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_world(state, &self.target_world);
+diff --git a/crates/pumpkin-wasm-host/src/events/enchantment.rs b/crates/pumpkin-wasm-host/src/events/enchantment.rs
+index 64399932d..47c6631d7 100644
+--- a/crates/pumpkin-wasm-host/src/events/enchantment.rs
++++ b/crates/pumpkin-wasm-host/src/events/enchantment.rs
+@@ -1,11 +1,9 @@
+-use pumpkin_data::item_stack::ItemStack;
+ use std::sync::Arc;
+ use tokio::sync::Mutex;
+-use wasmtime::component::Resource;
+ 
+ use crate::state::PluginHostState;
+ use crate::{
+-    events::{ToFromWasmEvent, consume_player},
++    events::{ToFromWasmEvent, consume_item_stack, consume_player},
+     item_stack::{from_wit_enchantment, to_wit_enchantment},
+     pumpkin::plugin::event::{
+         EnchantItemEvent as EnchantItemEventData, EnchantmentOffer,
+@@ -17,17 +15,6 @@ use pumpkin_core::plugin::enchantment::{
+     enchant_item::EnchantItemEvent, prepare_item_enchant::PrepareItemEnchantEvent,
+ };
+ 
+-fn consume_item_stack(
+-    state: &mut PluginHostState,
+-    item: &Resource<crate::pumpkin::plugin::item_stack::ItemStack>,
+-) -> ItemStack {
+-    let mutex = state
+-        .resource_table
+-        .delete::<Arc<Mutex<ItemStack>>>(Resource::new_own(item.rep()))
+-        .expect("invalid item stack resource handle");
+-    mutex.try_lock().expect("lock item stack").clone()
+-}
+-
+ impl ToFromWasmEvent for PrepareItemEnchantEvent {
+     type Wit = PrepareItemEnchantEventData;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/events/entity.rs b/crates/pumpkin-wasm-host/src/events/entity.rs
+index f49db8ff3..6dece2d05 100644
+--- a/crates/pumpkin-wasm-host/src/events/entity.rs
++++ b/crates/pumpkin-wasm-host/src/events/entity.rs
+@@ -4,10 +4,13 @@ use tokio::sync::Mutex;
+ use crate::state::PluginHostState;
+ use crate::{
+     events::{
+-        CleanupEvent, ToFromWasmEvent, consume_player, consume_text_component, consume_world,
+-        from_wasm_block_position, from_wasm_position, to_wasm_block_position, to_wasm_position,
++        CleanupEvent, ToFromWasmEvent, consume_item_stack, consume_player, consume_text_component,
++        consume_world, from_wasm_block_position, from_wasm_position, to_wasm_block_position,
++        to_wasm_position,
++    },
++    living_entity::{
++        from_wit_damage_type, from_wit_equipment_slot, to_wit_damage_type, to_wit_equipment_slot,
+     },
+-    living_entity::{from_wit_damage_type, to_wit_damage_type},
+     pumpkin::plugin::event::{
+         AreaEffectCloudApplyEvent as AreaEffectCloudApplyEventData,
+         ArrowBodyCountChangeEvent as ArrowBodyCountChangeEventData,
+@@ -27,6 +30,7 @@ use crate::{
+         EntityDropItemEvent as EntityDropItemEventData, EntityDyeEvent as EntityDyeEventData,
+         EntityEnterBlockEvent as EntityEnterBlockEventData,
+         EntityEnterLoveModeEvent as EntityEnterLoveModeEventData,
++        EntityEquipmentChangeEvent as EntityEquipmentChangeEventData,
+         EntityExhaustionEvent as EntityExhaustionEventData,
+         EntityExplodeEvent as EntityExplodeEventData,
+         EntityInteractEvent as EntityInteractEventData,
+@@ -1041,6 +1045,64 @@ impl ToFromWasmEvent for EntityDropItemEvent {
+     }
+ }
+ 
++impl ToFromWasmEvent for pumpkin_core::plugin::api::events::entity::EntityEquipmentChangeEvent {
++    type Wit = EntityEquipmentChangeEventData;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let target_world = state
++            .add(self.world.clone())
++            .expect("failed to add world resource");
++        let old_item = state
++            .add(Arc::new(Mutex::new(self.old_item.clone())))
++            .expect("failed to add item stack resource");
++        let new_item = state
++            .add(Arc::new(Mutex::new(self.new_item.clone())))
++            .expect("failed to add item stack resource");
++        Self::Wit {
++            target_world,
++            entity_id: self.entity_id,
++            slot: to_wit_equipment_slot(&self.slot),
++            old_item,
++            new_item,
++        }
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            world: consume_world(state, &data.target_world),
++            entity_id: data.entity_id,
++            slot: from_wit_equipment_slot(data.slot),
++            old_item: consume_item_stack(state, &data.old_item),
++            new_item: consume_item_stack(state, &data.new_item),
++        }
++    }
++}
++
++impl ToFromWasmEvent for pumpkin_core::plugin::api::events::entity::EntityStepEvent {
++    type Wit = EntityStepEventData;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let target_world = state
++            .add(self.world.clone())
++            .expect("failed to add world resource");
++        Self::Wit {
++            target_world,
++            entity_id: self.entity_id,
++            from: to_wasm_block_position(self.from),
++            to: to_wasm_block_position(self.to),
++        }
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            world: consume_world(state, &data.target_world),
++            entity_id: data.entity_id,
++            from: from_wasm_block_position(data.from),
++            to: from_wasm_block_position(data.to),
++        }
++    }
++}
++
+ impl ToFromWasmEvent for EntityEnterBlockEvent {
+     type Wit = EntityEnterBlockEventData;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index b982bc57a..698f0dbf1 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -1,5 +1,8 @@
+ use std::sync::Arc;
+ 
++use pumpkin_data::item_stack::ItemStack;
++use tokio::sync::Mutex;
++
+ use pumpkin_data::{Block, entity::EntityType};
+ use pumpkin_inventory::screen_handler::ClickType;
+ use pumpkin_protocol::java::server::play::ActionType;
+@@ -1165,6 +1168,16 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_entity_enter_block,
+         set_entity_enter_block
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::entity::EntityEquipmentChangeEvent,
++        get_entity_equipment_change,
++        set_entity_equipment_change
++    );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::entity::EntityStepEvent,
++        get_entity_step,
++        set_entity_step
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::entity::EntityExhaustionEvent,
+         get_entity_exhaustion,
+@@ -1855,6 +1868,17 @@ pub(super) fn consume_text_component(
+         .expect("invalid text-component resource handle")
+ }
+ 
++pub(super) fn consume_item_stack(
++    state: &mut PluginHostState,
++    item: &Resource<crate::pumpkin::plugin::item_stack::ItemStack>,
++) -> ItemStack {
++    let mutex = state
++        .resource_table
++        .delete::<Arc<Mutex<ItemStack>>>(Resource::new_own(item.rep()))
++        .expect("invalid item stack resource handle");
++    mutex.try_lock().expect("lock item stack").clone()
++}
++
+ pub(super) fn consume_world(
+     state: &mut PluginHostState,
+     world: &Resource<pumpkin::plugin::world::World>,
+diff --git a/crates/pumpkin-wasm-host/src/living_entity.rs b/crates/pumpkin-wasm-host/src/living_entity.rs
+index 3e5bd9060..49665e380 100644
+--- a/crates/pumpkin-wasm-host/src/living_entity.rs
++++ b/crates/pumpkin-wasm-host/src/living_entity.rs
+@@ -100,6 +100,23 @@ pub const fn to_wit_modifier_op(
+     }
+ }
+ 
++#[must_use]
++pub fn to_wit_equipment_slot(
++    slot: &pumpkin_data::data_component_impl::EquipmentSlot,
++) -> WitEquipmentSlot {
++    use pumpkin_data::data_component_impl::EquipmentSlot;
++    match slot {
++        EquipmentSlot::MainHand(_) => WitEquipmentSlot::MainHand,
++        EquipmentSlot::OffHand(_) => WitEquipmentSlot::OffHand,
++        EquipmentSlot::Feet(_) => WitEquipmentSlot::Feet,
++        EquipmentSlot::Legs(_) => WitEquipmentSlot::Legs,
++        EquipmentSlot::Chest(_) => WitEquipmentSlot::Chest,
++        EquipmentSlot::Head(_) => WitEquipmentSlot::Head,
++        EquipmentSlot::Body(_) => WitEquipmentSlot::Body,
++        EquipmentSlot::Saddle(_) => WitEquipmentSlot::Saddle,
++    }
++}
++
+ #[must_use]
+ pub const fn from_wit_equipment_slot(
+     slot: WitEquipmentSlot,
+diff --git a/crates/pumpkin-wasm-host/src/player.rs b/crates/pumpkin-wasm-host/src/player.rs
+index 165ccc053..bb739de95 100644
+--- a/crates/pumpkin-wasm-host/src/player.rs
++++ b/crates/pumpkin-wasm-host/src/player.rs
+@@ -2232,6 +2232,15 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+         Ok(player.config.load().view_distance.get())
+     }
+ 
++    fn set_hands_hidden(&mut self, player: Resource<Player>, hidden: bool) -> wasmtime::Result<()> {
++        self.get(&player)?.set_hands_hidden(hidden);
++        Ok(())
++    }
++
++    fn get_hands_hidden(&mut self, player: Resource<Player>) -> wasmtime::Result<bool> {
++        Ok(self.get(&player)?.hands_hidden())
++    }
++
+     fn hide_player(
+         &mut self,
+         player: Resource<Player>,
