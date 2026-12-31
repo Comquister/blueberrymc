@@ -299,8 +299,8 @@ Claude-Session: https://claude.ai/code/session_01DXommUjxgpGpFwTjWEsAc1
 
 ### motor: anti X-ray no servidor
 
-- feat(world): anti X-ray is part of the server, set per world in pumpkin.toml, and takes the place of the chunk filter of the plugin API
-- feat(world): the options and engine modes of Paper's anti X-ray, and pumpkin:antixray.bypass when use_permission is on
+- feat(world): anti X-ray is part of the server, with the options and engine modes of Paper's, and takes the place of the chunk filter of the plugin API
+- feat(config): the settings of Blueberry are in blueberry.yml, and blueberry-world.yml in the folder of a world changes them for that world
 
 Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
 

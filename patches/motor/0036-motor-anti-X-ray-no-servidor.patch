@@ -3,16 +3,19 @@ From: Claude <noreply@anthropic.com>
 Date: Thu, 31 Dec 2026 20:59:08 +0000
 Subject: [PATCH 36/36] motor: anti X-ray no servidor
 
-- feat(world): anti X-ray is part of the server, set per world in pumpkin.toml, and takes the place of the chunk filter of the plugin API
-- feat(world): the options and engine modes of Paper's anti X-ray, and pumpkin:antixray.bypass when use_permission is on
+- feat(world): anti X-ray is part of the server, with the options and engine modes of Paper's, and takes the place of the chunk filter of the plugin API
+- feat(config): the settings of Blueberry are in blueberry.yml, and blueberry-world.yml in the folder of a world changes them for that world
 
 Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
 ---
- crates/pumpkin-config/src/anti_xray.rs        | 193 ++++++++
- crates/pumpkin-config/src/lib.rs              |   2 +
- crates/pumpkin-config/src/world.rs            |   7 +-
- crates/pumpkin-core/src/chunk_filter.rs       | 457 +++++++++++-------
+ Cargo.lock                                    |  26 +
+ Cargo.toml                                    |   1 +
+ crates/pumpkin-config/Cargo.toml              |   1 +
+ crates/pumpkin-config/src/anti_xray.rs        |  66 +++
+ crates/pumpkin-config/src/blueberry.rs        | 165 +++++++
+ crates/pumpkin-config/src/lib.rs              |   3 +
+ crates/pumpkin-core/src/chunk_filter.rs       | 456 +++++++++++-------
  .../src/command/commands/fillbiome.rs         |   3 +-
  .../pumpkin-core/src/command/commands/mod.rs  |   7 +
  crates/pumpkin-core/src/entity/player.rs      |  35 +-
@@ -22,102 +25,128 @@ Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
  .../src/net/java/play/player_action.rs        |   2 +
  crates/pumpkin-core/src/plugin/api/context.rs |   6 -
  crates/pumpkin-core/src/plugin/unload.rs      |   1 -
- crates/pumpkin-core/src/world/mod.rs          |  26 +-
+ crates/pumpkin-core/src/world/mod.rs          |  24 +-
  crates/pumpkin-plugin-api/src/lib.rs          |   1 -
  crates/pumpkin-plugin-wit/v0.2/context.wit    |  19 -
  crates/pumpkin-wasm-host/src/context.rs       |  28 --
- 17 files changed, 590 insertions(+), 260 deletions(-)
+ crates/pumpkin/src/main.rs                    |   7 +-
+ 21 files changed, 655 insertions(+), 259 deletions(-)
  create mode 100644 crates/pumpkin-config/src/anti_xray.rs
+ create mode 100644 crates/pumpkin-config/src/blueberry.rs
 
+diff --git a/Cargo.lock b/Cargo.lock
+index 517685968..2baf558ff 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3133,6 +3133,7 @@ dependencies = [
+  "pumpkin-util",
+  "rand 0.10.5",
+  "serde",
++ "serde_norway",
+  "tempfile",
+  "toml",
+  "toml-spanner",
+@@ -4276,6 +4277,12 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
++[[package]]
++name = "ryu"
++version = "1.0.24"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a0b8895c1ea5a2cc23198273983716ed391a85079b6e38dc29fcbe4a9e4afe94"
++
+ [[package]]
+ name = "same-file"
+ version = "1.0.6"
+@@ -4395,6 +4402,19 @@ dependencies = [
+  "zmij",
+ ]
+ 
++[[package]]
++name = "serde_norway"
++version = "0.9.42"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e408f29489b5fd500fab51ff1484fc859bb655f32c671f307dcd733b72e8168c"
++dependencies = [
++ "indexmap",
++ "itoa",
++ "ryu",
++ "serde",
++ "unsafe-libyaml-norway",
++]
++
+ [[package]]
+ name = "serde_repr"
+ version = "0.1.21"
+@@ -5169,6 +5189,12 @@ version = "0.2.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+ 
++[[package]]
++name = "unsafe-libyaml-norway"
++version = "0.2.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b39abd59bf32521c7f2301b52d05a6a2c975b6003521cbd0c6dc1582f0a22104"
++
+ [[package]]
+ name = "untrusted"
+ version = "0.9.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 8cd496652..15d210bfc 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -192,6 +192,7 @@ serde = { version = "1.0", default-features = false, features = [
+     "derive",
+     "std",
+ ] }
++serde_norway = "0.9"
+ serde_repr = { version = "0.1", default-features = false }
+ serde_json = { version = "1.0", default-features = false, features = ["std"] }
+ 
+diff --git a/crates/pumpkin-config/Cargo.toml b/crates/pumpkin-config/Cargo.toml
+index d18eaff1c..6dd5fb9d6 100644
+--- a/crates/pumpkin-config/Cargo.toml
++++ b/crates/pumpkin-config/Cargo.toml
+@@ -8,6 +8,7 @@ license.workspace = true
+ [dependencies]
+ pumpkin-util.workspace = true
+ serde.workspace = true
++serde_norway.workspace = true
+ tracing.workspace = true
+ uuid.workspace = true
+ 
 diff --git a/crates/pumpkin-config/src/anti_xray.rs b/crates/pumpkin-config/src/anti_xray.rs
 new file mode 100644
-index 000000000..42aa74a17
+index 000000000..95736429e
 --- /dev/null
 +++ b/crates/pumpkin-config/src/anti_xray.rs
-@@ -0,0 +1,193 @@
-+use std::collections::HashMap;
-+
+@@ -0,0 +1,66 @@
 +use serde::{Deserialize, Serialize};
 +
 +/// Anti X-ray, with the options of Paper's: what is buried is not sent to clients as it is.
-+///
-+/// The settings here are those of every world; `worlds` changes them for one, by its name or its
-+/// dimension key:
-+///
-+/// ```toml
-+/// [world.anti_xray]
-+/// enabled = true
-+/// engine_mode = 2
-+///
-+/// [world.anti_xray.worlds."minecraft:the_nether"]
-+/// max_block_height = 128
-+/// hidden_blocks = ["ancient_debris", "nether_gold_ore", "nether_quartz_ore"]
-+/// replacement_blocks = ["netherrack"]
-+/// ```
-+#[derive(Deserialize, Serialize, Clone, Debug, toml_spanner::Toml)]
-+#[serde(default)]
-+#[toml(ignore_unknown_fields, recoverable)]
++/// It is the `anti-xray` part of `blueberry.yml`, see [`crate::blueberry`].
++#[derive(Deserialize, Serialize, Clone, Debug)]
++#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 +pub struct AntiXrayConfig {
 +    /// Whether anti X-ray is on.
-+    #[toml(default = Self::default().enabled)]
 +    pub enabled: bool,
-+    /// 1 sends buried `hidden_blocks` as rock. 2 sends every buried `hidden_blocks` and
-+    /// `replacement_blocks` as a random one of `hidden_blocks`. 3 is like 2 with one block
++    /// 1 sends buried `hidden-blocks` as rock. 2 sends every buried `hidden-blocks` and
++    /// `replacement-blocks` as a random one of `hidden-blocks`. 3 is like 2 with one block
 +    /// for each layer of a chunk.
-+    #[toml(default = Self::default().engine_mode)]
 +    pub engine_mode: u8,
 +    /// Only blocks below this height are changed, rounded down to a multiple of 16.
-+    #[toml(default = Self::default().max_block_height)]
 +    pub max_block_height: i32,
 +    /// How far from a changed or hit block the real blocks are sent, from 0 to 2.
-+    #[toml(default = Self::default().update_radius)]
 +    pub update_radius: u8,
 +    /// Whether lava buries what it touches.
-+    #[toml(default = Self::default().lava_obscures)]
 +    pub lava_obscures: bool,
 +    /// Whether players with `pumpkin:antixray.bypass` see the real blocks.
-+    #[toml(default = Self::default().use_permission)]
 +    pub use_permission: bool,
 +    /// Names of the blocks to hide. A name given twice is shown twice as often by modes 2 and 3.
-+    #[toml(default = Self::default().hidden_blocks)]
 +    pub hidden_blocks: Vec<String>,
 +    /// Names of the blocks that modes 2 and 3 change too.
-+    #[toml(default = Self::default().replacement_blocks)]
 +    pub replacement_blocks: Vec<String>,
-+    /// Settings of single worlds, by world name or dimension key.
-+    #[toml(default = Self::default().worlds)]
-+    pub worlds: HashMap<String, AntiXrayWorldConfig>,
-+}
-+
-+/// What one world does differently; what is left out is as in every world.
-+#[derive(Deserialize, Serialize, Clone, Debug, Default, toml_spanner::Toml)]
-+#[serde(default)]
-+#[toml(ignore_unknown_fields, recoverable)]
-+pub struct AntiXrayWorldConfig {
-+    /// `enabled` in this world.
-+    #[toml(default = Self::default().enabled)]
-+    pub enabled: Option<bool>,
-+    /// `engine_mode` in this world.
-+    #[toml(default = Self::default().engine_mode)]
-+    pub engine_mode: Option<u8>,
-+    /// `max_block_height` in this world.
-+    #[toml(default = Self::default().max_block_height)]
-+    pub max_block_height: Option<i32>,
-+    /// `update_radius` in this world.
-+    #[toml(default = Self::default().update_radius)]
-+    pub update_radius: Option<u8>,
-+    /// `lava_obscures` in this world.
-+    #[toml(default = Self::default().lava_obscures)]
-+    pub lava_obscures: Option<bool>,
-+    /// `use_permission` in this world.
-+    #[toml(default = Self::default().use_permission)]
-+    pub use_permission: Option<bool>,
-+    /// `hidden_blocks` in this world.
-+    #[toml(default = Self::default().hidden_blocks)]
-+    pub hidden_blocks: Option<Vec<String>>,
-+    /// `replacement_blocks` in this world.
-+    #[toml(default = Self::default().replacement_blocks)]
-+    pub replacement_blocks: Option<Vec<String>>,
 +}
 +
 +impl Default for AntiXrayConfig {
@@ -156,37 +185,131 @@ index 000000000..42aa74a17
 +                "ender_chest",
 +            ]),
 +            replacement_blocks: names(&["stone", "oak_planks", "deepslate"]),
-+            worlds: HashMap::new(),
++        }
++    }
++}
+diff --git a/crates/pumpkin-config/src/blueberry.rs b/crates/pumpkin-config/src/blueberry.rs
+new file mode 100644
+index 000000000..1bb6c7970
+--- /dev/null
++++ b/crates/pumpkin-config/src/blueberry.rs
+@@ -0,0 +1,165 @@
++//! The settings of what Blueberry adds to Pumpkin, kept apart from `pumpkin.toml`.
++//!
++//! `blueberry.yml`, next to `pumpkin.toml`, holds the settings of every world. The
++//! `blueberry-world.yml` in the folder of a world changes them for that world alone, key by key:
++//!
++//! ```yaml
++//! anti-xray:
++//!   enabled: false
++//! ```
++
++use std::fs;
++use std::io::ErrorKind;
++use std::path::Path;
++
++use serde::{Deserialize, Serialize};
++use serde_norway::Value;
++use tracing::error;
++
++use crate::anti_xray::AntiXrayConfig;
++
++/// The settings of every world, in the folder of the server.
++pub const CONFIG_FILE: &str = "blueberry.yml";
++/// What one world does differently, in its folder.
++pub const WORLD_CONFIG_FILE: &str = "blueberry-world.yml";
++
++const WORLD_TEMPLATE: &str = "\
++# Settings of this world only. What is left out is as in blueberry.yml.
++# anti-xray:
++#   enabled: true
++#   engine-mode: 2
++";
++
++/// What `blueberry.yml` and `blueberry-world.yml` can say.
++#[derive(Deserialize, Serialize, Clone, Debug, Default)]
++#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
++pub struct BlueberryConfig {
++    /// Hides what is buried from clients.
++    pub anti_xray: AntiXrayConfig,
++}
++
++impl BlueberryConfig {
++    /// The settings in force in the world of `world_folder`. A file that cannot be read or
++    /// understood is reported and left out.
++    #[must_use]
++    pub fn load(config_file: &Path, world_folder: &Path) -> Self {
++        let mut settings = Value::Mapping(serde_norway::Mapping::new());
++        for file in [config_file, &world_folder.join(WORLD_CONFIG_FILE)] {
++            if let Some(layer) = read(file) {
++                merge(&mut settings, layer);
++            }
++        }
++        serde_norway::from_value(settings).unwrap_or_default()
++    }
++
++    /// Writes `blueberry.yml` with every setting, unless there is one.
++    pub fn create_file(config_file: &Path) {
++        match serde_norway::to_string(&Self::default()) {
++            Ok(text) => create(config_file, &text),
++            Err(err) => error!("Failed to write {}: {err}", config_file.display()),
++        }
++    }
++
++    /// Writes an empty `blueberry-world.yml` in `world_folder`, unless there is one.
++    pub fn create_world_file(world_folder: &Path) {
++        if world_folder.is_dir() {
++            create(&world_folder.join(WORLD_CONFIG_FILE), WORLD_TEMPLATE);
 +        }
 +    }
 +}
 +
-+impl AntiXrayConfig {
-+    /// The settings in force in the world known by `keys`, its name before its dimension key.
-+    /// `None` where anti X-ray is off.
-+    #[must_use]
-+    pub fn for_world(&self, keys: &[&str]) -> Option<Self> {
-+        let world = keys
-+            .iter()
-+            .find_map(|key| self.worlds.get(*key))
-+            .cloned()
-+            .unwrap_or_default();
-+        let settings = Self {
-+            enabled: world.enabled.unwrap_or(self.enabled),
-+            engine_mode: world.engine_mode.unwrap_or(self.engine_mode),
-+            max_block_height: world.max_block_height.unwrap_or(self.max_block_height),
-+            update_radius: world.update_radius.unwrap_or(self.update_radius),
-+            lava_obscures: world.lava_obscures.unwrap_or(self.lava_obscures),
-+            use_permission: world.use_permission.unwrap_or(self.use_permission),
-+            hidden_blocks: world
-+                .hidden_blocks
-+                .unwrap_or_else(|| self.hidden_blocks.clone()),
-+            replacement_blocks: world
-+                .replacement_blocks
-+                .unwrap_or_else(|| self.replacement_blocks.clone()),
-+            worlds: HashMap::new(),
-+        };
-+        settings.enabled.then_some(settings)
++fn create(file: &Path, text: &str) {
++    if !file.exists()
++        && let Err(err) = fs::write(file, text)
++    {
++        error!("Failed to write {}: {err}", file.display());
++    }
++}
++
++/// The settings written in `file`, if it has any that make sense.
++fn read(file: &Path) -> Option<Value> {
++    let text = match fs::read_to_string(file) {
++        Ok(text) => text,
++        Err(err) if err.kind() == ErrorKind::NotFound => return None,
++        Err(err) => {
++            error!("Failed to read {}: {err}", file.display());
++            return None;
++        }
++    };
++    let checked = serde_norway::from_str::<Value>(&text).and_then(|value| {
++        if !value.is_null() {
++            BlueberryConfig::deserialize(&value)?;
++        }
++        Ok(value)
++    });
++    match checked {
++        Ok(value) => (!value.is_null()).then_some(value),
++        Err(err) => {
++            error!("Ignoring {}: {err}", file.display());
++            None
++        }
++    }
++}
++
++/// Puts `layer` over `settings`: maps are joined key by key, anything else replaces.
++fn merge(settings: &mut Value, layer: Value) {
++    match (settings, layer) {
++        (Value::Mapping(settings), Value::Mapping(layer)) => {
++            for (key, value) in layer {
++                if let Some(old) = settings.get_mut(&key) {
++                    merge(old, value);
++                } else {
++                    settings.insert(key, value);
++                }
++            }
++        }
++        (settings, layer) => *settings = layer,
 +    }
 +}
 +
@@ -194,86 +317,64 @@ index 000000000..42aa74a17
 +mod tests {
 +    use super::*;
 +
++    fn load(general: &str, world: &str) -> AntiXrayConfig {
++        let folder = tempfile::tempdir().unwrap();
++        let file = folder.path().join(CONFIG_FILE);
++        fs::write(&file, general).unwrap();
++        fs::write(folder.path().join(WORLD_CONFIG_FILE), world).unwrap();
++        BlueberryConfig::load(&file, folder.path()).anti_xray
++    }
++
 +    #[test]
-+    fn a_world_overrides_what_it_names() {
-+        let config: AntiXrayConfig = toml::from_str(
-+            r#"
-+            enabled = true
-+
-+            [worlds.lobby]
-+            enabled = false
-+
-+            [worlds."minecraft:the_nether"]
-+            max_block_height = 128
-+        "#,
-+        )
-+        .unwrap();
-+        assert!(
-+            config
-+                .for_world(&["lobby", "minecraft:overworld"])
-+                .is_none()
++    fn a_world_changes_only_what_it_names() {
++        let config = load(
++            "anti-xray:\n  enabled: true\n  engine-mode: 2\n",
++            "anti-xray:\n  max-block-height: 128\n",
 +        );
-+        let nether = config
-+            .for_world(&["world", "minecraft:the_nether"])
-+            .unwrap();
-+        assert_eq!(nether.max_block_height, 128);
++        assert!(config.enabled);
++        assert_eq!(config.engine_mode, 2);
++        assert_eq!(config.max_block_height, 128);
++    }
++
++    #[test]
++    fn a_wrong_world_file_is_left_out() {
++        let config = load(
++            "anti-xray:\n  enabled: true\n",
++            "anti-xray:\n  enabeld: false\n",
++        );
++        assert!(config.enabled);
++    }
++
++    #[test]
++    fn the_files_written_say_nothing_new() {
++        let folder = tempfile::tempdir().unwrap();
++        let file = folder.path().join(CONFIG_FILE);
++        BlueberryConfig::create_file(&file);
++        BlueberryConfig::create_world_file(folder.path());
++        let config = BlueberryConfig::load(&file, folder.path()).anti_xray;
++        assert!(!config.enabled);
 +        assert_eq!(
-+            nether.hidden_blocks,
++            config.hidden_blocks,
 +            AntiXrayConfig::default().hidden_blocks
 +        );
 +    }
-+
-+    #[test]
-+    fn it_is_off_unless_asked_for() {
-+        assert!(AntiXrayConfig::default().for_world(&["world"]).is_none());
-+    }
 +}
 diff --git a/crates/pumpkin-config/src/lib.rs b/crates/pumpkin-config/src/lib.rs
-index 0bb78369c..f635e0c55 100644
+index 0bb78369c..618c7caee 100644
 --- a/crates/pumpkin-config/src/lib.rs
 +++ b/crates/pumpkin-config/src/lib.rs
-@@ -46,6 +46,8 @@ pub use server_links::ServerLinksConfig;
+@@ -46,6 +46,9 @@ pub use server_links::ServerLinksConfig;
  pub use telemetry::TelemetryConfig;
  pub use update_checker::UpdateCheckerConfig;
  
 +/// Anti X-ray configuration options.
 +pub mod anti_xray;
++pub mod blueberry;
  /// Telemetry configuration options.
  pub mod telemetry;
  /// Update checker configuration options.
-diff --git a/crates/pumpkin-config/src/world.rs b/crates/pumpkin-config/src/world.rs
-index cae841035..6a7732ada 100644
---- a/crates/pumpkin-config/src/world.rs
-+++ b/crates/pumpkin-config/src/world.rs
-@@ -1,6 +1,6 @@
- use serde::{Deserialize, Deserializer, Serialize};
- 
--use crate::{chunk::ChunkConfig, lighting::LightingEngineConfig};
-+use crate::{anti_xray::AntiXrayConfig, chunk::ChunkConfig, lighting::LightingEngineConfig};
- 
- /// Configuration for world and level-specific settings.
- ///
-@@ -62,6 +62,10 @@ pub struct LevelConfig {
-     #[serde(default = "default_view_recenter_margin")]
-     #[toml(default = Self::default().view_recenter_margin)]
-     pub view_recenter_margin: u8,
-+    /// Hides ores from clients while they are buried, for every world or world by world.
-+    #[serde(default)]
-+    #[toml(default = Self::default().anti_xray)]
-+    pub anti_xray: AntiXrayConfig,
-     // TODO: More options
- }
- 
-@@ -157,6 +161,7 @@ impl Default for LevelConfig {
-             random_tick_interval: default_random_tick_interval(),
-             spawn_state_interval: default_spawn_state_interval(),
-             view_recenter_margin: default_view_recenter_margin(),
-+            anti_xray: AntiXrayConfig::default(),
-         }
-     }
- }
 diff --git a/crates/pumpkin-core/src/chunk_filter.rs b/crates/pumpkin-core/src/chunk_filter.rs
-index df6e8ebc0..deefc8e59 100644
+index df6e8ebc0..9d745ca71 100644
 --- a/crates/pumpkin-core/src/chunk_filter.rs
 +++ b/crates/pumpkin-core/src/chunk_filter.rs
 @@ -1,97 +1,48 @@
@@ -421,7 +522,7 @@ index df6e8ebc0..deefc8e59 100644
                      }
                  }
              }
-@@ -139,79 +90,170 @@ impl Edges {
+@@ -139,79 +90,171 @@ impl Edges {
      }
  }
  
@@ -457,9 +558,6 @@ index df6e8ebc0..deefc8e59 100644
 -            solid(x + 1, y, z)
 -        } else {
 -            edges.opaque(1, index, y, z)
--        }
--        && if z > 0 {
--            solid(x, y, z - 1)
 +/// A mix of `value` with every bit changed (`SplitMix64`).
 +const fn mix(value: u64) -> u64 {
 +    let value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -477,20 +575,23 @@ index df6e8ebc0..deefc8e59 100644
 +}
 +
 +impl ChunkFilter {
-+    /// The filter of the world of `dimension` known by `keys`, `None` where anti X-ray is off.
++    /// The filter of a world of `dimension` with these settings, `None` where anti X-ray is off.
 +    #[must_use]
 +    pub fn from_config(
 +        config: &AntiXrayConfig,
 +        dimension: &Dimension,
-+        keys: &[&str],
 +    ) -> Option<Arc<Self>> {
-+        let config = config.for_world(keys)?;
++        if !config.enabled {
++            return None;
+         }
+-        && if z > 0 {
+-            solid(x, y, z - 1)
 +        let mode = if (1..=3).contains(&config.engine_mode) {
 +            config.engine_mode
          } else {
 -            edges.opaque(2, index, y, x)
 +            warn!(
-+                "anti_xray: there is no engine_mode {}, using 1",
++                "anti_xray: there is no engine-mode {}, using 1",
 +                config.engine_mode
 +            );
 +            1
@@ -653,7 +754,7 @@ index df6e8ebc0..deefc8e59 100644
          sections: &[BlockPalette],
          shown: &BlockPalette,
          index: usize,
-@@ -219,20 +261,25 @@ impl ChunkFilter {
+@@ -219,20 +262,25 @@ impl ChunkFilter {
          edges: &Edges,
          mut hidden: impl FnMut(usize, usize, usize),
      ) -> Option<BlockPalette> {
@@ -686,7 +787,7 @@ index df6e8ebc0..deefc8e59 100644
                          hidden(x, y, z);
                      }
                  }
-@@ -241,9 +288,22 @@ impl ChunkFilter {
+@@ -241,9 +289,22 @@ impl ChunkFilter {
          filtered
      }
  
@@ -712,7 +813,7 @@ index df6e8ebc0..deefc8e59 100644
      pub fn reveal(
          &self,
          changes: &mut Vec<(BlockPos, BlockStateId)>,
-@@ -253,24 +313,15 @@ impl ChunkFilter {
+@@ -253,24 +314,15 @@ impl ChunkFilter {
          let mut seen: HashSet<BlockPos> = changes.iter().map(|(pos, _)| *pos).collect();
          let mut uncovered = Vec::new();
          for (pos, state) in changes.iter() {
@@ -740,7 +841,7 @@ index df6e8ebc0..deefc8e59 100644
                      uncovered.push((next, shown(&next, state)));
                  }
              }
-@@ -284,16 +335,18 @@ mod tests {
+@@ -284,16 +336,18 @@ mod tests {
      use super::*;
      use pumpkin_data::Block;
  
@@ -765,11 +866,11 @@ index df6e8ebc0..deefc8e59 100644
 +            ..AntiXrayConfig::default()
 +        };
 +        change(&mut config);
-+        ChunkFilter::from_config(&config, &Dimension::OVERWORLD, &["world"]).unwrap()
++        ChunkFilter::from_config(&config, &Dimension::OVERWORLD).unwrap()
      }
  
      fn stone() -> BlockPalette {
-@@ -303,6 +356,7 @@ mod tests {
+@@ -303,6 +357,7 @@ mod tests {
      fn hidden_in(sections: &[BlockPalette], index: usize) -> Vec<(usize, usize, usize)> {
          let mut hidden = Vec::new();
          let _ = filter().filter_section(
@@ -777,7 +878,7 @@ index df6e8ebc0..deefc8e59 100644
              sections,
              &sections[index],
              index,
-@@ -346,4 +400,61 @@ mod tests {
+@@ -346,4 +401,61 @@ mod tests {
          );
          assert_eq!(changes[1..], [(BlockPos::new(2, 1, 1), ore)]);
      }
@@ -1204,10 +1305,17 @@ index e9b319b9c..a11b62247 100644
          self.bedrock_versions.unregister(source);
          let services = self.services.write().await.take_owned(source);
 diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
-index f92bc0532..08c8eb39f 100644
+index f92bc0532..148e5b186 100644
 --- a/crates/pumpkin-core/src/world/mod.rs
 +++ b/crates/pumpkin-core/src/world/mod.rs
-@@ -539,8 +539,8 @@ pub struct World {
+@@ -1,4 +1,6 @@
+ use crate::block::blocks::beehive::BeehiveBlock;
++use pumpkin_config::blueberry::{BlueberryConfig, CONFIG_FILE};
++use std::path::Path;
+ use crate::block::blocks::infested::InfestedBlock;
+ use crate::block::entities::beacon::BeaconBlockEntity;
+ use crate::block::entities::command_block::CommandBlockEntity;
+@@ -539,8 +541,8 @@ pub struct World {
      /// Chunk packets to send again. A changed block entity only drops the packet of its chunk in
      /// [`Self::refresh_block_entities`], so that comes before any look in here.
      pub(crate) encoded_chunk_cache: DashMap<Vector2<i32>, crate::net::chunk_sender::EncodedChunk>,
@@ -1218,23 +1326,19 @@ index f92bc0532..08c8eb39f 100644
      /// Cached chunks to drop next while the cache is full. Holds only keys that were cached when
      /// it was last filled, so newer ones outlive them.
      encoded_chunk_evictions: std::sync::Mutex<Vec<Vector2<i32>>>,
-@@ -724,6 +724,15 @@ impl World {
+@@ -724,6 +726,11 @@ impl World {
          drop(chunk_loading);
          let entity_index = Arc::<EntityIndex>::default();
  
-+        let chunk_filter = server.upgrade().and_then(|server| {
-+            let name = folder.root_folder.file_name().and_then(|name| name.to_str());
-+            crate::chunk_filter::ChunkFilter::from_config(
-+                &server.advanced_config.world.anti_xray,
-+                &dimension,
-+                &[name.unwrap_or("world"), dimension.minecraft_name],
-+            )
-+        });
++        BlueberryConfig::create_world_file(&folder.dim_folder);
++        let blueberry = BlueberryConfig::load(Path::new(CONFIG_FILE), &folder.dim_folder);
++        let chunk_filter =
++            crate::chunk_filter::ChunkFilter::from_config(&blueberry.anti_xray, &dimension);
 +
          Self {
              uuid: Uuid::new_v4(),
              level,
-@@ -804,7 +813,7 @@ impl World {
+@@ -804,7 +811,7 @@ impl World {
              custom_data: std::sync::Mutex::new(custom_data),
              custom_block_entity_data: DashMap::default(),
              encoded_chunk_cache: DashMap::new(),
@@ -1243,7 +1347,7 @@ index f92bc0532..08c8eb39f 100644
              encoded_chunk_evictions: std::sync::Mutex::default(),
              entity_tracker: entity_tracker::EntityTracker::new(),
          }
-@@ -4011,17 +4020,8 @@ impl World {
+@@ -4011,17 +4018,8 @@ impl World {
                  .unwrap_or_else(std::sync::PoisonError::into_inner)
                  .drain(),
          );
@@ -1350,3 +1454,28 @@ index 71299a91d..514680ce1 100644
      fn register_java_versions(
          &mut self,
          context: Resource<WitContext>,
+diff --git a/crates/pumpkin/src/main.rs b/crates/pumpkin/src/main.rs
+index db3730837..6ed9ba248 100644
+--- a/crates/pumpkin/src/main.rs
++++ b/crates/pumpkin/src/main.rs
+@@ -6,6 +6,8 @@
+ #[cfg(target_os = "wasi")]
+ compile_error!("Compiling for WASI targets is not supported!");
+ 
++use pumpkin_config::blueberry::{BlueberryConfig, CONFIG_FILE};
++use std::path::Path;
+ use std::{
+     backtrace::{Backtrace, BacktraceStatus},
+     io,
+@@ -89,7 +91,10 @@ fn main() {
+         }
+ 
+         match command {
+-            StartupCommand::DedicatedServer(options) => dedicated_server::run(options).await,
++            StartupCommand::DedicatedServer(options) => {
++                BlueberryConfig::create_file(Path::new(CONFIG_FILE));
++                dedicated_server::run(options).await;
++            }
+             StartupCommand::GameTestServer(options) => {
+                 if let Err(error) = game_test_server::run(options).await {
+                     tracing::error!("{error}");
