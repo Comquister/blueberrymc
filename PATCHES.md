@@ -68,6 +68,12 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: solo no WebAssembly
+
+- feat(wasm): a WebAssembly plugin can refuse a client's claim to be on the ground
+
+Claude-Session: https://claude.ai/code/session_01DXommTAZj9RH1aDn6mdd2s
+
 ## desempenho
 
 ### desempenho: chunks e mundo

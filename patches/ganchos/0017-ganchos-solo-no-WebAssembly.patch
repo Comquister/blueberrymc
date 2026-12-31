@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:05:55 +0000
+Subject: [PATCH 17/17] ganchos: solo no WebAssembly
+
+- feat(wasm): a WebAssembly plugin can refuse a client's claim to be on the ground
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommTAZj9RH1aDn6mdd2s
+---
+ crates/pumpkin-core/src/hooks.rs              | 19 +++++-
+ .../src/plugin/api/events/player/mod.rs       |  2 +
+ .../api/events/player/player_ground_claim.rs  | 29 +++++++++
+ crates/pumpkin-plugin-api/src/events/kinds.rs |  1 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      | 13 ++++
+ crates/pumpkin-wasm-host/src/context.rs       |  2 +
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |  6 ++
+ crates/pumpkin-wasm-host/src/events/mod.rs    |  5 ++
+ crates/pumpkin-wasm-host/src/events/player.rs | 60 +++++++++++++++++++
+ 9 files changed, 136 insertions(+), 1 deletion(-)
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/player/player_ground_claim.rs
+
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index 269b60aac..a0b9bf434 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -434,7 +434,24 @@ pub fn advancements_everything(player: &Arc<Player>, grant: bool) -> i32 {
+ /// Asked only for moves that claim the ground.
+ #[must_use]
+ pub fn ground_claim(player: &Player, from: Vector3<f64>, to: Vector3<f64>) -> bool {
+-    GROUND.with(|hook| hook(player, from, to)).unwrap_or(true)
++    if !GROUND.with(|hook| hook(player, from, to)).unwrap_or(true) {
++        return false;
++    }
++    let Some((server, player)) =
++        player_to_tell::<crate::plugin::player::PlayerGroundClaimEvent>(player)
++    else {
++        return true;
++    };
++    let event = server.plugin_manager.fire_blocking(
++        &server,
++        crate::plugin::player::PlayerGroundClaimEvent {
++            player,
++            from,
++            to,
++            cancelled: false,
++        },
++    );
++    !event.cancelled
+ }
+ 
+ #[must_use]
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+index 628d4d0b7..2b4eb4d5d 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+@@ -27,6 +27,7 @@ pub mod player_edit_book;
+ pub mod player_elytra_boost;
+ pub mod player_exp_cooldown_change;
+ pub mod player_gamemode_change;
++pub mod player_ground_claim;
+ pub mod player_harvest_block;
+ pub mod player_hide_entity;
+ pub mod player_input;
+@@ -107,6 +108,7 @@ pub use player_edit_book::*;
+ pub use player_elytra_boost::*;
+ pub use player_exp_cooldown_change::*;
+ pub use player_gamemode_change::*;
++pub use player_ground_claim::*;
+ pub use player_harvest_block::*;
+ pub use player_chunk_watch::*;
+ pub use player_hide_entity::*;
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/player_ground_claim.rs b/crates/pumpkin-core/src/plugin/api/events/player/player_ground_claim.rs
+new file mode 100644
+index 000000000..90f79e935
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/player/player_ground_claim.rs
+@@ -0,0 +1,29 @@
++use pumpkin_macros::{Event, cancellable};
++use pumpkin_util::math::vector3::Vector3;
++use std::sync::Arc;
++
++use super::PlayerEvent;
++use crate::entity::player::Player;
++
++/// Fired when the player's client claims to be on the ground after a move (or without moving).
++///
++/// The claim decides fall damage. Cancelling the event refuses it: the player counts as airborne.
++/// It fires for nearly every movement packet, so handlers should be cheap.
++#[cancellable]
++#[derive(Event, Clone)]
++pub struct PlayerGroundClaimEvent {
++    /// The player whose client makes the claim.
++    pub player: Arc<Player>,
++
++    /// Where the move started.
++    pub from: Vector3<f64>,
++
++    /// Where the move ends.
++    pub to: Vector3<f64>,
++}
++
++impl PlayerEvent for PlayerGroundClaimEvent {
++    fn get_player(&self) -> &Arc<Player> {
++        &self.player
++    }
++}
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index d73ee7e0a..4fc1dc878 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -25,6 +25,7 @@ event_kinds! {
+         PlayerCommandSendEvent => PlayerCommandSend, get_player_command_send, set_player_command_send;
+         PlayerPermissionCheckEvent => PlayerPermissionCheck, get_player_permission_check, set_player_permission_check;
+         PlayerMoveEvent => PlayerMove, get_player_move, set_player_move;
++        PlayerGroundClaimEvent => PlayerGroundClaim, get_player_ground_claim, set_player_ground_claim;
+         PlayerTeleportEvent => PlayerTeleport, get_player_teleport, set_player_teleport;
+         PlayerChangeWorldEvent => PlayerChangeWorld, get_player_change_world, set_player_change_world;
+         PlayerRespawnEvent => PlayerRespawn, get_player_respawn, set_player_respawn;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index 24a944348..05c7e62d5 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -88,6 +88,15 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// The player's client claims to be on the ground after a move (or without moving), which
++    /// decides fall damage. Cancel to refuse the claim. Fires for nearly every movement packet.
++    record player-ground-claim-event {
++        player: player,
++        from-position: position,
++        to-position: position,
++        cancelled: bool
++    }
++
+     /// Why a player is teleported.
+     enum teleport-cause {
+         ender-pearl,
+@@ -2119,6 +2128,7 @@ interface event {
+         player-command-send,
+         player-permission-check,
+         player-move,
++        player-ground-claim,
+         player-teleport,
+         player-change-world,
+         player-respawn,
+@@ -2427,6 +2437,9 @@ interface event {
+         get-player-move: func() -> result<player-move-event>;
+         set-player-move: func(data: player-move-event) -> result;
+ 
++        get-player-ground-claim: func() -> result<player-ground-claim-event>;
++        set-player-ground-claim: func(data: player-ground-claim-event) -> result;
++
+         get-player-teleport: func() -> result<player-teleport-event>;
+         set-player-teleport: func(data: player-teleport-event) -> result;
+         /// Separate from the original record so older handlers can still read and update it.
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index d981209d2..5e4549d5b 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -219,6 +219,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+             player_locale_change::PlayerLocaleChangeEvent,
+             player_login::PlayerLoginEvent,
+             player_move::PlayerMoveEvent,
++            player_ground_claim::PlayerGroundClaimEvent,
+             player_name_entity::PlayerNameEntityEvent,
+             player_open_sign::PlayerOpenSignEvent,
+             player_permission_check::PlayerPermissionCheckEvent,
+@@ -526,6 +527,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         EventType::PlayerLocaleChange => PlayerLocaleChangeEvent::get_name_static(),
+         EventType::PlayerLogin => PlayerLoginEvent::get_name_static(),
+         EventType::PlayerMove => PlayerMoveEvent::get_name_static(),
++        EventType::PlayerGroundClaim => PlayerGroundClaimEvent::get_name_static(),
+         EventType::PlayerNameEntity => PlayerNameEntityEvent::get_name_static(),
+         EventType::PlayerOpenSign => PlayerOpenSignEvent::get_name_static(),
+         EventType::PlayerPermissionCheck => PlayerPermissionCheckEvent::get_name_static(),
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index ab819b00c..bc249adf3 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -81,6 +81,12 @@ impl CleanupEvent for wit_event::PlayerPermissionCheckEvent {
+     }
+ }
+ 
++impl CleanupEvent for wit_event::PlayerGroundClaimEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_player(state, &self.player);
++    }
++}
++
+ impl CleanupEvent for wit_event::PlayerMoveEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_player(state, &self.player);
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index 1f5cd881b..40b2950df 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -179,6 +179,11 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_player_move,
+         set_player_move
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::player::PlayerGroundClaimEvent,
++        get_player_ground_claim,
++        set_player_ground_claim
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::player::PlayerTeleportEvent,
+         get_player_teleport,
+diff --git a/crates/pumpkin-wasm-host/src/events/player.rs b/crates/pumpkin-wasm-host/src/events/player.rs
+index 83637f921..c9747f7fe 100644
+--- a/crates/pumpkin-wasm-host/src/events/player.rs
++++ b/crates/pumpkin-wasm-host/src/events/player.rs
+@@ -61,6 +61,7 @@ use crate::{
+             PlayerLinksSendEvent as PlayerLinksSendEventData,
+             PlayerLocaleChangeEvent as PlayerLocaleChangeEventData,
+             PlayerLoginEvent as PlayerLoginEventData, PlayerMoveEvent as PlayerMoveEventData,
++            PlayerGroundClaimEvent as PlayerGroundClaimEventData,
+             PlayerNameEntityEvent as PlayerNameEntityEventData,
+             PlayerOpenSignEvent as PlayerOpenSignEventData,
+             PlayerPermissionCheckEvent as PlayerPermissionCheckEventData,
+@@ -140,6 +141,7 @@ use pumpkin_core::plugin::player::{
+     player_locale_change::PlayerLocaleChangeEvent,
+     player_login::PlayerLoginEvent,
+     player_move::PlayerMoveEvent,
++    player_ground_claim::PlayerGroundClaimEvent,
+     player_name_entity::PlayerNameEntityEvent,
+     player_open_sign::PlayerOpenSignEvent,
+     player_permission_check::PlayerPermissionCheckEvent,
+@@ -523,6 +525,64 @@ pub(super) const fn from_wasm_teleport_cause(cause: WasmTeleportCause) -> Telepo
+     }
+ }
+ 
++impl ToFromWasmEvent for PlayerGroundClaimEvent {
++    type Wit = PlayerGroundClaimEventData;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let player = state
++            .add(self.player.clone())
++            .expect("failed to add player resource");
++
++        Self::Wit {
++            player,
++            from_position: to_wasm_position(self.from),
++            to_position: to_wasm_position(self.to),
++            cancelled: self.cancelled,
++        }
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            player: consume_player(state, &data.player),
++            from: from_wasm_position(data.from_position),
++            to: from_wasm_position(data.to_position),
++            cancelled: data.cancelled,
++        }
++    }
++}
++
++pub(super) const fn to_wasm_teleport_cause(cause: TeleportCause) -> WasmTeleportCause {
++    match cause {
++        TeleportCause::EnderPearl => WasmTeleportCause::EnderPearl,
++        TeleportCause::Command => WasmTeleportCause::Command,
++        TeleportCause::Plugin => WasmTeleportCause::Plugin,
++        TeleportCause::NetherPortal => WasmTeleportCause::NetherPortal,
++        TeleportCause::EndPortal => WasmTeleportCause::EndPortal,
++        TeleportCause::EndGateway => WasmTeleportCause::EndGateway,
++        TeleportCause::Spectate => WasmTeleportCause::Spectate,
++        TeleportCause::ConsumableEffect => WasmTeleportCause::ConsumableEffect,
++        TeleportCause::Dismount => WasmTeleportCause::Dismount,
++        TeleportCause::ExitBed => WasmTeleportCause::ExitBed,
++        TeleportCause::Unknown => WasmTeleportCause::Unknown,
++    }
++}
++
++pub(super) const fn from_wasm_teleport_cause(cause: WasmTeleportCause) -> TeleportCause {
++    match cause {
++        WasmTeleportCause::EnderPearl => TeleportCause::EnderPearl,
++        WasmTeleportCause::Command => TeleportCause::Command,
++        WasmTeleportCause::Plugin => TeleportCause::Plugin,
++        WasmTeleportCause::NetherPortal => TeleportCause::NetherPortal,
++        WasmTeleportCause::EndPortal => TeleportCause::EndPortal,
++        WasmTeleportCause::EndGateway => TeleportCause::EndGateway,
++        WasmTeleportCause::Spectate => TeleportCause::Spectate,
++        WasmTeleportCause::ConsumableEffect => TeleportCause::ConsumableEffect,
++        WasmTeleportCause::Dismount => TeleportCause::Dismount,
++        WasmTeleportCause::ExitBed => TeleportCause::ExitBed,
++        WasmTeleportCause::Unknown => TeleportCause::Unknown,
++    }
++}
++
+ impl ToFromWasmEvent for PlayerTeleportEvent {
+     type Wit = PlayerTeleportEventData;
+ 
