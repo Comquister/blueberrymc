@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:51:01 -0300
+Subject: [PATCH 107/142] fix(protocol): effect particles without a color are
+ written as they are
+
+The list of effect particles was read back as if every one carried a color. Only `entity_effect`
+does: an entity with Infested, Oozing, Weaving, Wind Charged, Freezing or one of the two omens alone
+got no metadata at all, and together with another effect the bytes went out of step, which could
+drop every client that saw the entity.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/pumpkin-core/src/entity/living.rs      | 46 +++++++++++++++++++
+ .../src/java/client/play/entity_metadata.rs   | 27 -----------
+ 2 files changed, 46 insertions(+), 27 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/entity/living.rs b/crates/pumpkin-core/src/entity/living.rs
+index 91d92a926..651bceba2 100644
+--- a/crates/pumpkin-core/src/entity/living.rs
++++ b/crates/pumpkin-core/src/entity/living.rs
+@@ -6572,6 +6572,52 @@ mod tests {
+ 
+         assert_eq!(bytes, [10, 17, 1, 28, 0xff, 0xcd, 0x5c, 0xab]);
+     }
++
++    #[test]
++    fn effect_particles_without_a_color_are_written_without_one() {
++        const COLORED: [u8; 5] = [28, 0xff, 0xcd, 0x5c, 0xab];
++        let infested = [Particle::Infested as u8];
++        let written = |types: &[&'static StatusEffect]| {
++            let particles = types
++                .iter()
++                .map(|&effect_type| {
++                    EffectParticle::from_effect(&Effect {
++                        effect_type,
++                        duration: 200,
++                        amplifier: 0,
++                        ambient: false,
++                        show_particles: true,
++                        show_icon: true,
++                        blend: false,
++                    })
++                })
++                .collect();
++            let mut bytes = Vec::new();
++            pumpkin_protocol::java::client::play::Metadata::new(
++                tracked_data::living_entity::EFFECT_PARTICLES,
++                EffectParticles(particles),
++            )
++            .write(
++                &mut bytes,
++                &pumpkin_util::version::JavaMinecraftVersion::V_26_4,
++            )
++            .map(|()| bytes)
++        };
++        let (plain, tinted) = (&StatusEffect::INFESTED, &StatusEffect::REGENERATION);
++
++        assert_eq!(
++            written(&[plain]).unwrap(),
++            [&[10, 17, 1][..], &infested].concat()
++        );
++        assert_eq!(
++            written(&[plain, tinted]).unwrap(),
++            [&[10, 17, 2][..], &infested, &COLORED].concat()
++        );
++        assert_eq!(
++            written(&[tinted, plain]).unwrap(),
++            [&[10, 17, 2][..], &COLORED, &infested].concat()
++        );
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/pumpkin-protocol/src/java/client/play/entity_metadata.rs b/crates/pumpkin-protocol/src/java/client/play/entity_metadata.rs
+index 1d6eef181..d2bbaad87 100644
+--- a/crates/pumpkin-protocol/src/java/client/play/entity_metadata.rs
++++ b/crates/pumpkin-protocol/src/java/client/play/entity_metadata.rs
+@@ -176,33 +176,6 @@ impl<T> Metadata<T> {
+             return Ok(());
+         }
+ 
+-        if self.r#type == MetaDataType::PARTICLES {
+-            let mut serialized_value = Vec::new();
+-            self.value.write_metadata(&mut serialized_value, version)?;
+-
+-            let mut cursor = Cursor::new(serialized_value);
+-            let count = VarInt::decode(&mut cursor).map_err(|e| {
+-                WritingError::Message(format!("Failed to decode effect particle count: {e}"))
+-            })?;
+-            writer.write_var_int(&count)?;
+-            for _ in 0..count.0 {
+-                let particle_id = VarInt::decode(&mut cursor).map_err(|e| {
+-                    WritingError::Message(format!("Failed to decode effect particle id: {e}"))
+-                })?;
+-                writer.write_var_int(&particle_id)?;
+-                let remainder_start = cursor.position() as usize;
+-                let inner = cursor.get_ref();
+-                if remainder_start + 4 > inner.len() {
+-                    return Err(WritingError::Message(
+-                        "Truncated effect particle color".into(),
+-                    ));
+-                }
+-                writer.write_slice(&inner[remainder_start..remainder_start + 4])?;
+-                cursor.set_position((remainder_start + 4) as u64);
+-            }
+-            return Ok(());
+-        }
+-
+         self.value.write_metadata(&mut writer, version)?;
+ 
+         Ok(())

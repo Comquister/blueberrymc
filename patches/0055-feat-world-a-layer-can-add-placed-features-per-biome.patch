@@ -1,0 +1,287 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 13:44:36 -0300
+Subject: [PATCH 055/142] feat(world): a layer can add placed features per
+ biome and leave out the vanilla ones
+
+WorldgenLayer::extra_features and replaces_vanilla_features, Feature::Extra with a registry a plugin fills once, and a biome-filtered placement run. Worlds without a layer take the same path as before.
+---
+ .../src/block/blocks/grass_block.rs           |  2 +-
+ .../src/command/commands/place.rs             |  4 +
+ .../generation/feature/configured_features.rs |  6 ++
+ .../src/generation/feature/mod.rs             |  2 +-
+ .../src/generation/feature/placed_features.rs | 75 +++++++++++++++++--
+ crates/pumpkin-world/src/generation/layer.rs  | 23 ++++++
+ .../src/generation/proto_chunk.rs             | 42 ++++++++++-
+ 7 files changed, 145 insertions(+), 9 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/block/blocks/grass_block.rs b/crates/pumpkin-core/src/block/blocks/grass_block.rs
+index 18481f23a..92db26399 100644
+--- a/crates/pumpkin-core/src/block/blocks/grass_block.rs
++++ b/crates/pumpkin-core/src/block/blocks/grass_block.rs
+@@ -174,7 +174,7 @@ fn biome_bonemeal_state(
+         .filter_map(|key| PLACED_FEATURES.get(key))
+         .filter_map(|feature| match &feature.feature {
+             Feature::Named(key) if BONE_MEAL_FEATURES.contains(key) => Some(*key),
+-            Feature::Named(_) | Feature::Inlined(_) => None,
++            Feature::Named(_) | Feature::Inlined(_) | Feature::Extra(_) => None,
+         })
+         .collect();
+     if features.is_empty() {
+diff --git a/crates/pumpkin-core/src/command/commands/place.rs b/crates/pumpkin-core/src/command/commands/place.rs
+index 6e8fc834b..c5915271f 100644
+--- a/crates/pumpkin-core/src/command/commands/place.rs
++++ b/crates/pumpkin-core/src/command/commands/place.rs
+@@ -568,6 +568,10 @@ impl CommandExecutor for PlaceFeatureExecutor {
+                 FEATURE_INVALID.create_without_context(TextComponent::text(feature_name.clone()))
+             })?,
+             Feature::Inlined(f) => f.as_ref(),
++            Feature::Extra(_) => {
++                return Err(FEATURE_INVALID
++                    .create_without_context(TextComponent::text(feature_name.clone())));
++            }
+         };
+ 
+         let block_pos = BlockPosArgumentType::get_block_pos(context, "pos").unwrap_or_else(|_| {
+diff --git a/crates/pumpkin-world/src/generation/feature/configured_features.rs b/crates/pumpkin-world/src/generation/feature/configured_features.rs
+index 370424105..d29378b65 100644
+--- a/crates/pumpkin-world/src/generation/feature/configured_features.rs
++++ b/crates/pumpkin-world/src/generation/feature/configured_features.rs
+@@ -81,6 +81,12 @@ use super::features::{
+ use crate::generation::proto_chunk::GenerationCache;
+ use crate::world::WorldPortalExt;
+ 
++/// Configured features that a plugin registers by name (see `Feature::Extra`). Set once, before
++/// the first chunk is generated; read without a lock.
++pub static EXTRA_CONFIGURED_FEATURES: std::sync::OnceLock<
++    HashMap<&'static str, ConfiguredFeature>,
++> = std::sync::OnceLock::new();
++
+ pub static CONFIGURED_FEATURES: LazyLock<
+     HashMap<pumpkin_data::configured_feature::ConfiguredFeature, ConfiguredFeature>,
+ > = LazyLock::new(build_configured_features);
+diff --git a/crates/pumpkin-world/src/generation/feature/mod.rs b/crates/pumpkin-world/src/generation/feature/mod.rs
+index 8f3ecfaa9..866a90915 100644
+--- a/crates/pumpkin-world/src/generation/feature/mod.rs
++++ b/crates/pumpkin-world/src/generation/feature/mod.rs
+@@ -6,4 +6,4 @@ pub mod configured_features;
+ pub mod placed_features;
+ 
+ pub mod features;
+-mod size;
++pub mod size;
+diff --git a/crates/pumpkin-world/src/generation/feature/placed_features.rs b/crates/pumpkin-world/src/generation/feature/placed_features.rs
+index 0448a6462..9e9e3cc92 100644
+--- a/crates/pumpkin-world/src/generation/feature/placed_features.rs
++++ b/crates/pumpkin-world/src/generation/feature/placed_features.rs
+@@ -16,7 +16,9 @@ use crate::generation::height_provider::HeightProvider;
+ use crate::generation::proto_chunk::GenerationCache;
+ use crate::world::WorldPortalExt;
+ 
+-use super::configured_features::{CONFIGURED_FEATURES, ConfiguredFeature};
++use super::configured_features::{
++    CONFIGURED_FEATURES, ConfiguredFeature, EXTRA_CONFIGURED_FEATURES,
++};
+ 
+ pub static PLACED_FEATURES: LazyLock<
+     HashMap<pumpkin_data::placed_feature::PlacedFeature, PlacedFeature>,
+@@ -46,6 +48,18 @@ pub struct PlacedFeature {
+ pub enum Feature {
+     Named(pumpkin_data::configured_feature::ConfiguredFeature),
+     Inlined(Box<ConfiguredFeature>),
++    /// A configured feature a plugin registered under this name in `EXTRA_CONFIGURED_FEATURES`.
++    Extra(&'static str),
++}
++
++impl Feature {
++    fn resolve(&self) -> Option<&ConfiguredFeature> {
++        match self {
++            Self::Named(name) => CONFIGURED_FEATURES.get(name),
++            Self::Inlined(feature) => Some(feature.as_ref()),
++            Self::Extra(name) => EXTRA_CONFIGURED_FEATURES.get().and_then(|map| map.get(name)),
++        }
++    }
+ }
+ 
+ impl PlacedFeature {
+@@ -71,6 +85,60 @@ impl PlacedFeature {
+     }
+ 
+     #[expect(clippy::too_many_arguments)]
++    /// Like [`generate`](Self::generate), but a position is used only when the biome there is one
++    /// of `biomes`. A plugin's feature has no entry in the vanilla biome feature lists, so the
++    /// `biome` placement modifier cannot do this check for it.
++    pub fn generate_in_biomes<T: GenerationCache>(
++        &self,
++        chunk: &mut T,
++        block_registry: &dyn WorldPortalExt,
++        min_y: i8,
++        height: u16,
++        biomes: &[u8],
++        random: &mut RandomGenerator,
++        pos: BlockPos,
++    ) -> bool {
++        let feature = self.feature.resolve();
++        // Only the biome modifier looks the feature up by name, and it is passed through below.
++        let feature_name = pumpkin_data::placed_feature::PlacedFeature::Acacia;
++        generate_with_modifiers(
++            chunk,
++            0,
++            self.placement.len(),
++            random,
++            pos,
++            &|chunk, modifier_index, random, pos| {
++                // The biome check is the `biomes` list, so the vanilla biome modifier passes.
++                if matches!(self.placement[modifier_index], PlacementModifier::Biome(_)) {
++                    return Box::new(std::iter::once(pos));
++                }
++                self.placement[modifier_index].get_positions(
++                    chunk,
++                    block_registry,
++                    min_y,
++                    height,
++                    feature_name,
++                    random,
++                    pos,
++                )
++            },
++            &|chunk, random, pos| {
++                biomes.contains(&chunk.get_biome_for_terrain_gen(pos.0.x, pos.0.y, pos.0.z).id)
++                    && feature.is_some_and(|feature| {
++                        feature.generate(
++                            chunk,
++                            block_registry,
++                            min_y,
++                            height,
++                            feature_name,
++                            random,
++                            pos,
++                        )
++                    })
++            },
++        )
++    }
++
+     pub fn generate<T: GenerationCache>(
+         &self,
+         chunk: &mut T,
+@@ -81,10 +149,7 @@ impl PlacedFeature {
+         random: &mut RandomGenerator,
+         pos: BlockPos,
+     ) -> bool {
+-        let feature = match &self.feature {
+-            Feature::Named(name) => CONFIGURED_FEATURES.get(name),
+-            Feature::Inlined(feature) => Some(feature.as_ref()),
+-        };
++        let feature = self.feature.resolve();
+ 
+         generate_with_modifiers(
+             chunk,
+diff --git a/crates/pumpkin-world/src/generation/layer.rs b/crates/pumpkin-world/src/generation/layer.rs
+index 9a9e82768..37b6be0a3 100644
+--- a/crates/pumpkin-world/src/generation/layer.rs
++++ b/crates/pumpkin-world/src/generation/layer.rs
+@@ -10,6 +10,7 @@
+ use pumpkin_data::{BlockState, BlockStateId};
+ 
+ use super::proto_chunk::ProtoChunk;
++pub use super::feature::placed_features::PlacedFeatureWrapper;
+ pub use super::relief::TerrainShape;
+ 
+ /// The blocks around the chunk a layer decorates: the chunk itself and its eight neighbours, all
+@@ -38,6 +39,16 @@ pub trait DecorationWorld {
+     fn biome_id(&self, x: i32, y: i32, z: i32) -> u8;
+ }
+ 
++/// A placed feature a layer adds to a generation step, for the chunks that hold one of `biomes`
++/// (raw biome ids, Terra's included). The feature only grows where the biome at the position is
++/// one of them.
++pub struct ExtraFeature {
++    /// The generation step, 0..11 (vegetal decoration is 9).
++    pub step: usize,
++    pub biomes: Vec<u8>,
++    pub feature: PlacedFeatureWrapper,
++}
++
+ pub trait WorldgenLayer: Send + Sync {
+     /// Reshapes the relief of the overworld (taller peaks, deeper valleys, a higher top slide).
+     /// Read once, when the generator of the world is built: it must be the same for the whole
+@@ -73,6 +84,18 @@ pub trait WorldgenLayer: Send + Sync {
+     /// what the layer grows is in place when vanilla features look for room. `chunk_x`/`chunk_z`
+     /// is the chunk being decorated; blocks may land in its eight neighbours.
+     fn decorate(&self, _world: &mut dyn DecorationWorld, _chunk_x: i32, _chunk_z: i32) {}
++
++    /// Placed features run in addition to the vanilla ones, in the order listed within a step.
++    /// Read for every chunk: return a slice built once.
++    fn extra_features(&self) -> &[ExtraFeature] {
++        &[]
++    }
++
++    /// Whether the vanilla features of `biome` in `step` are left out (the layer lists its own in
++    /// [`extra_features`](Self::extra_features)).
++    fn replaces_vanilla_features(&self, _biome: u8, _step: usize) -> bool {
++        false
++    }
+ }
+ 
+ /// A layer that changes nothing. Used to prove the hook costs nothing and alters nothing.
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk.rs b/crates/pumpkin-world/src/generation/proto_chunk.rs
+index ab820e0c5..d38013de9 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk.rs
+@@ -2026,8 +2026,15 @@ impl ProtoChunk {
+                 random_config.seed as i64,
+             );
+ 
+-            let selected = select_features(&possible_biomes, step);
+-
++            let vanilla_biomes: Vec<u8> = match layer {
++                Some(layer) => possible_biomes
++                    .iter()
++                    .copied()
++                    .filter(|&b| !layer.replaces_vanilla_features(b, step))
++                    .collect(),
++                None => possible_biomes.clone(),
++            };
++            let selected = select_features(&vanilla_biomes, step);
+             for (global_index, feature_enum) in selected {
+                 if let Some(feature) = PLACED_FEATURES.get(&feature_enum) {
+                     let decorator_seed =
+@@ -2046,6 +2053,37 @@ impl ProtoChunk {
+                     );
+                 }
+             }
++            if let Some(layer) = layer {
++                for (index, extra) in layer
++                    .extra_features()
++                    .iter()
++                    .enumerate()
++                    .filter(|(_, extra)| extra.step == step)
++                {
++                    if !possible_biomes.iter().any(|b| extra.biomes.contains(b)) {
++                        continue;
++                    }
++                    let Some(feature) = extra.feature.get() else {
++                        continue;
++                    };
++                    let decorator_seed = get_decorator_seed(
++                        population_seed,
++                        1_000_000 + index as u64,
++                        step as u64,
++                    );
++                    let mut random =
++                        RandomGenerator::Worldgen(WorldgenRandom::from_seed(decorator_seed));
++                    feature.generate_in_biomes(
++                        cache,
++                        block_registry,
++                        generation_min_y,
++                        generation_height,
++                        &extra.biomes,
++                        &mut random,
++                        origin_pos,
++                    );
++                }
++            }
+         }
+ 
+         cache.get_center_chunk_mut().stage = StagedChunkEnum::Features;

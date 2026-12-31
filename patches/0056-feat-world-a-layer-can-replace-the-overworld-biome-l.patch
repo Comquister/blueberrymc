@@ -1,0 +1,659 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 17:23:56 -0300
+Subject: [PATCH 056/142] feat(world): a layer can replace the overworld biome
+ list with a climate table; landform support in TerrainShape; biome id cap 224
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ crates/pumpkin-data/src/biome_extra.rs        |   2 +-
+ crates/pumpkin-world/src/biome/mod.rs         |  52 +++
+ .../src/generation/generator/mod.rs           |  25 +-
+ crates/pumpkin-world/src/generation/layer.rs  |   6 +
+ .../src/generation/proto_chunk.rs             |   3 +-
+ crates/pumpkin-world/src/generation/relief.rs | 370 ++++++++++++++++--
+ 6 files changed, 419 insertions(+), 39 deletions(-)
+
+diff --git a/crates/pumpkin-data/src/biome_extra.rs b/crates/pumpkin-data/src/biome_extra.rs
+index 44512a46c..78893c323 100644
+--- a/crates/pumpkin-data/src/biome_extra.rs
++++ b/crates/pumpkin-data/src/biome_extra.rs
+@@ -78,7 +78,7 @@ impl std::error::Error for ExtraBiomeError {}
+ 
+ /// Ids from here up are reserved for in-memory stand-ins of unknown biome
+ /// names read from disk, so `assign_ids` never hands them out.
+-pub const FIRST_RESERVED_ID: u8 = 192;
++pub const FIRST_RESERVED_ID: u8 = 224;
+ 
+ struct Entry {
+     def: ExtraBiome,
+diff --git a/crates/pumpkin-world/src/biome/mod.rs b/crates/pumpkin-world/src/biome/mod.rs
+index 7162b570d..1d7db814c 100644
+--- a/crates/pumpkin-world/src/biome/mod.rs
++++ b/crates/pumpkin-world/src/biome/mod.rs
+@@ -229,6 +229,7 @@ thread_local! {
+ 
+ pub fn reset_last_biome_leaf() {
+     LAST_FLAT_LEAF.with_borrow_mut(|last_result| *last_result = None);
++    LAST_CLIMATE_LEAF.with_borrow_mut(|last_result| *last_result = None);
+ }
+ 
+ pub trait BiomeSupplier {
+@@ -297,8 +298,53 @@ impl BiomeSupplier for FixedBiomeSupplier {
+     }
+ }
+ 
++/// A climate table supplied by a plugin layer: the nearest entry (squared distance over the seven
++/// climate parameters, like the vanilla tree) names the biome. Built once per world and leaked.
++#[derive(Clone, Copy)]
++pub struct ClimateBiomeSupplier {
++    source: &'static BiomeTree,
++}
++
++thread_local! {
++    static LAST_CLIMATE_LEAF: std::cell::RefCell<Option<&'static BiomeTree>> = const { std::cell::RefCell::new(None) };
++}
++
++impl ClimateBiomeSupplier {
++    /// `entries` are `(biome, [temperature, humidity, continentalness, erosion, depth, weirdness,
++    /// offset] as (min, max))`. `None` when the table is empty.
++    #[must_use]
++    pub fn new(entries: &[(&'static Biome, [(f32, f32); 7])]) -> Option<Self> {
++        use pumpkin_data::biome::{BiomeTree, ParameterRange, quantize_coord};
++        if entries.is_empty() {
++            return None;
++        }
++        let leaves: Vec<BiomeTree> = entries
++            .iter()
++            .map(|(biome, p)| BiomeTree::Leaf {
++                parameters: std::array::from_fn(|i| {
++                    ParameterRange::new(quantize_coord(p[i].0), quantize_coord(p[i].1))
++                }),
++                biome,
++            })
++            .collect();
++        let root = BiomeTree::Branch {
++            parameters: [ParameterRange::new(-1_000_000, 1_000_000); 7],
++            nodes: Box::leak(leaves.into_boxed_slice()),
++        };
++        Some(Self { source: Box::leak(Box::new(root)) })
++    }
++}
++
++impl BiomeSupplier for ClimateBiomeSupplier {
++    fn biome(&self, x: i32, y: i32, z: i32, noise: &mut MultiNoiseSampler<'_>) -> &'static Biome {
++        let point = noise.sample(x, y, z).convert_to_list();
++        LAST_CLIMATE_LEAF.with_borrow_mut(|last| self.source.get(&point, last))
++    }
++}
++
+ #[derive(Clone, Copy)]
+ pub enum ActiveBiomeSupplier {
++    Climate(ClimateBiomeSupplier),
+     MultiNoise(MultiNoiseBiomeSupplier),
+     End(end::TheEndBiomeSupplier),
+     Fixed(FixedBiomeSupplier),
+@@ -307,6 +353,7 @@ pub enum ActiveBiomeSupplier {
+ impl BiomeSupplier for ActiveBiomeSupplier {
+     fn biome(&self, x: i32, y: i32, z: i32, noise: &mut MultiNoiseSampler<'_>) -> &'static Biome {
+         match self {
++            Self::Climate(supplier) => supplier.biome(x, y, z, noise),
+             Self::MultiNoise(supplier) => supplier.biome(x, y, z, noise),
+             Self::End(supplier) => supplier.biome(x, y, z, noise),
+             Self::Fixed(supplier) => supplier.biome(x, y, z, noise),
+@@ -331,6 +378,11 @@ impl ActiveBiomeSupplier {
+         }
+ 
+         match self {
++            Self::Climate(supplier) => {
++                let mut biomes = FxHashSet::default();
++                collect(supplier.source, &mut biomes);
++                biomes
++            }
+             Self::MultiNoise(supplier) => {
+                 let mut biomes = FxHashSet::default();
+                 collect(supplier.source, &mut biomes);
+diff --git a/crates/pumpkin-world/src/generation/generator/mod.rs b/crates/pumpkin-world/src/generation/generator/mod.rs
+index 46563822f..4c6c4d22c 100644
+--- a/crates/pumpkin-world/src/generation/generator/mod.rs
++++ b/crates/pumpkin-world/src/generation/generator/mod.rs
+@@ -996,6 +996,7 @@ impl VanillaGenerator {
+             biome_source,
+             structure_overrides,
+             None,
++            None,
+         )
+     }
+ 
+@@ -1010,7 +1011,22 @@ impl VanillaGenerator {
+         layer: Arc<dyn crate::generation::layer::WorldgenLayer>,
+     ) -> Self {
+         let shape = layer.terrain_shape();
+-        let mut generator = Self::build(seed, dimension, None, None, None, shape.as_ref());
++        let climate = if dimension == Dimension::OVERWORLD {
++            let entries: Vec<_> = layer
++                .climate_biomes()
++                .into_iter()
++                .filter_map(|(name, p)| {
++                    let name = name.strip_prefix("minecraft:").unwrap_or(&name).to_owned();
++                    let biome = pumpkin_data::biome_extra::by_name(&name)
++                        .or_else(|| pumpkin_data::chunk::Biome::from_name(&name))?;
++                    Some((biome, p))
++                })
++                .collect();
++            crate::biome::ClimateBiomeSupplier::new(&entries)
++        } else {
++            None
++        };
++        let mut generator = Self::build(seed, dimension, None, None, None, shape.as_ref(), climate);
+         generator.layer = Some(layer);
+         generator
+     }
+@@ -1022,6 +1038,7 @@ impl VanillaGenerator {
+         biome_source: Option<&crate::world_info::BiomeSource>,
+         structure_overrides: Option<&[String]>,
+         shape: Option<&crate::generation::relief::TerrainShape>,
++        climate: Option<crate::biome::ClimateBiomeSupplier>,
+     ) -> Self {
+         let settings = settings_name
+             .and_then(NoiseSettings::from_name)
+@@ -1029,8 +1046,10 @@ impl VanillaGenerator {
+         let surface_rule = settings_name
+             .and_then(MaterialRule::from_name)
+             .unwrap_or_else(|| MaterialRule::from_dimension(&dimension));
+-        let biome_supplier =
+-            crate::biome::ActiveBiomeSupplier::from_biome_source(biome_source, &dimension);
++        let biome_supplier = climate.map_or_else(
++            || crate::biome::ActiveBiomeSupplier::from_biome_source(biome_source, &dimension),
++            crate::biome::ActiveBiomeSupplier::Climate,
++        );
+         let random_config = GlobalRandomConfig::new(seed.0, settings.legacy_random_source);
+ 
+         let base = settings_name
+diff --git a/crates/pumpkin-world/src/generation/layer.rs b/crates/pumpkin-world/src/generation/layer.rs
+index 37b6be0a3..cba406775 100644
+--- a/crates/pumpkin-world/src/generation/layer.rs
++++ b/crates/pumpkin-world/src/generation/layer.rs
+@@ -50,6 +50,12 @@ pub struct ExtraFeature {
+ }
+ 
+ pub trait WorldgenLayer: Send + Sync {
++    /// A climate table that replaces the vanilla overworld biome list: per entry the biome name
++    /// and its `[temperature, humidity, continentalness, erosion, depth, weirdness, offset]`
++    /// ranges. Read once when the generator is built. Empty (the default) keeps the vanilla list.
++    fn climate_biomes(&self) -> Vec<(String, [(f32, f32); 7])> {
++        Vec::new()
++    }
+     /// Reshapes the relief of the overworld (taller peaks, deeper valleys, a higher top slide).
+     /// Read once, when the generator of the world is built: it must be the same for the whole
+     /// life of the world, or chunks generated before and after would not match at the seam.
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk.rs b/crates/pumpkin-world/src/generation/proto_chunk.rs
+index d38013de9..880a8a521 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk.rs
+@@ -1602,7 +1602,8 @@ impl ProtoChunk {
+                 let biome = end.biome(start_biome_x, 0, start_biome_z, multi_noise_sampler);
+                 self.flat_biome_map.fill(biome.id);
+             }
+-            crate::biome::ActiveBiomeSupplier::MultiNoise(multi) => {
++            multi @ (crate::biome::ActiveBiomeSupplier::MultiNoise(_)
++            | crate::biome::ActiveBiomeSupplier::Climate(_)) => {
+                 let min_y = self.bottom_y();
+                 let bottom_section = section_coords::block_to_section(min_y as i32);
+                 let top_section =
+diff --git a/crates/pumpkin-world/src/generation/relief.rs b/crates/pumpkin-world/src/generation/relief.rs
+index 273329db8..89a264b75 100644
+--- a/crates/pumpkin-world/src/generation/relief.rs
++++ b/crates/pumpkin-world/src/generation/relief.rs
+@@ -17,7 +17,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
+ use pumpkin_data::noise_parameter::DoublePerlinNoiseParameters;
+ use pumpkin_data::noise_router::{
+     Axis, BaseMultiNoiseRouter, BaseNoiseFunctionComponent as Component, BaseNoiseRouter,
+-    BaseNoiseRouters, BaseSurfaceEstimator, BaseVeinRouter, GradientData, SplinePoint, SplineRepr,
++    BaseNoiseRouters, BaseSurfaceEstimator, BaseVeinRouter, BinaryData, BinaryOperation,
++    ClampData, GradientData, LinearData, LinearOperation, NoiseData, SplinePoint, SplineRepr,
+ };
+ 
+ /// Continentalness where the reshaping starts (the coast stays vanilla below it).
+@@ -27,6 +28,24 @@ const RAMP_TO: f32 = 0.25;
+ /// Y of the vanilla top slide.
+ const VANILLA_SLIDE: (i32, i32) = (240, 256);
+ 
++/// A landform a layer lays over the whole relief: a large 2D noise, turned into a bump that rises
++/// (or sinks, when `rise` is negative) where the noise passes `threshold` and is flat on top.
++/// Plateaus and basins come from a high `sharpness`, rolling hills from a low one.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Landform {
++    /// Identity of the noise: two landforms with the same seed share one noise.
++    pub seed: u64,
++    /// Distance in blocks of one period of the noise (the size of the landform).
++    pub wavelength: f64,
++    /// Noise level (about -1..1, rarely beyond 0.6) where the bump starts.
++    pub threshold: f32,
++    /// How fast the bump grows past the threshold; the bump reaches its full height after
++    /// `1 / sharpness` of noise level.
++    pub sharpness: f32,
++    /// Height of the bump in blocks at full strength, negative for a basin.
++    pub rise: f32,
++}
++
+ /// How a layer wants the overworld relief changed. [`TerrainShape::VANILLA`] changes nothing.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct TerrainShape {
+@@ -42,6 +61,8 @@ pub struct TerrainShape {
+     /// Moves the slide that forces air at the top of the world, `(from_y, to_y)`. Vanilla is
+     /// `(240, 256)`; peaks above Y 250 need it higher, up to the world limit (320).
+     pub top_slide: Option<(i32, i32)>,
++    /// Landforms added on top of the reshaped relief, in order.
++    pub landforms: &'static [Landform],
+ }
+ 
+ impl TerrainShape {
+@@ -52,6 +73,7 @@ impl TerrainShape {
+         valley_scale: 1.0,
+         jaggedness_scale: 1.0,
+         top_slide: None,
++        landforms: &[],
+     };
+ 
+     /// Whether every part of the shape is the vanilla one.
+@@ -61,18 +83,29 @@ impl TerrainShape {
+             && self.valley_scale == 1.0
+             && self.jaggedness_scale == 1.0
+             && self.top_slide.is_none_or(|slide| slide == VANILLA_SLIDE)
++            && self.landforms.is_empty()
+     }
+ 
+-    fn key(&self) -> [u32; 6] {
++    fn key(&self) -> Vec<u64> {
+         let (from, to) = self.top_slide.unwrap_or(VANILLA_SLIDE);
+-        [
+-            self.land_pivot.to_bits(),
+-            self.peak_scale.to_bits(),
+-            self.valley_scale.to_bits(),
+-            self.jaggedness_scale.to_bits(),
+-            from as u32,
+-            to as u32,
+-        ]
++        let mut key = vec![
++            u64::from(self.land_pivot.to_bits()),
++            u64::from(self.peak_scale.to_bits()),
++            u64::from(self.valley_scale.to_bits()),
++            u64::from(self.jaggedness_scale.to_bits()),
++            from as u64,
++            to as u64,
++        ];
++        for form in self.landforms {
++            key.extend([
++                form.seed,
++                form.wavelength.to_bits(),
++                u64::from(form.threshold.to_bits()),
++                u64::from(form.sharpness.to_bits()),
++                u64::from(form.rise.to_bits()),
++            ]);
++        }
++        key
+     }
+ 
+     /// New offset value and its slope for a vanilla offset leaf `v`.
+@@ -386,6 +419,241 @@ fn copy_component(component: &Component) -> Component {
+     }
+ }
+ 
++/// Index fields of `component` mapped through `m`.
++fn map_component(component: &Component, m: &dyn Fn(usize) -> usize) -> Component {
++    match copy_component(component) {
++        Component::BlendDensity { input_index } => Component::BlendDensity {
++            input_index: m(input_index),
++        },
++        Component::FindTopSurface {
++            density_index,
++            upper_bound_index,
++            data,
++        } => Component::FindTopSurface {
++            density_index: m(density_index),
++            upper_bound_index: m(upper_bound_index),
++            data,
++        },
++        Component::ShiftedNoise {
++            shift_x_index,
++            shift_y_index,
++            shift_z_index,
++            data,
++        } => Component::ShiftedNoise {
++            shift_x_index: m(shift_x_index),
++            shift_y_index: m(shift_y_index),
++            shift_z_index: m(shift_z_index),
++            data,
++        },
++        Component::IntervalSelect {
++            input_index,
++            thresholds,
++            functions_indices,
++        } => Component::IntervalSelect {
++            input_index: m(input_index),
++            thresholds,
++            functions_indices: leak_slice(functions_indices.iter().map(|i| m(*i)).collect()),
++        },
++        Component::Wrapper {
++            input_index,
++            wrapper,
++        } => Component::Wrapper {
++            input_index: m(input_index),
++            wrapper,
++        },
++        Component::Lerp {
++            alpha_index,
++            first_index,
++            second_index,
++        } => Component::Lerp {
++            alpha_index: m(alpha_index),
++            first_index: m(first_index),
++            second_index: m(second_index),
++        },
++        Component::Rounding {
++            input_index,
++            multiple_index,
++            data,
++        } => Component::Rounding {
++            input_index: m(input_index),
++            multiple_index: m(multiple_index),
++            data,
++        },
++        Component::Slice {
++            input_index,
++            axis,
++            coordinate,
++        } => Component::Slice {
++            input_index: m(input_index),
++            axis,
++            coordinate,
++        },
++        Component::Binary {
++            argument1_index,
++            argument2_index,
++            data,
++        } => Component::Binary {
++            argument1_index: m(argument1_index),
++            argument2_index: m(argument2_index),
++            data,
++        },
++        Component::Linear { input_index, data } => Component::Linear {
++            input_index: m(input_index),
++            data,
++        },
++        Component::Unary { input_index, data } => Component::Unary {
++            input_index: m(input_index),
++            data,
++        },
++        Component::Clamp { input_index, data } => Component::Clamp {
++            input_index: m(input_index),
++            data,
++        },
++        Component::RangeChoice {
++            input_index,
++            when_in_range_index,
++            when_out_range_index,
++            data,
++        } => Component::RangeChoice {
++            input_index: m(input_index),
++            when_in_range_index: m(when_in_range_index),
++            when_out_range_index: m(when_out_range_index),
++            data,
++        },
++        Component::Spline { spline } => Component::Spline {
++            spline: map_spline(spline, m),
++        },
++        other => other,
++    }
++}
++
++fn map_spline(spline: &SplineRepr, m: &dyn Fn(usize) -> usize) -> &'static SplineRepr {
++    match spline {
++        SplineRepr::Fixed { value } => leak(SplineRepr::Fixed { value: *value }),
++        SplineRepr::Standard {
++            location_function_index,
++            points,
++        } => leak(SplineRepr::Standard {
++            location_function_index: m(*location_function_index),
++            points: leak_slice(
++                points
++                    .iter()
++                    .map(|point| SplinePoint {
++                        location: point.location,
++                        value: map_spline(point.value, m),
++                        derivative: point.derivative,
++                    })
++                    .collect(),
++            ),
++        }),
++    }
++}
++
++/// The components of one landform bump, in offset units (1.0 = 128 blocks), ending with the
++/// `Add` of the bump to the component at `base`. `first` is the index the first one takes.
++fn landform_block(form: &Landform, base: usize, first: usize, index: usize) -> Vec<Component> {
++    let lo = form.seed;
++    let hi = form.seed.rotate_left(32) ^ 0x9E37_79B9_7F4A_7C15;
++    // The first octave sets the wavelength: octave -n has a period of 2^n blocks.
++    let first_octave = -(form.wavelength.log2().round() as i32);
++    let amplitudes: &'static [f64] = leak_slice(vec![1.0, 0.5]);
++    let noise = DoublePerlinNoiseParameters::new(
++        10_000 + index,
++        first_octave,
++        amplitudes,
++        lo,
++        hi,
++        (form.seed & 0x7FFF_FFFF) as i32,
++    );
++    let linear = |operation, argument| LinearData {
++        operation,
++        argument,
++    };
++    vec![
++        Component::Noise {
++            data: leak(NoiseData {
++                noise_id: noise,
++                xz_scale: 1.0,
++                y_scale: 0.0,
++            }),
++        },
++        Component::Linear {
++            input_index: first,
++            data: leak(linear(LinearOperation::Mul, form.sharpness)),
++        },
++        Component::Linear {
++            input_index: first + 1,
++            data: leak(linear(
++                LinearOperation::Add,
++                -form.threshold * form.sharpness,
++            )),
++        },
++        Component::Clamp {
++            input_index: first + 2,
++            data: leak(ClampData {
++                min_value: 0.0,
++                max_value: 1.0,
++            }),
++        },
++        Component::Linear {
++            input_index: first + 3,
++            data: leak(linear(LinearOperation::Mul, form.rise / 128.0)),
++        },
++        Component::Binary {
++            argument1_index: base,
++            argument2_index: first + 4,
++            data: leak(BinaryData {
++                operation: BinaryOperation::Add,
++            }),
++        },
++    ]
++}
++
++/// Inserts the landform bumps before the offset `Lerp` at `lerp`. Returns the new stack and the
++/// map from an old index to its new one, which the router's own indices need too.
++fn add_landforms(
++    stack: Vec<Component>,
++    lerp: usize,
++    forms: &[Landform],
++) -> (Vec<Component>, usize) {
++    let Component::Lerp { second_index, .. } = &stack[lerp] else {
++        return (stack, 0);
++    };
++    let mut base = *second_index;
++    let mut block: Vec<Component> = Vec::new();
++    for (i, form) in forms.iter().enumerate() {
++        let first = lerp + block.len();
++        block.extend(landform_block(form, base, first, i));
++        base = first + 5;
++    }
++    let added = block.len();
++    let m = |i: usize| if i >= lerp { i + added } else { i };
++    let mut out: Vec<Component> = Vec::with_capacity(stack.len() + added);
++    for (i, component) in stack.iter().enumerate() {
++        if i == lerp {
++            out.extend(block.drain(..));
++        }
++        if i == lerp {
++            let Component::Lerp {
++                alpha_index,
++                first_index,
++                ..
++            } = component
++            else {
++                unreachable!()
++            };
++            out.push(Component::Lerp {
++                alpha_index: m(*alpha_index),
++                first_index: m(*first_index),
++                second_index: base,
++            });
++        } else {
++            out.push(map_component(component, &m));
++        }
++    }
++    (out, added)
++}
++
+ /// Copy of `stack` with the relief reshaped, or `None` when its structure is not the one
+ /// expected (the caller keeps the vanilla stack then). `jaggedness` is false for the stacks that
+ /// have none (the surface estimator and the multi-noise stack).
+@@ -393,7 +661,7 @@ fn shape_stack(
+     stack: &[Component],
+     shape: &TerrainShape,
+     expect_jaggedness: bool,
+-) -> Option<&'static [Component]> {
++) -> Option<Shaped> {
+     let splines = find_splines(stack);
+     let count = |role| splines.iter().filter(|(r, _)| *r == role).count();
+     if count(Role::Offset) != 1 || count(Role::Jaggedness) != usize::from(expect_jaggedness) {
+@@ -436,10 +704,43 @@ fn shape_stack(
+             }
+         }
+     }
+-    Some(leak_slice(out))
++    let (mut lerp, mut added) = (0, 0);
++    if !shape.landforms.is_empty() {
++        lerp = stack
++            .iter()
++            .position(|c| {
++                matches!(c, Component::Lerp { first_index, .. }
++                    if matches!(stack.get(*first_index), Some(Component::BlendOffset)))
++            })?;
++        let (grown, count) = add_landforms(out, lerp, shape.landforms);
++        out = grown;
++        added = count;
++    }
++    Some(Shaped {
++        stack: leak_slice(out),
++        lerp,
++        added,
++    })
++}
++
++/// A reshaped stack and where it grew: indices from `lerp` on moved up by `added`.
++struct Shaped {
++    stack: &'static [Component],
++    lerp: usize,
++    added: usize,
++}
++
++impl Shaped {
++    fn at(&self, index: usize) -> usize {
++        if self.added > 0 && index >= self.lerp {
++            index + self.added
++        } else {
++            index
++        }
++    }
+ }
+ 
+-type Cache = HashMap<(usize, [u32; 6]), &'static BaseNoiseRouters>;
++type Cache = HashMap<(usize, Vec<u64>), &'static BaseNoiseRouters>;
+ 
+ static SHAPED: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+ 
+@@ -468,34 +769,34 @@ fn build(
+     base: &'static BaseNoiseRouters,
+     shape: &TerrainShape,
+ ) -> Option<&'static BaseNoiseRouters> {
+-    let noise = shape_stack(base.noise.full_component_stack, shape, true)?;
++    let n = shape_stack(base.noise.full_component_stack, shape, true)?;
+     let surface = shape_stack(base.surface_estimator.full_component_stack, shape, false)?;
+-    let multi = shape_stack(base.multi_noise.full_component_stack, shape, false)?;
++    let mu = shape_stack(base.multi_noise.full_component_stack, shape, false)?;
+     Some(leak(BaseNoiseRouters {
+         noise: BaseNoiseRouter {
+-            full_component_stack: noise,
+-            barrier_noise: base.noise.barrier_noise,
+-            fluid_level_floodedness_noise: base.noise.fluid_level_floodedness_noise,
+-            fluid_level_spread_noise: base.noise.fluid_level_spread_noise,
+-            lava_noise: base.noise.lava_noise,
+-            erosion: base.noise.erosion,
+-            depth: base.noise.depth,
+-            final_density: base.noise.final_density,
+-            vein_toggle: base.noise.vein_toggle,
+-            vein_ridged: base.noise.vein_ridged,
+-            vein_gap: base.noise.vein_gap,
++            full_component_stack: n.stack,
++            barrier_noise: n.at(base.noise.barrier_noise),
++            fluid_level_floodedness_noise: n.at(base.noise.fluid_level_floodedness_noise),
++            fluid_level_spread_noise: n.at(base.noise.fluid_level_spread_noise),
++            lava_noise: n.at(base.noise.lava_noise),
++            erosion: n.at(base.noise.erosion),
++            depth: n.at(base.noise.depth),
++            final_density: n.at(base.noise.final_density),
++            vein_toggle: n.at(base.noise.vein_toggle),
++            vein_ridged: n.at(base.noise.vein_ridged),
++            vein_gap: n.at(base.noise.vein_gap),
+         },
+         surface_estimator: BaseSurfaceEstimator {
+-            full_component_stack: surface,
++            full_component_stack: surface.stack,
+         },
+         multi_noise: BaseMultiNoiseRouter {
+-            full_component_stack: multi,
+-            temperature: base.multi_noise.temperature,
+-            vegetation: base.multi_noise.vegetation,
+-            continents: base.multi_noise.continents,
+-            erosion: base.multi_noise.erosion,
+-            depth: base.multi_noise.depth,
+-            ridges: base.multi_noise.ridges,
++            full_component_stack: mu.stack,
++            temperature: mu.at(base.multi_noise.temperature),
++            vegetation: mu.at(base.multi_noise.vegetation),
++            continents: mu.at(base.multi_noise.continents),
++            erosion: mu.at(base.multi_noise.erosion),
++            depth: mu.at(base.multi_noise.depth),
++            ridges: mu.at(base.multi_noise.ridges),
+         },
+         vein: BaseVeinRouter {
+             full_component_stack: base.vein.full_component_stack,
+@@ -618,6 +919,7 @@ mod tests {
+         valley_scale: 1.4,
+         jaggedness_scale: 1.25,
+         top_slide: Some((304, 320)),
++        landforms: &[],
+     };
+ 
+     #[test]

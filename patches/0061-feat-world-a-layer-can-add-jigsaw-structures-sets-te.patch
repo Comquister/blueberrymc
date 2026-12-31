@@ -1,0 +1,1200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:31:23 -0300
+Subject: [PATCH 061/142] feat(world): a layer can add jigsaw structures (sets,
+ terrain adaptation, spawn overrides, /locate); plugin pools, processors and
+ block tags from JSON
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../src/command/commands/locate.rs            |  56 ++++
+ .../src/world/spawner/natural_spawner.rs      |   7 +-
+ crates/pumpkin-world/src/chunk/mod.rs         |  38 +++
+ .../src/chunk_system/chunk_state.rs           |   6 +
+ crates/pumpkin-world/src/generation/layer.rs  |  13 +
+ .../src/generation/proto_chunk.rs             | 124 +++++--
+ .../proto_chunk_test/structure_starts.rs      |   3 +-
+ .../src/generation/structure/extra.rs         | 315 +++++++++++++++++-
+ .../src/generation/structure/placement.rs     |  24 +-
+ .../generation/structure/structures/jigsaw.rs |  38 ++-
+ .../structure/structures/jigsaw_placement.rs  |  14 +-
+ .../structure/template/processor.rs           |  44 ++-
+ crates/pumpkin-world/src/level.rs             |  15 +-
+ .../pumpkin-codegen/src/configured_feature.rs |   4 +-
+ 14 files changed, 637 insertions(+), 64 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/command/commands/locate.rs b/crates/pumpkin-core/src/command/commands/locate.rs
+index 51ce7c0d7..a1f34b6d0 100644
+--- a/crates/pumpkin-core/src/command/commands/locate.rs
++++ b/crates/pumpkin-core/src/command/commands/locate.rs
+@@ -9,10 +9,12 @@ use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry
+ use pumpkin_util::text::click::ClickEvent;
+ use pumpkin_util::text::hover::HoverEvent;
+ use pumpkin_util::text::{TextComponent, color::NamedColor};
++use pumpkin_world::generation::generator::WorldGenerator;
+ use pumpkin_world::generation::generator::biome_finder::find_closest_biome_3d;
+ use pumpkin_world::generation::generator::structure_finder::{
+     StructureSearch, find_nearest_structure, find_nearest_structure_start, structure_set_containing,
+ };
++use pumpkin_world::generation::structure::extra::locate_extra_structure;
+ use rustc_hash::FxHashSet;
+ 
+ use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
+@@ -23,6 +25,7 @@ use crate::command::argument_types::resource_or_tag::{
+ };
+ use crate::command::context::command_context::CommandContext;
+ use crate::command::errors::error_types::{CommandErrorType, LiteralCommandErrorType};
++use crate::command::errors::command_syntax_error::CommandSyntaxError;
+ use crate::command::node::dispatcher::CommandDispatcher;
+ use crate::command::node::{CommandExecutor, CommandExecutorResult};
+ 
+@@ -38,6 +41,10 @@ const ARG_POI: &str = "poi";
+ /// `findNearestMapStructure` call in `LocateCommand`.
+ const STRUCTURE_SEARCH_RADIUS: i32 = 100;
+ 
++/// The search radius, in cells of the placement grid, for a structure of the world's layer. Smaller
++/// than vanilla's because a set can hold dozens of structures, and every cell builds one.
++const LAYER_STRUCTURE_SEARCH_RADIUS: i32 = 24;
++
+ /// Biome search parameters from vanilla's `LocateCommand`: a 6400 block
+ /// radius probed every 32 blocks horizontally and every 64 blocks vertically.
+ const BIOME_SEARCH_RADIUS: i32 = 6400;
+@@ -185,12 +192,61 @@ fn send_success(
+     );
+ }
+ 
++/// Looks for a structure added by the layer of the world (a plugin's). `None` if the layer has no
++/// structure with this id.
++fn locate_layer_structure(
++    context: &CommandContext<'_>,
++    searched: &ResourceOrTag,
++    id: &str,
++) -> Result<Option<i32>, CommandSyntaxError> {
++    let world_gen = context.source.world().level.world_gen.load_full();
++    let WorldGenerator::Noise(generator) = &*world_gen else {
++        return Ok(None);
++    };
++    let known = generator
++        .layer
++        .as_deref()
++        .is_some_and(|layer| layer.extra_structures().iter().any(|s| s.jigsaw.id == id));
++    if !known {
++        return Ok(None);
++    }
++    let origin = BlockPos::floored_v(context.source.position);
++    let target = locate_extra_structure(
++        generator,
++        id,
++        origin.0.x,
++        origin.0.z,
++        LAYER_STRUCTURE_SEARCH_RADIUS,
++    )
++    .ok_or_else(|| {
++        STRUCTURE_NOT_FOUND_ERROR_TYPE
++            .create_without_context(TextComponent::text(searched.printable()))
++    })?;
++    let distance = horizontal_distance(&origin, &target);
++    send_success(
++        context,
++        translation::java::COMMANDS_LOCATE_STRUCTURE_SUCCESS,
++        translation::bedrock::COMMANDS_LOCATE_STRUCTURE_SUCCESS,
++        searched.printable(),
++        &target,
++        false,
++        distance,
++    );
++    Ok(Some(distance))
++}
++
+ struct LocateStructureExecutor;
+ 
+ impl CommandExecutor for LocateStructureExecutor {
+     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
+         let searched = context.get_argument::<ResourceOrTag>(ARG_STRUCTURE)?;
+ 
++        if let ResourceOrTag::Resource(id) = searched
++            && let Some(distance) = locate_layer_structure(context, searched, &id.to_string())?
++        {
++            return Ok(distance);
++        }
++
+         let Some(wanted) = wanted_structures(searched) else {
+             return Err(STRUCTURE_INVALID_ERROR_TYPE
+                 .create_without_context(TextComponent::text(searched.printable())));
+diff --git a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+index 96032946c..a6ba4505b 100644
+--- a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
++++ b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+@@ -1099,7 +1099,7 @@ fn structure_spawn_override_at(
+     }
+ 
+     for entry in bounds {
+-        let Some(override_entry) = Structure::get(&entry.structure)
++        let Some(override_entry) = entry
+             .spawn_overrides
+             .iter()
+             .find(|o| o.category == category)
+@@ -1683,12 +1683,13 @@ mod tests {
+ 
+     #[test]
+     fn structure_spawn_overrides_match_piece_and_full_bounds() {
+-        use pumpkin_data::structures::StructureKeys;
++        use pumpkin_data::structures::{Structure, StructureKeys};
+         use pumpkin_util::math::block_box::BlockBox;
+         use pumpkin_world::chunk::ChunkStructureBounds;
+ 
+         let fortress = [ChunkStructureBounds {
+             structure: StructureKeys::Fortress,
++            spawn_overrides: Structure::get(&StructureKeys::Fortress).spawn_overrides,
+             bounding_box: BlockBox::new(0, 40, 0, 31, 80, 31),
+             pieces: Box::new([BlockBox::new(4, 50, 4, 12, 60, 12)]),
+         }];
+@@ -1737,6 +1738,7 @@ mod tests {
+         // Ancient City full bounds suppresses monster spawning with an empty slice (not None).
+         let ancient_city = [ChunkStructureBounds {
+             structure: StructureKeys::AncientCity,
++            spawn_overrides: Structure::get(&StructureKeys::AncientCity).spawn_overrides,
+             bounding_box: BlockBox::new(0, -50, 0, 15, -20, 15),
+             pieces: Box::new([]),
+         }];
+@@ -1751,6 +1753,7 @@ mod tests {
+         // Swamp hut piece overrides both monster (witch) and creature (cat).
+         let swamp_hut = [ChunkStructureBounds {
+             structure: StructureKeys::SwampHut,
++            spawn_overrides: Structure::get(&StructureKeys::SwampHut).spawn_overrides,
+             bounding_box: BlockBox::new(0, 60, 0, 10, 70, 10),
+             pieces: Box::new([BlockBox::new(2, 62, 2, 8, 68, 8)]),
+         }];
+diff --git a/crates/pumpkin-world/src/chunk/mod.rs b/crates/pumpkin-world/src/chunk/mod.rs
+index a50f47364..ad66a8ce2 100644
+--- a/crates/pumpkin-world/src/chunk/mod.rs
++++ b/crates/pumpkin-world/src/chunk/mod.rs
+@@ -83,7 +83,10 @@ pub enum CompressionError {
+ /// Cached structure and piece bounding boxes for every structure intersecting a chunk.
+ #[derive(Clone, Debug)]
+ pub struct ChunkStructureBounds {
++    /// For a structure added by the world's layer, the vanilla one it most resembles.
+     pub structure: pumpkin_data::structures::StructureKeys,
++    /// The natural spawns the structure puts in place of the biome's.
++    pub spawn_overrides: &'static [pumpkin_data::structures::SpawnOverride],
+     pub bounding_box: pumpkin_util::math::block_box::BlockBox,
+     pub pieces: Box<[pumpkin_util::math::block_box::BlockBox]>,
+ }
+@@ -138,6 +141,41 @@ impl ChunkStructureBounds {
+                 .collect();
+             result.push(Self {
+                 structure,
++                spawn_overrides: pumpkin_data::structures::Structure::get(&structure)
++                    .spawn_overrides,
++                bounding_box,
++                pieces,
++            });
++        }
++        result.into_boxed_slice()
++    }
++
++    /// Adds the bounds of the layer structures that reach into the chunk.
++    #[must_use]
++    pub fn with_extra_structures(
++        bounds: Box<[Self]>,
++        chunk_x: i32,
++        chunk_z: i32,
++        found: &[crate::generation::structure::extra::ExtraStructureRef],
++    ) -> Box<[Self]> {
++        let start_x = crate::generation::positions::chunk_pos::start_block_x(chunk_x);
++        let start_z = crate::generation::positions::chunk_pos::start_block_z(chunk_z);
++        let mut result = bounds.into_vec();
++        for extra in found {
++            let mut guard = extra
++                .collector
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            let bounding_box = guard.get_bounding_box();
++            let pieces = guard
++                .pieces
++                .iter()
++                .map(|p| p.bounding_box())
++                .filter(|b| b.intersects_raw_xz(start_x, start_z, start_x + 15, start_z + 15))
++                .collect();
++            result.push(Self {
++                structure: extra.resembles,
++                spawn_overrides: extra.spawn_overrides,
+                 bounding_box,
+                 pieces,
+             });
+diff --git a/crates/pumpkin-world/src/chunk_system/chunk_state.rs b/crates/pumpkin-world/src/chunk_system/chunk_state.rs
+index a485ca401..d6040ea49 100644
+--- a/crates/pumpkin-world/src/chunk_system/chunk_state.rs
++++ b/crates/pumpkin-world/src/chunk_system/chunk_state.rs
+@@ -365,6 +365,12 @@ impl Chunk {
+                             .map(|(k, col)| (*k, col.as_ref())),
+                     ),
+             );
++            let bounds = crate::chunk::ChunkStructureBounds::with_extra_structures(
++                bounds,
++                proto_chunk.x,
++                proto_chunk.z,
++                &proto_chunk.extra_structures,
++            );
+             arc_swap::ArcSwapOption::from(Some(Arc::new(crate::chunk::StructureSpawnBounds {
+                 source: None,
+                 bounds,
+diff --git a/crates/pumpkin-world/src/generation/layer.rs b/crates/pumpkin-world/src/generation/layer.rs
+index e06a03580..2f21f673f 100644
+--- a/crates/pumpkin-world/src/generation/layer.rs
++++ b/crates/pumpkin-world/src/generation/layer.rs
+@@ -13,6 +13,7 @@ use pumpkin_data::{
+ };
+ 
+ use super::proto_chunk::ProtoChunk;
++use super::structure::extra::{ExtraStructure, ExtraStructureSet};
+ pub use super::feature::placed_features::PlacedFeatureWrapper;
+ pub use super::relief::TerrainShape;
+ 
+@@ -152,6 +153,18 @@ pub trait WorldgenLayer: Send + Sync {
+     fn replaces_vanilla_features(&self, _biome: u8, _step: usize) -> bool {
+         false
+     }
++
++    /// Jigsaw structures generated in addition to the vanilla ones. Read for every chunk: return a
++    /// slice built once, in an order that never changes for a given world.
++    fn extra_structures(&self) -> &[ExtraStructure] {
++        &[]
++    }
++
++    /// Where the [`extra_structures`](Self::extra_structures) are tried. Only random spread
++    /// placements are supported.
++    fn extra_structure_sets(&self) -> &[ExtraStructureSet] {
++        &[]
++    }
+ }
+ 
+ /// A layer that changes nothing. Used to prove the hook costs nothing and alters nothing.
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk.rs b/crates/pumpkin-world/src/generation/proto_chunk.rs
+index 880a8a521..adeb028cd 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk.rs
+@@ -213,6 +213,40 @@ impl FluidLevelSamplerImpl for StandardChunkFluidLevelSampler {
+ const DIMENSION_MIN_Y: i32 = -2032;
+ const WAY_BELOW_MIN_Y: i32 = DIMENSION_MIN_Y << 4;
+ 
++/// Draws every entry without replacement, by weight, the way vanilla picks a structure of a set.
++pub(crate) fn weighted_order<T: Clone>(
++    entries: &[T],
++    weight: impl Fn(&T) -> u32,
++    seed: u64,
++    chunk_x: i32,
++    chunk_z: i32,
++) -> Vec<T> {
++    let mut candidates = entries.to_vec();
++    let large_feature_seed = get_large_feature_seed(seed, chunk_x, chunk_z);
++    let mut random = LegacyRand::from_seed(large_feature_seed);
++    let mut total_weight: u32 = candidates.iter().map(&weight).sum();
++    let mut ordered = Vec::with_capacity(candidates.len());
++
++    while !candidates.is_empty() {
++        let mut roll = random.next_bounded_i32(total_weight as i32);
++        let mut selected_idx = 0;
++
++        for (index, entry) in candidates.iter().enumerate() {
++            roll -= weight(entry) as i32;
++            if roll < 0 {
++                selected_idx = index;
++                break;
++            }
++        }
++
++        let selected = candidates.remove(selected_idx);
++        total_weight -= weight(&selected);
++        ordered.push(selected);
++    }
++
++    ordered
++}
++
+ pub struct ProtoChunk {
+     pub x: i32,
+     pub z: i32,
+@@ -233,6 +267,8 @@ pub struct ProtoChunk {
+     pub flat_motion_blocking_no_leaves_height_map: [i16; CHUNK_AREA],
+     pub(crate) structure_starts: FxHashMap<StructureKeys, StructureInstance>,
+     pub(crate) structure_references: Vec<(StructureKeys, Arc<Mutex<StructurePiecesCollector>>)>,
++    /// The world layer's own structures that reach into this chunk.
++    pub(crate) extra_structures: Vec<crate::generation::structure::extra::ExtraStructureRef>,
+ 
+     height: u16,
+     bottom_y: i8,
+@@ -569,6 +605,7 @@ impl ProtoChunk {
+             flat_motion_blocking_no_leaves_height_map: default_heightmap,
+             structure_starts: FxHashMap::default(),
+             structure_references: Vec::new(),
++            extra_structures: Vec::new(),
+             height,
+             bottom_y,
+             generation_height,
+@@ -1394,7 +1431,9 @@ impl ProtoChunk {
+         let chunk_start_z = self.start_block_z();
+         let mut seen_collectors: Vec<&Arc<Mutex<StructurePiecesCollector>>> = Vec::new();
+ 
+-        for (key, collector) in self
++        let adaptation_of =
++            |key: &StructureKeys| pumpkin_data::structures::Structure::get(key).terrain_adaptation;
++        for (terrain_adaptation, collector) in self
+             .structure_starts
+             .iter()
+             .map(|(k, inst)| {
+@@ -1402,9 +1441,18 @@ impl ProtoChunk {
+                     StructureInstance::Start(pos) => &pos.collector,
+                     StructureInstance::Reference(collector) => collector,
+                 };
+-                (k, col)
++                (adaptation_of(k), col)
+             })
+-            .chain(self.structure_references.iter().map(|(k, col)| (k, col)))
++            .chain(
++                self.structure_references
++                    .iter()
++                    .map(|(k, col)| (adaptation_of(k), col)),
++            )
++            .chain(
++                self.extra_structures
++                    .iter()
++                    .map(|extra| (extra.terrain_adaptation, &extra.collector)),
++            )
+         {
+             if seen_collectors
+                 .iter()
+@@ -1413,8 +1461,6 @@ impl ProtoChunk {
+                 continue;
+             }
+             seen_collectors.push(collector);
+-            let structure = pumpkin_data::structures::Structure::get(key);
+-            let terrain_adaptation = structure.terrain_adaptation;
+ 
+             // Vanilla strictly skips filtering Beardifier parts if adaptation is None early-on
+             if terrain_adaptation == pumpkin_data::structures::TerrainAdaptation::None {
+@@ -2026,6 +2072,13 @@ impl ProtoChunk {
+                 population_seed,
+                 random_config.seed as i64,
+             );
++            Self::generate_extra_structure_step(
++                cache,
++                block_registry,
++                step,
++                population_seed,
++                random_config.seed as i64,
++            );
+ 
+             let vanilla_biomes: Vec<u8> = match layer {
+                 Some(layer) => possible_biomes
+@@ -2090,6 +2143,34 @@ impl ProtoChunk {
+         cache.get_center_chunk_mut().stage = StagedChunkEnum::Features;
+     }
+ 
++    /// Places the pieces of the layer's structures of this `step` that fall in the center chunk.
++    fn generate_extra_structure_step<T: GenerationCache>(
++        cache: &mut T,
++        block_registry: &dyn WorldPortalExt,
++        step: usize,
++        population_seed: u64,
++        world_seed: i64,
++    ) {
++        let chunk = cache.get_center_chunk_mut();
++        let tasks: Vec<_> = chunk
++            .extra_structures
++            .iter()
++            .filter(|extra| extra.step == step)
++            .cloned()
++            .collect();
++        for extra in tasks {
++            // Far from the indices of the vanilla structures and of the layer's features.
++            let decorator_seed =
++                get_decorator_seed(population_seed, 2_000_000 + extra.index as u64, step as u64);
++            let mut random = RandomGenerator::Worldgen(WorldgenRandom::from_seed(decorator_seed));
++            extra
++                .collector
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .generate_in_chunk(chunk, block_registry, &mut random, world_seed);
++        }
++    }
++
+     fn generate_structure_step<T: GenerationCache>(
+         cache: &mut T,
+         block_registry: &dyn WorldPortalExt,
+@@ -2221,30 +2302,7 @@ impl ProtoChunk {
+         chunk_x: i32,
+         chunk_z: i32,
+     ) -> Vec<WeightedEntry> {
+-        let mut candidates = entries.to_vec();
+-        let large_feature_seed = get_large_feature_seed(seed, chunk_x, chunk_z);
+-        let mut random = LegacyRand::from_seed(large_feature_seed);
+-        let mut total_weight: u32 = candidates.iter().map(|entry| entry.weight).sum();
+-        let mut ordered = Vec::with_capacity(candidates.len());
+-
+-        while !candidates.is_empty() {
+-            let mut roll = random.next_bounded_i32(total_weight as i32);
+-            let mut selected_idx = 0;
+-
+-            for (index, entry) in candidates.iter().enumerate() {
+-                roll -= entry.weight as i32;
+-                if roll < 0 {
+-                    selected_idx = index;
+-                    break;
+-                }
+-            }
+-
+-            let selected = candidates.remove(selected_idx);
+-            total_weight -= selected.weight;
+-            ordered.push(selected);
+-        }
+-
+-        ordered
++        weighted_order(entries, |entry| entry.weight, seed, chunk_x, chunk_z)
+     }
+ 
+     /// Creates the structure starts owned by this chunk.
+@@ -2543,6 +2601,7 @@ impl ProtoChunk {
+         // height = Math.min(heightAccessor.getHeight(), generator.getGenDepth())
+         let chunk_min_y = (self.generation_bottom_y() as i32).max(self.bottom_y() as i32);
+         let chunk_height = self.generation_height().min(self.height());
++        let generator = ctx.generator;
+         let references = Self::structure_references_in_chunk(
+             ctx,
+             self.x,
+@@ -2558,6 +2617,13 @@ impl ProtoChunk {
+                 .or_insert_with(|| StructureInstance::Reference(pos.clone()));
+             self.structure_references.push((key, pos));
+         }
++        self.extra_structures = crate::generation::structure::extra::extra_structures_in_chunk(
++            generator,
++            self.x,
++            self.z,
++            chunk_min_y,
++            chunk_height,
++        );
+ 
+         self.stage = StagedChunkEnum::StructureReferences;
+     }
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk_test/structure_starts.rs b/crates/pumpkin-world/src/generation/proto_chunk_test/structure_starts.rs
+index 01038985e..0952f7022 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk_test/structure_starts.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk_test/structure_starts.rs
+@@ -274,7 +274,8 @@ fn verify_dimension_structure_starts(seed: u64, dim: Dimension, dump: &Dimension
+                                         crate::generation::structure::structures::jigsaw::PoolElementKind::Single { legacy: false, .. } => "minecraft:single_pool_element",
+                                         crate::generation::structure::structures::jigsaw::PoolElementKind::Empty => "minecraft:empty_pool_element",
+                                         crate::generation::structure::structures::jigsaw::PoolElementKind::List(_) => "minecraft:list_pool_element",
+-                                        crate::generation::structure::structures::jigsaw::PoolElementKind::Feature(_) => "minecraft:feature_pool_element",
++                                        crate::generation::structure::structures::jigsaw::PoolElementKind::Feature(_)
++                                        | crate::generation::structure::structures::jigsaw::PoolElementKind::DynamicFeature(_) => "minecraft:feature_pool_element",
+                                     };
+                                     assert_eq!(
+                                         act_type,
+diff --git a/crates/pumpkin-world/src/generation/structure/extra.rs b/crates/pumpkin-world/src/generation/structure/extra.rs
+index 3ecf9392a..0e876cccd 100644
+--- a/crates/pumpkin-world/src/generation/structure/extra.rs
++++ b/crates/pumpkin-world/src/generation/structure/extra.rs
+@@ -4,21 +4,34 @@
+ //! static vanilla `StructureKeys` / `StructureSet::ALL` registries while reusing Pumpkin's
+ //! full jigsaw placement, beardifier, and template placement pipeline.
+ 
+-use std::sync::{Arc, LazyLock};
++use std::sync::{Arc, LazyLock, Mutex};
+ 
+ use dashmap::DashMap;
+-use pumpkin_data::structures::{HeightProvider, StructurePlacement, TerrainAdaptation};
++use pumpkin_data::structures::{
++    GenerationStep, HeightProvider, SpawnOverride, StructureKeys, StructurePlacement,
++    StructurePlacementType, TerrainAdaptation,
++};
++use pumpkin_util::HeightMap;
+ use pumpkin_util::math::position::BlockPos;
+ use pumpkin_util::random::{RandomDeriverImpl, RandomImpl};
+ 
+ use crate::biome::BiomeSupplier;
+ use crate::generation::biome_coords;
+ use crate::generation::feature::placed_features::PlacedFeature;
++use crate::generation::generator::VanillaGenerator;
+ use crate::generation::noise::router::multi_noise_sampler::MultiNoiseSampler;
++use crate::generation::positions::chunk_pos;
++use crate::generation::proto_chunk::weighted_order;
++use crate::generation::structure::height_sampler::NoiseHeightSampler;
++use crate::generation::structure::placement::{
++    StartKey, get_structure_chunk_in_region, should_generate_structure,
++};
+ use crate::generation::structure::structures::jigsaw_placement::{
+     DimensionPadding, JigsawPlacement, LiquidSettings, MaxDistance, PoolAliasLookup,
+ };
+-use crate::generation::structure::structures::{StructureGeneratorContext, StructurePosition};
++use crate::generation::structure::structures::{
++    StructureGeneratorContext, StructurePiecesCollector, StructurePosition, create_chunk_random,
++};
+ 
+ /// Registry of extra placed features referenced by `feature_pool_element`s inside jigsaw
+ /// template pools (e.g. `arboria:lake/*` and `arboria:village_trees/*`).
+@@ -108,6 +121,55 @@ impl ExtraJigsawStructure {
+     }
+ }
+ 
++/// A structure a [`WorldgenLayer`](crate::generation::layer::WorldgenLayer) adds to its world.
++pub struct ExtraStructure {
++    pub jigsaw: ExtraJigsawStructure,
++    /// With `project_start_to_heightmap`, start from the sea bed instead of the water surface.
++    pub on_ocean_floor: bool,
++    /// Natural spawns inside the structure, in place of the biome's.
++    pub spawn_overrides: &'static [SpawnOverride],
++}
++
++impl From<ExtraJigsawStructure> for ExtraStructure {
++    fn from(jigsaw: ExtraJigsawStructure) -> Self {
++        Self {
++            jigsaw,
++            on_ocean_floor: false,
++            spawn_overrides: &[],
++        }
++    }
++}
++
++impl ExtraStructure {
++    /// A vanilla structure of the same kind: buried, on levelled ground, or just placed on it.
++    fn resembles(&self) -> StructureKeys {
++        let jigsaw = &self.jigsaw;
++        if jigsaw.step == GenerationStep::UndergroundStructures as usize
++            && !jigsaw.project_start_to_heightmap
++        {
++            StructureKeys::Mineshaft
++        } else if matches!(
++            jigsaw.terrain_adaptation,
++            TerrainAdaptation::BeardThin | TerrainAdaptation::BeardBox
++        ) {
++            StructureKeys::PillagerOutpost
++        } else {
++            StructureKeys::Igloo
++        }
++    }
++
++    /// The bounding box that reaches a chunk: the pieces, plus the 12 blocks around them whose
++    /// terrain the structure adapts.
++    fn reach(&self, start: &StructurePosition) -> pumpkin_util::math::block_box::BlockBox {
++        let bounds = start.get_bounding_box();
++        if self.jigsaw.terrain_adaptation == TerrainAdaptation::None {
++            bounds
++        } else {
++            bounds.expand(12, 12, 12)
++        }
++    }
++}
++
+ /// A weighted reference to an [`ExtraJigsawStructure`] inside an [`ExtraStructureSet`].
+ #[derive(Clone, Copy, Debug)]
+ pub struct ExtraStructureEntry {
+@@ -127,11 +189,12 @@ pub struct ExtraStructureSet {
+ /// Generates a [`StructurePosition`] for an [`ExtraJigsawStructure`] at `(context.chunk_x, context.chunk_z)`.
+ #[must_use]
+ pub fn generate_extra_jigsaw_position(
+-    structure: &ExtraJigsawStructure,
++    extra: &ExtraStructure,
+     mut context: StructureGeneratorContext<'_>,
+     biome_supplier: &dyn BiomeSupplier,
+     multi_noise_sampler: &mut MultiNoiseSampler,
+ ) -> Option<StructurePosition> {
++    let structure = &extra.jigsaw;
+     let start_y = structure
+         .start_height
+         .get(&mut context.random, context.min_y as i8, context.height);
+@@ -154,7 +217,13 @@ pub fn generate_extra_jigsaw_position(
+         structure.size,
+         start_pos,
+         structure.use_expansion_hack,
+-        structure.project_start_to_heightmap,
++        structure
++            .project_start_to_heightmap
++            .then_some(if extra.on_ocean_floor {
++                HeightMap::OceanFloorWg
++            } else {
++                HeightMap::WorldSurfaceWg
++            }),
+         &MaxDistance::new(structure.max_distance_from_center),
+         structure.dimension_padding,
+         structure.liquid_settings,
+@@ -168,3 +237,239 @@ pub fn generate_extra_jigsaw_position(
+         },
+     )
+ }
++
++/// A layer structure that reaches into a chunk, with what the later stages need of it.
++#[derive(Clone)]
++pub struct ExtraStructureRef {
++    /// Index into the layer's `extra_structures()`.
++    pub index: usize,
++    pub step: usize,
++    pub terrain_adaptation: TerrainAdaptation,
++    pub spawn_overrides: &'static [SpawnOverride],
++    /// The vanilla structure it stands in for where code asks what kind of structure is here.
++    pub resembles: StructureKeys,
++    pub collector: Arc<Mutex<StructurePiecesCollector>>,
++}
++
++/// How far from its start chunk a structure may reach, in chunks (as vanilla).
++const REFERENCE_RADIUS: i32 = 8;
++
++/// Computes structure starts of the generator's layer, building the samplers only when a start is
++/// not memoized yet.
++struct StartFinder<'a> {
++    generator: &'a VanillaGenerator,
++    structures: &'a [ExtraStructure],
++    min_y: i32,
++    height: u16,
++    height_sampler: Option<NoiseHeightSampler<'a>>,
++    noise_sampler: Option<MultiNoiseSampler<'a>>,
++}
++
++impl<'a> StartFinder<'a> {
++    fn new(
++        generator: &'a VanillaGenerator,
++        structures: &'a [ExtraStructure],
++        min_y: i32,
++        height: u16,
++    ) -> Self {
++        Self {
++            generator,
++            structures,
++            min_y,
++            height,
++            height_sampler: None,
++            noise_sampler: None,
++        }
++    }
++
++    /// The structure `set` starts in the chunk, if any: the first one, in weighted order, that
++    /// fits the biome and the terrain.
++    fn start_in_chunk(
++        &mut self,
++        set: &ExtraStructureSet,
++        chunk_x: i32,
++        chunk_z: i32,
++    ) -> Option<(usize, StructurePosition)> {
++        let generator = self.generator;
++        let cache = &generator.global_structure_cache;
++        if !should_generate_structure(
++            &set.placement,
++            &generator.structure_calculator,
++            chunk_x,
++            chunk_z,
++            cache,
++        ) {
++            return None;
++        }
++        let seed = generator.random_config.seed;
++        // These samplers are the world's own, so no computed start is ever a substitute.
++        let failed = std::cell::Cell::new(false);
++        let starts = cache.structure_starts().lookup(&failed);
++        for entry in weighted_order(&set.structures, |e| e.weight, seed, chunk_x, chunk_z) {
++            let Some(structure) = self.structures.get(entry.structure_index) else {
++                continue;
++            };
++            let key = StartKey::Extra(entry.structure_index);
++            let start = starts.get_or_compute(key, chunk_x, chunk_z, || {
++                let height_sampler = self
++                    .height_sampler
++                    .get_or_insert_with(|| NoiseHeightSampler::new(generator));
++                let noise_sampler = self.noise_sampler.get_or_insert_with(|| {
++                    MultiNoiseSampler::generate(&generator.base_router.multi_noise)
++                });
++                let context = StructureGeneratorContext {
++                    seed: seed as i64,
++                    chunk_x,
++                    chunk_z,
++                    random: create_chunk_random(seed as i64, chunk_x, chunk_z),
++                    sea_level: generator.settings.sea_level,
++                    min_y: self.min_y,
++                    height: self.height,
++                    height_sampler: Some(height_sampler),
++                    structure_key: None,
++                };
++                generate_extra_jigsaw_position(
++                    structure,
++                    context,
++                    &generator.biome_supplier,
++                    noise_sampler,
++                )
++            });
++            if let Some(start) = start {
++                return Some((entry.structure_index, start));
++            }
++        }
++        None
++    }
++}
++
++/// Every layer structure, started in this chunk or up to 8 chunks away, that reaches into the
++/// chunk at `chunk_x`, `chunk_z`. The order depends only on the seed and the chunk.
++#[must_use]
++pub fn extra_structures_in_chunk(
++    generator: &VanillaGenerator,
++    chunk_x: i32,
++    chunk_z: i32,
++    min_y: i32,
++    height: u16,
++) -> Vec<ExtraStructureRef> {
++    let Some(layer) = generator.layer.as_deref() else {
++        return Vec::new();
++    };
++    let structures = layer.extra_structures();
++    if structures.is_empty() {
++        return Vec::new();
++    }
++    let start_x = chunk_pos::start_block_x(chunk_x);
++    let start_z = chunk_pos::start_block_z(chunk_z);
++    let seed = generator.random_config.seed as i64;
++    let mut finder = StartFinder::new(generator, structures, min_y, height);
++    let mut found = Vec::new();
++    for set in layer.extra_structure_sets() {
++        let StructurePlacementType::RandomSpread(spread) = &set.placement.placement_type else {
++            continue;
++        };
++        let region = |chunk: i32| pumpkin_util::math::floor_div(chunk, spread.spacing);
++        for rx in region(chunk_x - REFERENCE_RADIUS)..=region(chunk_x + REFERENCE_RADIUS) {
++            for rz in region(chunk_z - REFERENCE_RADIUS)..=region(chunk_z + REFERENCE_RADIUS) {
++                let (x, z) =
++                    get_structure_chunk_in_region(spread, seed, rx, rz, set.placement.salt);
++                if (x - chunk_x).abs() > REFERENCE_RADIUS || (z - chunk_z).abs() > REFERENCE_RADIUS
++                {
++                    continue;
++                }
++                if let Some((index, start)) = finder.start_in_chunk(set, x, z)
++                    && structures[index].reach(&start).intersects_raw_xz(
++                        start_x,
++                        start_z,
++                        start_x + 15,
++                        start_z + 15,
++                    )
++                {
++                    let structure = &structures[index];
++                    found.push(ExtraStructureRef {
++                        index,
++                        step: structure.jigsaw.step,
++                        terrain_adaptation: structure.jigsaw.terrain_adaptation,
++                        spawn_overrides: structure.spawn_overrides,
++                        resembles: structure.resembles(),
++                        collector: start.collector,
++                    });
++                }
++            }
++        }
++    }
++    found
++}
++
++/// The start of the layer structure `id` nearest to the block column, searching `max_regions`
++/// rings of its placement grid. For commands: it computes starts, not chunks.
++#[must_use]
++pub fn locate_extra_structure(
++    generator: &VanillaGenerator,
++    id: &str,
++    block_x: i32,
++    block_z: i32,
++    max_regions: i32,
++) -> Option<BlockPos> {
++    let layer = generator.layer.as_deref()?;
++    let structures = layer.extra_structures();
++    let wanted = structures.iter().position(|s| s.jigsaw.id == id)?;
++    let seed = generator.random_config.seed as i64;
++    let min_y = i32::from(generator.settings.shape.min_y);
++    let mut finder = StartFinder::new(
++        generator,
++        structures,
++        min_y,
++        generator.settings.shape.height,
++    );
++    let distance = |pos: &BlockPos| {
++        let dx = i64::from(pos.0.x - block_x);
++        let dz = i64::from(pos.0.z - block_z);
++        dx * dx + dz * dz
++    };
++    let mut best: Option<BlockPos> = None;
++    for set in layer
++        .extra_structure_sets()
++        .iter()
++        .filter(|set| set.structures.iter().any(|e| e.structure_index == wanted))
++    {
++        let StructurePlacementType::RandomSpread(spread) = &set.placement.placement_type else {
++            continue;
++        };
++        let center_x = pumpkin_util::math::floor_div(block_x >> 4, spread.spacing);
++        let center_z = pumpkin_util::math::floor_div(block_z >> 4, spread.spacing);
++        for ring in 0..=max_regions {
++            let mut hit = false;
++            for dx in -ring..=ring {
++                for dz in -ring..=ring {
++                    if dx.abs() != ring && dz.abs() != ring {
++                        continue;
++                    }
++                    let (x, z) = get_structure_chunk_in_region(
++                        spread,
++                        seed,
++                        center_x + dx,
++                        center_z + dz,
++                        set.placement.salt,
++                    );
++                    if let Some((index, start)) = finder.start_in_chunk(set, x, z)
++                        && index == wanted
++                    {
++                        hit = true;
++                        if best
++                            .as_ref()
++                            .is_none_or(|b| distance(&start.start_pos) < distance(b))
++                        {
++                            best = Some(start.start_pos);
++                        }
++                    }
++                }
++            }
++            if hit {
++                break;
++            }
++        }
++    }
++    best
++}
+diff --git a/crates/pumpkin-world/src/generation/structure/placement.rs b/crates/pumpkin-world/src/generation/structure/placement.rs
+index ef20bb22e..96fa68dee 100644
+--- a/crates/pumpkin-world/src/generation/structure/placement.rs
++++ b/crates/pumpkin-world/src/generation/structure/placement.rs
+@@ -42,7 +42,21 @@ const MAX_CACHED_STRUCTURE_STARTS: usize = 32_768;
+ /// Chunk Chebyshev radius kept around the active chunk when automatic pruning triggers.
+ const AUTO_PRUNE_KEEP_RADIUS_CHUNKS: i32 = 48;
+ 
+-type StructureStartMap = DashMap<(StructureKeys, i32, i32), CachedStructureStart, FxBuildHasher>;
++type StructureStartMap = DashMap<(StartKey, i32, i32), CachedStructureStart, FxBuildHasher>;
++
++/// What a memoized structure start belongs to.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub enum StartKey {
++    Vanilla(StructureKeys),
++    /// Index into the world layer's `extra_structures()`.
++    Extra(usize),
++}
++
++impl From<StructureKeys> for StartKey {
++    fn from(key: StructureKeys) -> Self {
++        Self::Vanilla(key)
++    }
++}
+ 
+ /// A thread-safe global cache for structures that require world-wide placement calculations
+ /// rather than localized chunk-based math (e.g., Strongholds using Concentric Rings).
+@@ -150,7 +164,7 @@ impl StructureStartCache {
+     #[cfg(test)]
+     pub fn get_or_compute(
+         &self,
+-        key: StructureKeys,
++        key: impl Into<StartKey>,
+         x: i32,
+         z: i32,
+         compute: impl FnOnce() -> Option<StructurePosition>,
+@@ -168,7 +182,7 @@ impl StructureStartLookup<'_> {
+     /// Returns the cached start, running `compute` on the first request.
+     pub fn get_or_compute(
+         &self,
+-        key: StructureKeys,
++        key: impl Into<StartKey>,
+         chunk_x: i32,
+         chunk_z: i32,
+         compute: impl FnOnce() -> Option<StructurePosition>,
+@@ -177,7 +191,7 @@ impl StructureStartLookup<'_> {
+             .cache
+             .starts
+             .get_or_init(|| DashMap::with_hasher(FxBuildHasher));
+-        let cache_key = (key, chunk_x, chunk_z);
++        let cache_key = (key.into(), chunk_x, chunk_z);
+         let cached = cache.get(&cache_key).map(|start| start.value().clone());
+         let start = cached.unwrap_or_else(|| {
+             self.cache.prune_if_full(cache, chunk_x, chunk_z);
+@@ -827,7 +841,7 @@ fn is_start_chunk_random_spread(
+ #[cfg(test)]
+ mod tests {
+     use pumpkin_data::structures::{
+-        RandomSpreadStructurePlacement, StructurePlacementCalculator, StructureSet,
++        RandomSpreadStructurePlacement, StructureKeys, StructurePlacementCalculator, StructureSet,
+     };
+     use pumpkin_util::random::{
+         RandomGenerator, RandomImpl, get_region_seed, legacy_rand::LegacyRand,
+diff --git a/crates/pumpkin-world/src/generation/structure/structures/jigsaw.rs b/crates/pumpkin-world/src/generation/structure/structures/jigsaw.rs
+index 62846666b..4f4f7e031 100644
+--- a/crates/pumpkin-world/src/generation/structure/structures/jigsaw.rs
++++ b/crates/pumpkin-world/src/generation/structure/structures/jigsaw.rs
+@@ -58,6 +58,26 @@ pub fn register_plugin_template_pool(id: &str, fallback: &str, elements: Vec<Poo
+     PLUGIN_POOLS.insert(key, pool);
+ }
+ 
++/// Registers a plugin template pool from datapack JSON (persists across datapack reloads). The
++/// templates are looked up on first use, so registering a large pack loads none of them.
++pub fn register_plugin_template_pool_json(id: &str, json: &str) -> Result<(), serde_json::Error> {
++    let raw: RawTemplatePool = serde_json::from_str(json)?;
++    let elements = raw
++        .elements
++        .into_iter()
++        .filter_map(|weighted| {
++            let (kind, projection) = weighted.element.into_element(false)?;
++            Some(PoolElement {
++                weight: weighted.weight,
++                projection,
++                kind,
++            })
++        })
++        .collect();
++    register_plugin_template_pool(id, &raw.fallback, elements);
++    Ok(())
++}
++
+ /// Registers a dynamically-loaded template pool from a runtime datapack.
+ pub fn register_dynamic_template_pool(id: &str, pool: Arc<TemplatePool>) {
+     let key = if id.contains(':') {
+@@ -78,7 +98,7 @@ pub fn register_dynamic_template_pool_json(
+         .elements
+         .into_iter()
+         .filter_map(|weighted| {
+-            weighted.element.into_element().map(|(kind, projection)| {
++            weighted.element.into_element(true).map(|(kind, projection)| {
+                 Arc::new(PoolElement {
+                     weight: weighted.weight,
+                     projection,
+@@ -220,6 +240,7 @@ impl RawPoolElement {
+         processors: RawProcessorList,
+         projection: RawProjection,
+         legacy: bool,
++        resolve: bool,
+     ) -> (PoolElementKind, JigsawProjection) {
+         let processors = match processors {
+             RawProcessorList::Named(name) => ProcessorListRef::Named(name),
+@@ -228,7 +249,9 @@ impl RawPoolElement {
+                 ProcessorListRef::Empty
+             }
+         };
+-        let resolved_template = crate::generation::structure::template::get_template(&location);
++        let resolved_template = resolve
++            .then(|| crate::generation::structure::template::get_template(&location))
++            .flatten();
+         (
+             PoolElementKind::Single {
+                 template: location,
+@@ -240,19 +263,20 @@ impl RawPoolElement {
+         )
+     }
+ 
+-    fn into_element(self) -> Option<(PoolElementKind, JigsawProjection)> {
++    /// `resolve` loads the templates right away instead of on first use.
++    fn into_element(self, resolve: bool) -> Option<(PoolElementKind, JigsawProjection)> {
+         match self {
+             Self::Empty => Some((PoolElementKind::Empty, JigsawProjection::Rigid)),
+             Self::Single {
+                 location,
+                 processors,
+                 projection,
+-            } => Some(Self::single(location, processors, projection, false)),
++            } => Some(Self::single(location, processors, projection, false, resolve)),
+             Self::LegacySingle {
+                 location,
+                 processors,
+                 projection,
+-            } => Some(Self::single(location, processors, projection, true)),
++            } => Some(Self::single(location, processors, projection, true, resolve)),
+             Self::List {
+                 elements,
+                 projection,
+@@ -260,7 +284,7 @@ impl RawPoolElement {
+                 let projection = projection.into();
+                 let elements = elements
+                     .into_iter()
+-                    .filter_map(|element| element.into_element().map(|(kind, _)| kind))
++                    .filter_map(|element| element.into_element(resolve).map(|(kind, _)| kind))
+                     .collect();
+                 Some((PoolElementKind::List(elements), projection))
+             }
+@@ -1175,7 +1199,7 @@ impl JigsawGenerator {
+             self.size,
+             start_pos,
+             use_expansion_hack,
+-            project_start_to_heightmap,
++            project_start_to_heightmap.then_some(HeightMap::WorldSurfaceWg),
+             &MaxDistance::new(max_distance),
+             dimension_padding,
+             liquid_settings,
+diff --git a/crates/pumpkin-world/src/generation/structure/structures/jigsaw_placement.rs b/crates/pumpkin-world/src/generation/structure/structures/jigsaw_placement.rs
+index 429030f28..62fab9db2 100644
+--- a/crates/pumpkin-world/src/generation/structure/structures/jigsaw_placement.rs
++++ b/crates/pumpkin-world/src/generation/structure/structures/jigsaw_placement.rs
+@@ -4,6 +4,7 @@ use crate::generation::structure::{
+     piece::StructurePieceType,
+     structures::{HeightSampler, StructureGeneratorContext, StructurePiece, StructurePosition},
+ };
++use pumpkin_util::HeightMap;
+ use pumpkin_util::math::block_box::BlockBox;
+ use pumpkin_util::math::position::BlockPos;
+ use pumpkin_util::math::vector3::Vector3;
+@@ -561,7 +562,7 @@ impl JigsawPlacement {
+             max_depth,
+             position,
+             do_expansion_hack,
+-            project_start_to_heightmap,
++            project_start_to_heightmap.then_some(HeightMap::WorldSurfaceWg),
+             max_distance_from_center,
+             dimension_padding,
+             liquid_settings,
+@@ -579,7 +580,7 @@ impl JigsawPlacement {
+         max_depth: i32,
+         position: BlockPos,
+         do_expansion_hack: bool,
+-        project_start_to_heightmap: bool,
++        project_start_to_heightmap: Option<HeightMap>,
+         max_distance_from_center: &MaxDistance,
+         dimension_padding: DimensionPadding,
+         liquid_settings: LiquidSettings,
+@@ -634,12 +635,17 @@ impl JigsawPlacement {
+         let center_x = i32::midpoint(box_.max.x, box_.min.x);
+         let center_z = i32::midpoint(box_.max.z, box_.min.z);
+ 
+-        let bottom_y = if project_start_to_heightmap {
++        let bottom_y = if let Some(heightmap) = project_start_to_heightmap {
+             position.0.y
+                 + context
+                     .height_sampler
+                     .as_mut()
+-                    .map_or(0, |sampler| sampler.estimate_height(center_x, center_z))
++                    .map_or(0, |sampler| match heightmap {
++                        HeightMap::OceanFloorWg | HeightMap::OceanFloor => {
++                            sampler.estimate_ocean_floor_height(center_x, center_z)
++                        }
++                        _ => sampler.estimate_height(center_x, center_z),
++                    })
+         } else {
+             adjusted_position.0.y
+         };
+diff --git a/crates/pumpkin-world/src/generation/structure/template/processor.rs b/crates/pumpkin-world/src/generation/structure/template/processor.rs
+index dd69024ed..def583b69 100644
+--- a/crates/pumpkin-world/src/generation/structure/template/processor.rs
++++ b/crates/pumpkin-world/src/generation/structure/template/processor.rs
+@@ -66,6 +66,9 @@ impl BlockTagFilter {
+     #[must_use]
+     pub fn from_tag_str(tag: &str) -> Self {
+         let raw_tag = tag.strip_prefix('#').unwrap_or(tag);
++        if let Some(ids) = PLUGIN_BLOCK_TAGS.get(raw_tag) {
++            return Self::Static(*ids);
++        }
+         if let Some(ids) =
+             pumpkin_data::tag::get_tag_ids(pumpkin_data::tag::RegistryKey::Block, raw_tag)
+         {
+@@ -1174,6 +1177,38 @@ static DYNAMIC_PROCESSORS: LazyLock<dashmap::DashMap<String, Arc<[StructureProce
+ static PLUGIN_PROCESSORS: LazyLock<dashmap::DashMap<String, Arc<[StructureProcessor]>>> =
+     LazyLock::new(dashmap::DashMap::new);
+ 
++static PLUGIN_BLOCK_TAGS: LazyLock<dashmap::DashMap<String, &'static [u16]>> =
++    LazyLock::new(dashmap::DashMap::new);
++
++/// Registers a block tag that only structure processors know. Register it before the processor
++/// lists that name it. The ids live as long as the server.
++pub fn register_plugin_block_tag(id: &str, blocks: &[BlockId]) {
++    let mut ids: Vec<u16> = blocks.iter().map(|block| block.as_u16()).collect();
++    ids.sort_unstable();
++    ids.dedup();
++    PLUGIN_BLOCK_TAGS.insert(id.to_string(), Box::leak(ids.into_boxed_slice()));
++}
++
++fn parse_processor_list(json: &str) -> Result<Arc<[StructureProcessor]>, serde_json::Error> {
++    let raw_list: Vec<RawProcessor> = match serde_json::from_str::<RawProcessorListWrapper>(json)? {
++        RawProcessorListWrapper::Object { processors }
++        | RawProcessorListWrapper::Array(processors) => processors,
++    };
++    Ok(raw_list
++        .into_iter()
++        .filter_map(convert_raw_processor)
++        .collect())
++}
++
++/// Registers a plugin processor list from datapack JSON (persists across datapack reloads).
++pub fn register_plugin_processor_list_json(
++    name: &str,
++    json: &str,
++) -> Result<(), serde_json::Error> {
++    register_plugin_processor_list(name, parse_processor_list(json)?);
++    Ok(())
++}
++
+ /// Registers a compiled plugin processor list (persists across datapack reloads;
+ /// on-disk datapacks registered via `register_dynamic_processor_list` still take precedence).
+ pub fn register_plugin_processor_list(name: &str, processors: Arc<[StructureProcessor]>) {
+@@ -1189,14 +1224,7 @@ pub fn register_dynamic_processor_list(
+     name: &str,
+     json: &str,
+ ) -> Result<Arc<[StructureProcessor]>, serde_json::Error> {
+-    let raw_list: Vec<RawProcessor> = match serde_json::from_str::<RawProcessorListWrapper>(json)? {
+-        RawProcessorListWrapper::Object { processors }
+-        | RawProcessorListWrapper::Array(processors) => processors,
+-    };
+-    let processors = raw_list
+-        .into_iter()
+-        .filter_map(convert_raw_processor)
+-        .collect::<Arc<[_]>>();
++    let processors = parse_processor_list(json)?;
+     let name_key = name.strip_prefix("minecraft:").unwrap_or(name);
+     DYNAMIC_PROCESSORS.insert(name_key.to_string(), Arc::clone(&processors));
+     DYNAMIC_PROCESSORS.insert(format!("minecraft:{name_key}"), Arc::clone(&processors));
+diff --git a/crates/pumpkin-world/src/level.rs b/crates/pumpkin-world/src/level.rs
+index 6d3ac985e..83eacadc6 100644
+--- a/crates/pumpkin-world/src/level.rs
++++ b/crates/pumpkin-world/src/level.rs
+@@ -1675,6 +1675,7 @@ impl Level {
+         let bounds = world_gen
+             .with_structure_context(|ctx| {
+                 let lookup = ctx.starts;
++                let generator = ctx.generator;
+                 let references = crate::ProtoChunk::structure_references_in_chunk(
+                     ctx,
+                     chunk.x,
+@@ -1684,10 +1685,22 @@ impl Level {
+                     |_| true,
+                 );
+                 failed = lookup.failed();
+-                crate::chunk::ChunkStructureBounds::from_collectors(
++                let bounds = crate::chunk::ChunkStructureBounds::from_collectors(
+                     chunk.x,
+                     chunk.z,
+                     references.iter().map(|(k, col)| (*k, col.as_ref())),
++                );
++                crate::chunk::ChunkStructureBounds::with_extra_structures(
++                    bounds,
++                    chunk.x,
++                    chunk.z,
++                    &crate::generation::structure::extra::extra_structures_in_chunk(
++                        generator,
++                        chunk.x,
++                        chunk.z,
++                        chunk.section.min_y,
++                        (chunk.section.count * crate::chunk::palette::BlockPalette::SIZE) as u16,
++                    ),
+                 )
+             })
+             .unwrap_or_else(|| Box::new([]));
+diff --git a/tools/pumpkin-codegen/src/configured_feature.rs b/tools/pumpkin-codegen/src/configured_feature.rs
+index 9e093d034..d2671ba84 100644
+--- a/tools/pumpkin-codegen/src/configured_feature.rs
++++ b/tools/pumpkin-codegen/src/configured_feature.rs
+@@ -2237,7 +2237,7 @@ fn value_to_placed_feature_wrapper(v: &Value) -> TokenStream {
+     match v {
+         Value::String(s) => {
+             let name = s.strip_prefix("minecraft:").unwrap_or(s);
+-            if name.starts_with("arboria/") || name.starts_with("terralith/") {
++            if ["arboria/", "terralith/", "trek/"].iter().any(|p| name.starts_with(p)) {
+                 let pf = value_to_inline_placed_feature(v);
+                 return quote! { PlacedFeatureWrapper::Direct(#pf) };
+             }
+@@ -2266,7 +2266,7 @@ fn value_to_feature_ref(v: &Value) -> TokenStream {
+     match v {
+         Value::String(s) => {
+             let name = s.strip_prefix("minecraft:").unwrap_or(s);
+-            if name.starts_with("arboria/") || name.starts_with("terralith/") {
++            if ["arboria/", "terralith/", "trek/"].iter().any(|p| name.starts_with(p)) {
+                 return quote! { Feature::Extra(#name) };
+             }
+             let variant_name = format_ident!("{}", name.to_pascal_case());

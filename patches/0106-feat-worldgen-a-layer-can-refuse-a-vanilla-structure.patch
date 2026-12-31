@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:50:40 -0300
+Subject: [PATCH 106/142] feat(worldgen): a layer can refuse a vanilla
+ structure by where its pieces lie
+
+A village starts in one biome and its houses reach the next, where a layer may have lowered the
+ground after the engine chose the height of the pieces. WorldgenLayer::vanilla_structure_fits gets
+the boxes of the pieces wherever a vanilla structure starts, /locate and the maps included. Without
+a layer nothing changes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/pumpkin-world/src/generation/layer.rs  |  9 +++
+ .../src/generation/proto_chunk_test/layer.rs  | 68 ++++++++++++++++++-
+ .../src/generation/structure/extra.rs         | 12 +---
+ .../src/generation/structure/mod.rs           |  7 +-
+ .../generation/structure/structures/mod.rs    | 12 ++++
+ 5 files changed, 95 insertions(+), 13 deletions(-)
+
+diff --git a/crates/pumpkin-world/src/generation/layer.rs b/crates/pumpkin-world/src/generation/layer.rs
+index cacf30002..b299c6bec 100644
+--- a/crates/pumpkin-world/src/generation/layer.rs
++++ b/crates/pumpkin-world/src/generation/layer.rs
+@@ -230,6 +230,15 @@ pub trait WorldgenLayer: Send + Sync {
+     fn allows_vanilla_structure(&self, _key: StructureKeys, _biome: u8) -> bool {
+         true
+     }
++
++    /// Whether the vanilla structure `key` stays where it came out. `pieces` are the boxes of its
++    /// pieces, which can lie far from the start and in other biomes. Asked wherever a structure
++    /// starts, after the vanilla rules and
++    /// [`allows_vanilla_structure`](Self::allows_vanilla_structure). The next structure of the set
++    /// is tried when it may not.
++    fn vanilla_structure_fits(&self, _key: StructureKeys, _pieces: &[BlockBox]) -> bool {
++        true
++    }
+ }
+ 
+ /// A layer that changes nothing. Used to prove the hook costs nothing and alters nothing.
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs b/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
+index 03060dc7f..fcb1c31a6 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
+@@ -3,7 +3,7 @@
+ //! The worldgen layer hook must leave vanilla generation untouched when absent or empty, and
+ //! must be able to rewrite biomes when it is not.
+ 
+-use std::sync::{Arc, LazyLock};
++use std::sync::{Arc, LazyLock, Mutex};
+ 
+ use pumpkin_data::Block;
+ use pumpkin_data::biome_extra::{self, ExtraBiome, OwnedSpawnGroups};
+@@ -319,6 +319,29 @@ impl WorldgenLayer for Picky {
+     }
+ }
+ 
++/// Keeps the pieces of the structure `key` off a chunk, however far away it starts, and lists the
++/// pieces it was asked about.
++struct Fenced {
++    key: StructureKeys,
++    chunk: Option<(i32, i32)>,
++    asked: Mutex<Vec<BlockBox>>,
++}
++
++impl WorldgenLayer for Fenced {
++    fn vanilla_structure_fits(&self, key: StructureKeys, pieces: &[BlockBox]) -> bool {
++        if key != self.key {
++            return true;
++        }
++        self.asked.lock().unwrap().extend(pieces);
++        self.chunk.is_none_or(|(x, z)| {
++            let (x, z) = (x << 4, z << 4);
++            !pieces
++                .iter()
++                .any(|piece| piece.intersects_raw_xz(x, z, x + 15, z + 15))
++        })
++    }
++}
++
+ /// Both [`ash`], which refuses the fortress, and the warped forest fit where the temperature is
+ /// between -0.3 and 0.3.
+ struct Overlapping(OwnStructures);
+@@ -770,6 +793,49 @@ fn locate_skips_a_start_the_layer_refused() {
+     });
+ }
+ 
++#[test]
++fn a_layer_keeps_the_pieces_of_a_vanilla_structure_off_its_land() {
++    let key = StructureKeys::Mineshaft;
++    let fenced = |chunk| {
++        let asked = Mutex::default();
++        Arc::new(Fenced { key, chunk, asked })
++    };
++    let world = |layer: &Arc<Fenced>| world_gen_of(Dimension::OVERWORLD, Some(layer.clone()));
++
++    let open = fenced(None);
++    let set = &StructureSet::MINESHAFTS;
++    let (found, _) = find_nearest_structure_start(BlockPos::ZERO, set, &[key], 100, &world(&open))
++        .expect("a mineshaft");
++    let start = (found.0.x >> 4, found.0.z >> 4);
++    open.asked.lock().unwrap().clear();
++    assert!(starts_in(&world(&open), key, start.0, start.1));
++
++    let far = |b: &BlockBox| {
++        (b.min.x >> 4, b.min.z >> 4) != start && (b.max.x >> 4, b.max.z >> 4) != start
++    };
++    let reached = *open
++        .asked
++        .lock()
++        .unwrap()
++        .iter()
++        .find(|b| far(b))
++        .expect("a far piece");
++    let there = (reached.min.x >> 4, reached.min.z >> 4);
++    assert!(!starts_in(
++        &world(&fenced(Some(there))),
++        key,
++        start.0,
++        start.1
++    ));
++    let elsewhere = (start.0 + 100, start.1);
++    assert!(starts_in(
++        &world(&fenced(Some(elsewhere))),
++        key,
++        start.0,
++        start.1
++    ));
++}
++
+ #[test]
+ fn locate_skips_a_stronghold_the_layer_refused() {
+     assert_locate_skips_a_refused_start(StructureKeys::Stronghold, nearest_stronghold);
+diff --git a/crates/pumpkin-world/src/generation/structure/extra.rs b/crates/pumpkin-world/src/generation/structure/extra.rs
+index 1dd47ae2f..0ad324f19 100644
+--- a/crates/pumpkin-world/src/generation/structure/extra.rs
++++ b/crates/pumpkin-world/src/generation/structure/extra.rs
+@@ -4,7 +4,7 @@
+ //! static vanilla `StructureKeys` / `StructureSet::ALL` registries while reusing Pumpkin's
+ //! full jigsaw placement, beardifier, and template placement pipeline.
+ 
+-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
++use std::sync::{Arc, LazyLock, Mutex};
+ 
+ use dashmap::DashMap;
+ use pumpkin_data::structures::{
+@@ -355,17 +355,9 @@ impl<'a> StartFinder<'a> {
+                     noise_sampler,
+                     at,
+                 )?;
+-                let pieces: Vec<BlockBox> = start
+-                    .collector
+-                    .lock()
+-                    .unwrap_or_else(PoisonError::into_inner)
+-                    .pieces
+-                    .iter()
+-                    .map(|piece| piece.get_structure_piece().bounding_box)
+-                    .collect();
+                 let mut ground = |x, z| height_sampler.estimate_height(x, z);
+                 self.layer
+-                    .structure_fits(index, &pieces, &mut ground)
++                    .structure_fits(index, &start.piece_boxes(), &mut ground)
+                     .then_some(start)
+             });
+             if let Some(start) = start {
+diff --git a/crates/pumpkin-world/src/generation/structure/mod.rs b/crates/pumpkin-world/src/generation/structure/mod.rs
+index fa502ab69..bec4de8c2 100644
+--- a/crates/pumpkin-world/src/generation/structure/mod.rs
++++ b/crates/pumpkin-world/src/generation/structure/mod.rs
+@@ -277,7 +277,7 @@ pub fn lazily_generate_structure(
+         }
+     }
+ 
+-    generate_structure_position_checked(*key, structure, context, |start_pos| {
++    let start = generate_structure_position_checked(*key, structure, context, |start_pos| {
+         let biome_x = biome_coords::from_block(start_pos.0.x);
+         let biome_y = biome_coords::from_block(start_pos.0.y);
+         let biome_z = biome_coords::from_block(start_pos.0.z);
+@@ -294,5 +294,8 @@ pub fn lazily_generate_structure(
+             pumpkin_data::biome_extra::behaviour_id(placed).is_none()
+                 || layer.allows_vanilla_structure(*key, placed)
+         })
+-    })
++    })?;
++    layer
++        .is_none_or(|layer| layer.vanilla_structure_fits(*key, &start.piece_boxes()))
++        .then_some(start)
+ }
+diff --git a/crates/pumpkin-world/src/generation/structure/structures/mod.rs b/crates/pumpkin-world/src/generation/structure/structures/mod.rs
+index 43f007a44..7e65dda36 100644
+--- a/crates/pumpkin-world/src/generation/structure/structures/mod.rs
++++ b/crates/pumpkin-world/src/generation/structure/structures/mod.rs
+@@ -869,6 +869,18 @@ impl StructurePosition {
+             .get_bounding_box()
+     }
+ 
++    /// The boxes of the pieces, the start first.
++    #[must_use]
++    pub fn piece_boxes(&self) -> Vec<BlockBox> {
++        self.collector
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .pieces
++            .iter()
++            .map(|piece| piece.get_structure_piece().bounding_box)
++            .collect()
++    }
++
+     #[must_use]
+     pub fn get_adjusted_bounding_box(
+         &self,

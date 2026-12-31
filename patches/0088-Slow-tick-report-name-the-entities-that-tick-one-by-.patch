@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:46:51 -0300
+Subject: [PATCH 088/142] Slow tick report: name the entities that tick one by
+ one
+
+The "alone" part of the entity tick runs on one thread, after the islands. With 450 bots on the panel it
+took 14 ms of a 58 ms tick for about 1,300 entities, and nothing said which ones they were. While
+slow_tick_report_ms is on, every 40th tick counts them by type and reason (V rides something, P has
+passengers, M minecart, G can act anywhere or reaches too far) and the slow tick report adds an
+"Alone in <world>" line with the ten most common. Nothing is counted when the report is off.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ crates/pumpkin-core/src/world/mod.rs        | 34 +++++++++++++++++++
+ crates/pumpkin-core/src/world/tick_parts.rs | 37 +++++++++++++++++++++
+ 2 files changed, 71 insertions(+)
+
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 2db748ae4..124f2d103 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -3348,6 +3348,36 @@ impl World {
+                 let largest = planned.islands.first().map_or(0, Vec::len);
+                 [planned.islands.len(), largest, alone.len()]
+             });
++        if let Some((_, alone)) = &plan
++            && !alone.is_empty()
++            && tick_parts::alone_census_due(server.advanced_config.world.slow_tick_report_ms)
++        {
++            let mut counts: FxHashMap<(&'static str, char), u32> = FxHashMap::default();
++            for &slot in alone {
++                let base = tickable[slot].get_entity();
++                let why = if base.has_vehicle() {
++                    'V'
++                } else if base.has_passengers() {
++                    'P'
++                } else if base.entity_type == &EntityType::MINECART {
++                    'M'
++                } else {
++                    'G'
++                };
++                *counts
++                    .entry((base.entity_type.resource_name, why))
++                    .or_default() += 1;
++            }
++            let mut rows: Vec<_> = counts.into_iter().collect();
++            rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
++            let text = rows
++                .iter()
++                .take(10)
++                .map(|((name, why), count)| format!("{name}/{why}={count}"))
++                .collect::<Vec<_>>()
++                .join(" ");
++            tick_parts::set_alone_types(&self.dimension.minecraft_name, text);
++        }
+         laps.end(tick_parts::ISLAND_PLAN);
+         let first_order = self.level.reserve_entity_tick_orders(tickable.len());
+         let set_turn_order = |index: usize| {
+@@ -3617,6 +3647,10 @@ impl World {
+             );
+         if let Some(report) = slow_ticks {
+             info!("Slow ticks in {}: {report}", self.dimension.minecraft_name);
++            let alone = tick_parts::alone_types(&self.dimension.minecraft_name);
++            if !alone.is_empty() {
++                info!("Alone in {}: {alone}", self.dimension.minecraft_name);
++            }
+         }
+ 
+         let total_elapsed = start.elapsed();
+diff --git a/crates/pumpkin-core/src/world/tick_parts.rs b/crates/pumpkin-core/src/world/tick_parts.rs
+index f71972ae8..77bba92fb 100644
+--- a/crates/pumpkin-core/src/world/tick_parts.rs
++++ b/crates/pumpkin-core/src/world/tick_parts.rs
+@@ -1,5 +1,42 @@
+ //! What a slow tick report of a world tells apart, in tick order.
+ 
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::{Mutex, PoisonError};
++
++/// Ticks between two counts of what the entities that tick one by one are.
++const ALONE_CENSUS_EVERY: u32 = 40;
++static ALONE_CENSUS_TICK: AtomicU32 = AtomicU32::new(0);
++static ALONE_TYPES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
++
++/// Whether this tick should count the types of the entities that tick one by one. Only while
++/// the slow tick report is on, and only once in a while: it walks all of them.
++pub fn alone_census_due(slow_tick_report_ms: f64) -> bool {
++    slow_tick_report_ms > 0.0
++        && ALONE_CENSUS_TICK.fetch_add(1, Ordering::Relaxed) % ALONE_CENSUS_EVERY == 0
++}
++
++/// Keeps the last count for `world`: `type/why=count`, where why is V (rides something), P (has
++/// passengers), M (minecart) or G (can act anywhere, or reaches too far to be placed).
++pub fn set_alone_types(world: &str, text: String) {
++    ALONE_TYPES
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .get_or_insert_with(HashMap::new)
++        .insert(world.to_string(), text);
++}
++
++/// The last count for `world`, empty when there is none yet.
++#[must_use]
++pub fn alone_types(world: &str) -> String {
++    ALONE_TYPES
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .as_ref()
++        .and_then(|types| types.get(world).cloned())
++        .unwrap_or_default()
++}
++
+ pub const PACKETS: usize = 0;
+ pub const ENVIRONMENT: usize = 1;
+ pub const LIGHT: usize = 2;

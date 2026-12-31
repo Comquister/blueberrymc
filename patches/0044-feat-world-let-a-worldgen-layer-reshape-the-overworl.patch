@@ -1,0 +1,919 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:05:26 -0300
+Subject: [PATCH 044/142] feat(world): let a worldgen layer reshape the
+ overworld relief
+
+A layer can return a TerrainShape: peaks stretched above a pivot, valleys deeper
+below sea level, jaggedness scaled, the ceiling slide moved up. The generator
+builds a copy of the overworld noise router with those splines rewritten in the
+noise, surface-estimator and multi-noise stacks, so aquifers, surface rules,
+biome climate and the stronghold search all see the same terrain. The copy is
+cached per shape. Without a shape (or with the vanilla one) the vanilla table is
+used as before; a test proves the copy of a vanilla shape has the vanilla
+density fingerprint.
+---
+ .../src/generation/generator/mod.rs           |  45 ++
+ crates/pumpkin-world/src/generation/layer.rs  |   9 +
+ crates/pumpkin-world/src/generation/mod.rs    |   1 +
+ .../noise/router/parity_fingerprint_test.rs   |  55 +-
+ crates/pumpkin-world/src/generation/relief.rs | 718 ++++++++++++++++++
+ 5 files changed, 821 insertions(+), 7 deletions(-)
+ create mode 100644 crates/pumpkin-world/src/generation/relief.rs
+
+diff --git a/crates/pumpkin-world/src/generation/generator/mod.rs b/crates/pumpkin-world/src/generation/generator/mod.rs
+index 3fa88a384..46563822f 100644
+--- a/crates/pumpkin-world/src/generation/generator/mod.rs
++++ b/crates/pumpkin-world/src/generation/generator/mod.rs
+@@ -988,6 +988,40 @@ impl VanillaGenerator {
+         settings_name: Option<&str>,
+         biome_source: Option<&crate::world_info::BiomeSource>,
+         structure_overrides: Option<&[String]>,
++    ) -> Self {
++        Self::build(
++            seed,
++            dimension,
++            settings_name,
++            biome_source,
++            structure_overrides,
++            None,
++        )
++    }
++
++    /// The generator of a layered world: the vanilla generator with `layer` on top. The layer's
++    /// [`terrain_shape`](crate::generation::layer::WorldgenLayer::terrain_shape) is read here, so
++    /// the relief is part of the router the whole generator is built from (aquifers, surface
++    /// rules, biome climate and the stronghold search all see the same terrain).
++    #[must_use]
++    pub fn new_with_layer(
++        seed: Seed,
++        dimension: Dimension,
++        layer: Arc<dyn crate::generation::layer::WorldgenLayer>,
++    ) -> Self {
++        let shape = layer.terrain_shape();
++        let mut generator = Self::build(seed, dimension, None, None, None, shape.as_ref());
++        generator.layer = Some(layer);
++        generator
++    }
++
++    fn build(
++        seed: Seed,
++        dimension: Dimension,
++        settings_name: Option<&str>,
++        biome_source: Option<&crate::world_info::BiomeSource>,
++        structure_overrides: Option<&[String]>,
++        shape: Option<&crate::generation::relief::TerrainShape>,
+     ) -> Self {
+         let settings = settings_name
+             .and_then(NoiseSettings::from_name)
+@@ -1002,6 +1036,17 @@ impl VanillaGenerator {
+         let base = settings_name
+             .and_then(BaseNoiseRouters::from_name)
+             .unwrap_or_else(|| BaseNoiseRouters::from_dimension(&dimension));
++        // Only the plain overworld has the relief splines a shape rewrites.
++        let base = match shape {
++            Some(shape)
++                if dimension == Dimension::OVERWORLD
++                    && settings_name.is_none()
++                    && !shape.is_vanilla() =>
++            {
++                crate::generation::relief::shaped(base, shape)
++            }
++            _ => base,
++        };
+         let terrain_cache = TerrainCache::from_random(&random_config);
+ 
+         let default_block = settings.default_block;
+diff --git a/crates/pumpkin-world/src/generation/layer.rs b/crates/pumpkin-world/src/generation/layer.rs
+index 1a053f311..5254cc3a2 100644
+--- a/crates/pumpkin-world/src/generation/layer.rs
++++ b/crates/pumpkin-world/src/generation/layer.rs
+@@ -8,8 +8,17 @@
+ //! world seed: the same chunk has to come out the same whatever the generation order.
+ 
+ use super::proto_chunk::ProtoChunk;
++pub use super::relief::TerrainShape;
+ 
+ pub trait WorldgenLayer: Send + Sync {
++    /// Reshapes the relief of the overworld (taller peaks, deeper valleys, a higher top slide).
++    /// Read once, when the generator of the world is built: it must be the same for the whole
++    /// life of the world, or chunks generated before and after would not match at the seam.
++    /// `None` (the default) keeps the vanilla relief.
++    fn terrain_shape(&self) -> Option<TerrainShape> {
++        None
++    }
++
+     /// Called at the end of the biome stage with the vanilla biomes already in
+     /// `chunk.flat_biome_map` (one raw biome id per 4x4x4 cell). Replace ids in place.
+     fn adjust_biomes(&self, _chunk: &mut ProtoChunk) {}
+diff --git a/crates/pumpkin-world/src/generation/mod.rs b/crates/pumpkin-world/src/generation/mod.rs
+index 9b403aa5d..6d49fc15a 100644
+--- a/crates/pumpkin-world/src/generation/mod.rs
++++ b/crates/pumpkin-world/src/generation/mod.rs
+@@ -15,6 +15,7 @@ pub mod noise;
+ pub mod positions;
+ pub mod proto_chunk;
+ pub mod proto_chunk_test;
++pub mod relief;
+ pub mod rule;
+ pub mod structure;
+ mod surface;
+diff --git a/crates/pumpkin-world/src/generation/noise/router/parity_fingerprint_test.rs b/crates/pumpkin-world/src/generation/noise/router/parity_fingerprint_test.rs
+index cc11b7ae3..a96b85b2b 100644
+--- a/crates/pumpkin-world/src/generation/noise/router/parity_fingerprint_test.rs
++++ b/crates/pumpkin-world/src/generation/noise/router/parity_fingerprint_test.rs
+@@ -22,12 +22,57 @@ fn fnv1a_hash_f32(values: impl Iterator<Item = f32>) -> u64 {
+ /// This just detects if a mass set of hashes is the same as it was previously, should reliably detect regressions.
+ #[test]
+ fn overworld_density_fingerprint_is_stable() {
++    let hash = density_hash(&OVERWORLD_BASE_NOISE_ROUTER);
++    assert_eq!(
++        hash, 5_613_412_631_650_999_873,
++        "Overworld density fingerprint changed"
++    );
++}
++
++/// A router rewritten with the vanilla terrain shape is a lossless copy of the vanilla one.
++#[test]
++fn vanilla_terrain_shape_copy_has_the_vanilla_fingerprint() {
++    let copy = crate::generation::relief::shaped(
++        &OVERWORLD_BASE_NOISE_ROUTER,
++        &crate::generation::relief::TerrainShape::VANILLA,
++    );
++    assert!(
++        !std::ptr::eq(copy, &OVERWORLD_BASE_NOISE_ROUTER),
++        "the vanilla shape must go through the copy, not return the original"
++    );
++    assert_eq!(density_hash(copy), 5_613_412_631_650_999_873);
++}
++
++/// A shape that changes anything must change the density, and a top slide alone must too.
++#[test]
++fn a_terrain_shape_changes_the_density() {
++    use crate::generation::relief::{TerrainShape, shaped};
++    let vanilla = density_hash(&OVERWORLD_BASE_NOISE_ROUTER);
++    for shape in [
++        TerrainShape {
++            peak_scale: 1.2,
++            ..TerrainShape::VANILLA
++        },
++        TerrainShape {
++            valley_scale: 1.5,
++            ..TerrainShape::VANILLA
++        },
++        TerrainShape {
++            top_slide: Some((304, 320)),
++            ..TerrainShape::VANILLA
++        },
++    ] {
++        let hash = density_hash(shaped(&OVERWORLD_BASE_NOISE_ROUTER, &shape));
++        assert_ne!(hash, vanilla, "{shape:?} left the density unchanged");
++    }
++}
++
++fn density_hash(base: &'static pumpkin_data::noise_router::BaseNoiseRouters) -> u64 {
+     let mut results = Vec::new();
+ 
+     for seed in [0u64, 1, 42, 1_779_920_288_596_261_407] {
+         let random_config = GlobalRandomConfig::new(seed, false);
+-        let proto_routers =
+-            ProtoNoiseRouters::generate(&OVERWORLD_BASE_NOISE_ROUTER, &random_config);
++        let proto_routers = ProtoNoiseRouters::generate(base, &random_config);
+ 
+         let builder_options = ChunkNoiseFunctionBuilderOptions::new(Vec::new(), Vec::new(), None);
+         let mut router = ChunkNoiseRouter::generate(&proto_routers.noise, &builder_options);
+@@ -46,9 +91,5 @@ fn overworld_density_fingerprint_is_stable() {
+         }
+     }
+ 
+-    let hash = fnv1a_hash_f32(results.into_iter());
+-    assert_eq!(
+-        hash, 5_613_412_631_650_999_873,
+-        "Overworld density fingerprint changed"
+-    );
++    fnv1a_hash_f32(results.into_iter())
+ }
+diff --git a/crates/pumpkin-world/src/generation/relief.rs b/crates/pumpkin-world/src/generation/relief.rs
+new file mode 100644
+index 000000000..273329db8
+--- /dev/null
++++ b/crates/pumpkin-world/src/generation/relief.rs
+@@ -0,0 +1,718 @@
++//! Terrain shape: lets a layer reshape the relief of the overworld noise router.
++//!
++//! The vanilla relief comes from three splines of the router (offset, factor and jaggedness) and
++//! from a slide that forces air above Y 256. [`shaped`] copies the router of a world and rewrites
++//! those parts according to a [`TerrainShape`]; everything else (noises, caves, aquifers) is
++//! shared with vanilla. The copy is built once per distinct shape and leaked, like the vanilla
++//! tables, so a world pays nothing per chunk.
++//!
++//! All three stacks of the router (noise, surface estimator, multi-noise) must be rewritten the
++//! same way: the surface estimator drives aquifers and surface rules, the multi-noise stack feeds
++//! the biome climate depth and the stronghold search. A world is shaped from its first chunk to
++//! its last; switching an existing world to another shape would leave a seam.
++
++use std::collections::HashMap;
++use std::sync::{LazyLock, Mutex, PoisonError};
++
++use pumpkin_data::noise_parameter::DoublePerlinNoiseParameters;
++use pumpkin_data::noise_router::{
++    Axis, BaseMultiNoiseRouter, BaseNoiseFunctionComponent as Component, BaseNoiseRouter,
++    BaseNoiseRouters, BaseSurfaceEstimator, BaseVeinRouter, GradientData, SplinePoint, SplineRepr,
++};
++
++/// Continentalness where the reshaping starts (the coast stays vanilla below it).
++const RAMP_FROM: f32 = -0.15;
++/// Continentalness where the reshaping is at full strength.
++const RAMP_TO: f32 = 0.25;
++/// Y of the vanilla top slide.
++const VANILLA_SLIDE: (i32, i32) = (240, 256);
++
++/// How a layer wants the overworld relief changed. [`TerrainShape::VANILLA`] changes nothing.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct TerrainShape {
++    /// Offset value (1.0 = 128 blocks) up to which land keeps its vanilla height: plains,
++    /// beaches and rivers stay where they are. Vanilla plains sit around 0.0..0.17.
++    pub land_pivot: f32,
++    /// Stretches land above the pivot: 1.2 makes a vanilla 1.0 mountain (Y 191) 1.16 (Y 212).
++    pub peak_scale: f32,
++    /// Stretches land below sea level (offset under 0): gorges and river beds go deeper.
++    pub valley_scale: f32,
++    /// Multiplies the jaggedness spline (rugged peaks and cliffs).
++    pub jaggedness_scale: f32,
++    /// Moves the slide that forces air at the top of the world, `(from_y, to_y)`. Vanilla is
++    /// `(240, 256)`; peaks above Y 250 need it higher, up to the world limit (320).
++    pub top_slide: Option<(i32, i32)>,
++}
++
++impl TerrainShape {
++    /// The vanilla relief: [`shaped`] with it reproduces the vanilla router exactly.
++    pub const VANILLA: Self = Self {
++        land_pivot: 0.17,
++        peak_scale: 1.0,
++        valley_scale: 1.0,
++        jaggedness_scale: 1.0,
++        top_slide: None,
++    };
++
++    /// Whether every part of the shape is the vanilla one.
++    #[must_use]
++    pub fn is_vanilla(&self) -> bool {
++        self.peak_scale == 1.0
++            && self.valley_scale == 1.0
++            && self.jaggedness_scale == 1.0
++            && self.top_slide.is_none_or(|slide| slide == VANILLA_SLIDE)
++    }
++
++    fn key(&self) -> [u32; 6] {
++        let (from, to) = self.top_slide.unwrap_or(VANILLA_SLIDE);
++        [
++            self.land_pivot.to_bits(),
++            self.peak_scale.to_bits(),
++            self.valley_scale.to_bits(),
++            self.jaggedness_scale.to_bits(),
++            from as u32,
++            to as u32,
++        ]
++    }
++
++    /// New offset value and its slope for a vanilla offset leaf `v`.
++    fn remap(&self, v: f32) -> (f32, f32) {
++        if v < 0.0 {
++            (v * self.valley_scale, self.valley_scale)
++        } else if v <= self.land_pivot {
++            (v, 1.0)
++        } else {
++            (
++                self.land_pivot + (v - self.land_pivot) * self.peak_scale,
++                self.peak_scale,
++            )
++        }
++    }
++}
++
++/// 0 on the coast, 1 inland: how much of the shape applies at continentalness `c`.
++fn land_strength(c: f32) -> f32 {
++    let t = ((c - RAMP_FROM) / (RAMP_TO - RAMP_FROM)).clamp(0.0, 1.0);
++    t * t * (3.0 - 2.0 * t)
++}
++
++fn leak<T>(value: T) -> &'static T {
++    Box::leak(Box::new(value))
++}
++
++fn leak_slice<T>(values: Vec<T>) -> &'static [T] {
++    Box::leak(values.into_boxed_slice())
++}
++
++/// Offset spline: land leaves are remapped, scaled by how far inland the root point is.
++fn shape_offset(spline: &SplineRepr, shape: &TerrainShape, strength: f32) -> &'static SplineRepr {
++    match spline {
++        SplineRepr::Fixed { value } => {
++            let (mapped, _) = shape.remap(*value);
++            leak(SplineRepr::Fixed {
++                value: value + strength * (mapped - value),
++            })
++        }
++        SplineRepr::Standard {
++            location_function_index,
++            points,
++        } => leak(SplineRepr::Standard {
++            location_function_index: *location_function_index,
++            points: leak_slice(
++                points
++                    .iter()
++                    .map(|point| {
++                        let derivative = match point.value {
++                            SplineRepr::Fixed { value } => {
++                                let (_, slope) = shape.remap(*value);
++                                point.derivative * (1.0 + strength * (slope - 1.0))
++                            }
++                            SplineRepr::Standard { .. } => point.derivative,
++                        };
++                        SplinePoint {
++                            location: point.location,
++                            value: shape_offset(point.value, shape, strength),
++                            derivative,
++                        }
++                    })
++                    .collect(),
++            ),
++        }),
++    }
++}
++
++/// The root of the offset spline reads continentalness: each root point decides its own strength.
++fn shape_offset_root(spline: &SplineRepr, shape: &TerrainShape) -> &'static SplineRepr {
++    match spline {
++        SplineRepr::Fixed { .. } => shape_offset(spline, shape, 0.0),
++        SplineRepr::Standard {
++            location_function_index,
++            points,
++        } => leak(SplineRepr::Standard {
++            location_function_index: *location_function_index,
++            points: leak_slice(
++                points
++                    .iter()
++                    .map(|point| SplinePoint {
++                        location: point.location,
++                        value: shape_offset(point.value, shape, land_strength(point.location)),
++                        derivative: point.derivative,
++                    })
++                    .collect(),
++            ),
++        }),
++    }
++}
++
++/// Multiplies every leaf of `spline` (values and slopes) by `scale`.
++fn scale_leaves(spline: &SplineRepr, scale: f32) -> &'static SplineRepr {
++    match spline {
++        SplineRepr::Fixed { value } => leak(SplineRepr::Fixed {
++            value: value * scale,
++        }),
++        SplineRepr::Standard {
++            location_function_index,
++            points,
++        } => leak(SplineRepr::Standard {
++            location_function_index: *location_function_index,
++            points: leak_slice(
++                points
++                    .iter()
++                    .map(|point| SplinePoint {
++                        location: point.location,
++                        value: scale_leaves(point.value, scale),
++                        derivative: match point.value {
++                            SplineRepr::Fixed { .. } => point.derivative * scale,
++                            SplineRepr::Standard { .. } => point.derivative,
++                        },
++                    })
++                    .collect(),
++            ),
++        }),
++    }
++}
++
++/// What a `Lerp(blend_alpha, first, spline)` is, going by its `first` input.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Role {
++    Offset,
++    Factor,
++    Jaggedness,
++}
++
++/// Index of the spline component under component `index` (directly or through one `Linear`).
++fn spline_under(stack: &[Component], index: usize) -> Option<usize> {
++    match stack.get(index)? {
++        Component::Spline { .. } => Some(index),
++        Component::Linear { input_index, .. } => match stack.get(*input_index)? {
++            Component::Spline { .. } => Some(*input_index),
++            _ => None,
++        },
++        _ => None,
++    }
++}
++
++/// Finds the spline components of the relief by structure, not by index: each one is wrapped as
++/// `Lerp(BlendAlpha, X, spline)` where X is `BlendOffset` (offset), `Constant(10)` (factor) or
++/// `Constant(0)` (jaggedness).
++fn find_splines(stack: &[Component]) -> Vec<(Role, usize)> {
++    let mut found = Vec::new();
++    for component in stack {
++        let Component::Lerp {
++            alpha_index,
++            first_index,
++            second_index,
++        } = component
++        else {
++            continue;
++        };
++        if !matches!(stack.get(*alpha_index), Some(Component::BlendAlpha)) {
++            continue;
++        }
++        let role = match stack.get(*first_index) {
++            Some(Component::BlendOffset) => Role::Offset,
++            Some(Component::Constant { value }) if *value == 10.0 => Role::Factor,
++            Some(Component::Constant { value }) if *value == 0.0 => Role::Jaggedness,
++            _ => continue,
++        };
++        if let Some(spline) = spline_under(stack, *second_index) {
++            found.push((role, spline));
++        }
++    }
++    found
++}
++
++/// The vanilla top slide: a Y gradient from 1 at Y 240 to 0 at Y 256.
++fn is_top_slide(data: &GradientData) -> bool {
++    matches!(data.axis, Axis::Y)
++        && data.from_coordinate == VANILLA_SLIDE.0
++        && data.to_coordinate == VANILLA_SLIDE.1
++        && data.from_value == 1.0
++        && data.to_value == 0.0
++}
++
++fn copy_noise_id(id: &DoublePerlinNoiseParameters) -> DoublePerlinNoiseParameters {
++    DoublePerlinNoiseParameters {
++        id: id.id,
++        first_octave: id.first_octave,
++        amplitudes: id.amplitudes,
++        lo: id.lo,
++        hi: id.hi,
++        string_hash: id.string_hash,
++    }
++}
++
++/// Field-by-field copy of a component (the generated types are not `Clone`); every payload is an
++/// index, a number or a `&'static` table.
++fn copy_component(component: &Component) -> Component {
++    match component {
++        Component::Beardifier => Component::Beardifier,
++        Component::BlendAlpha => Component::BlendAlpha,
++        Component::BlendOffset => Component::BlendOffset,
++        Component::BlendDensity { input_index } => Component::BlendDensity {
++            input_index: *input_index,
++        },
++        Component::FindTopSurface {
++            density_index,
++            upper_bound_index,
++            data,
++        } => Component::FindTopSurface {
++            density_index: *density_index,
++            upper_bound_index: *upper_bound_index,
++            data,
++        },
++        Component::EndIslands => Component::EndIslands,
++        Component::Noise { data } => Component::Noise { data },
++        Component::ShiftA { noise_id } => Component::ShiftA {
++            noise_id: copy_noise_id(noise_id),
++        },
++        Component::ShiftB { noise_id } => Component::ShiftB {
++            noise_id: copy_noise_id(noise_id),
++        },
++        Component::ShiftedNoise {
++            shift_x_index,
++            shift_y_index,
++            shift_z_index,
++            data,
++        } => Component::ShiftedNoise {
++            shift_x_index: *shift_x_index,
++            shift_y_index: *shift_y_index,
++            shift_z_index: *shift_z_index,
++            data,
++        },
++        Component::InterpolatedNoiseSampler { data } => {
++            Component::InterpolatedNoiseSampler { data }
++        }
++        Component::IntervalSelect {
++            input_index,
++            thresholds,
++            functions_indices,
++        } => Component::IntervalSelect {
++            input_index: *input_index,
++            thresholds,
++            functions_indices,
++        },
++        Component::Wrapper {
++            input_index,
++            wrapper,
++        } => Component::Wrapper {
++            input_index: *input_index,
++            wrapper: *wrapper,
++        },
++        Component::Constant { value } => Component::Constant { value: *value },
++        Component::ClampedYGradient { data } => Component::ClampedYGradient { data },
++        Component::Gradient { data } => Component::Gradient { data },
++        Component::DistanceToPoint { data } => Component::DistanceToPoint { data },
++        Component::Lerp {
++            alpha_index,
++            first_index,
++            second_index,
++        } => Component::Lerp {
++            alpha_index: *alpha_index,
++            first_index: *first_index,
++            second_index: *second_index,
++        },
++        Component::Rounding {
++            input_index,
++            multiple_index,
++            data,
++        } => Component::Rounding {
++            input_index: *input_index,
++            multiple_index: *multiple_index,
++            data,
++        },
++        Component::Slice {
++            input_index,
++            axis,
++            coordinate,
++        } => Component::Slice {
++            input_index: *input_index,
++            axis: *axis,
++            coordinate: *coordinate,
++        },
++        Component::Binary {
++            argument1_index,
++            argument2_index,
++            data,
++        } => Component::Binary {
++            argument1_index: *argument1_index,
++            argument2_index: *argument2_index,
++            data,
++        },
++        Component::Linear { input_index, data } => Component::Linear {
++            input_index: *input_index,
++            data,
++        },
++        Component::Unary { input_index, data } => Component::Unary {
++            input_index: *input_index,
++            data,
++        },
++        Component::Clamp { input_index, data } => Component::Clamp {
++            input_index: *input_index,
++            data,
++        },
++        Component::RangeChoice {
++            input_index,
++            when_in_range_index,
++            when_out_range_index,
++            data,
++        } => Component::RangeChoice {
++            input_index: *input_index,
++            when_in_range_index: *when_in_range_index,
++            when_out_range_index: *when_out_range_index,
++            data,
++        },
++        Component::Spline { spline } => Component::Spline { spline },
++    }
++}
++
++/// Copy of `stack` with the relief reshaped, or `None` when its structure is not the one
++/// expected (the caller keeps the vanilla stack then). `jaggedness` is false for the stacks that
++/// have none (the surface estimator and the multi-noise stack).
++fn shape_stack(
++    stack: &[Component],
++    shape: &TerrainShape,
++    expect_jaggedness: bool,
++) -> Option<&'static [Component]> {
++    let splines = find_splines(stack);
++    let count = |role| splines.iter().filter(|(r, _)| *r == role).count();
++    if count(Role::Offset) != 1 || count(Role::Jaggedness) != usize::from(expect_jaggedness) {
++        return None;
++    }
++    let mut out: Vec<Component> = stack.iter().map(copy_component).collect();
++    for (role, index) in splines {
++        let Component::Spline { spline } = &stack[index] else {
++            return None;
++        };
++        match role {
++            Role::Offset => {
++                out[index] = Component::Spline {
++                    spline: shape_offset_root(spline, shape),
++                };
++            }
++            Role::Jaggedness if shape.jaggedness_scale != 1.0 => {
++                out[index] = Component::Spline {
++                    spline: scale_leaves(spline, shape.jaggedness_scale),
++                };
++            }
++            Role::Jaggedness | Role::Factor => {}
++        }
++    }
++    if let Some((from, to)) = shape.top_slide {
++        for (i, component) in stack.iter().enumerate() {
++            if let Component::Gradient { data } = component
++                && is_top_slide(data)
++            {
++                out[i] = Component::Gradient {
++                    data: leak(GradientData {
++                        axis: data.axis,
++                        tiling: data.tiling,
++                        from_coordinate: from,
++                        to_coordinate: to,
++                        from_value: data.from_value,
++                        to_value: data.to_value,
++                    }),
++                };
++            }
++        }
++    }
++    Some(leak_slice(out))
++}
++
++type Cache = HashMap<(usize, [u32; 6]), &'static BaseNoiseRouters>;
++
++static SHAPED: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
++
++/// The router `base` with the relief reshaped by `shape`. The result is cached per base and
++/// shape, so repeated calls cost nothing and leak nothing more. When the structure of `base` is
++/// not the expected one (a future Minecraft update), `base` is returned unchanged and a warning
++/// is logged.
++#[must_use]
++pub fn shaped(base: &'static BaseNoiseRouters, shape: &TerrainShape) -> &'static BaseNoiseRouters {
++    let key = (std::ptr::from_ref(base) as usize, shape.key());
++    let mut cache = SHAPED.lock().unwrap_or_else(PoisonError::into_inner);
++    if let Some(found) = cache.get(&key) {
++        return found;
++    }
++    let result = build(base, shape).unwrap_or_else(|| {
++        tracing::warn!(
++            "terrain shape: the noise router has an unexpected structure; using vanilla relief"
++        );
++        base
++    });
++    cache.insert(key, result);
++    result
++}
++
++fn build(
++    base: &'static BaseNoiseRouters,
++    shape: &TerrainShape,
++) -> Option<&'static BaseNoiseRouters> {
++    let noise = shape_stack(base.noise.full_component_stack, shape, true)?;
++    let surface = shape_stack(base.surface_estimator.full_component_stack, shape, false)?;
++    let multi = shape_stack(base.multi_noise.full_component_stack, shape, false)?;
++    Some(leak(BaseNoiseRouters {
++        noise: BaseNoiseRouter {
++            full_component_stack: noise,
++            barrier_noise: base.noise.barrier_noise,
++            fluid_level_floodedness_noise: base.noise.fluid_level_floodedness_noise,
++            fluid_level_spread_noise: base.noise.fluid_level_spread_noise,
++            lava_noise: base.noise.lava_noise,
++            erosion: base.noise.erosion,
++            depth: base.noise.depth,
++            final_density: base.noise.final_density,
++            vein_toggle: base.noise.vein_toggle,
++            vein_ridged: base.noise.vein_ridged,
++            vein_gap: base.noise.vein_gap,
++        },
++        surface_estimator: BaseSurfaceEstimator {
++            full_component_stack: surface,
++        },
++        multi_noise: BaseMultiNoiseRouter {
++            full_component_stack: multi,
++            temperature: base.multi_noise.temperature,
++            vegetation: base.multi_noise.vegetation,
++            continents: base.multi_noise.continents,
++            erosion: base.multi_noise.erosion,
++            depth: base.multi_noise.depth,
++            ridges: base.multi_noise.ridges,
++        },
++        vein: BaseVeinRouter {
++            full_component_stack: base.vein.full_component_stack,
++            vein_toggle: base.vein.vein_toggle,
++            vein_ridged: base.vein.vein_ridged,
++            vein_gap: base.vein.vein_gap,
++        },
++    }))
++}
++
++#[cfg(test)]
++mod tests {
++    use pumpkin_data::noise_router::OVERWORLD_BASE_NOISE_ROUTER;
++
++    use super::*;
++
++    #[test]
++    fn remap_is_continuous_and_vanilla_on_plains() {
++        let shape = TerrainShape {
++            peak_scale: 1.3,
++            valley_scale: 1.5,
++            ..TerrainShape::VANILLA
++        };
++        assert_eq!(shape.remap(0.0).0, 0.0);
++        assert!((shape.remap(0.17).0 - 0.17).abs() < 1e-6);
++        assert_eq!(shape.remap(0.1), (0.1, 1.0));
++        let up = shape.remap(1.0);
++        assert!((up.0 - (0.17 + 0.83 * 1.3)).abs() < 1e-5);
++        assert_eq!(up.1, 1.3);
++        assert_eq!(shape.remap(-0.2), (-0.3, 1.5));
++    }
++
++    #[test]
++    fn strength_is_zero_on_the_coast_and_full_inland() {
++        assert_eq!(land_strength(-0.5), 0.0);
++        assert_eq!(land_strength(-0.15), 0.0);
++        assert_eq!(land_strength(0.25), 1.0);
++        assert_eq!(land_strength(1.0), 1.0);
++        let mid = land_strength(0.05);
++        assert!(mid > 0.0 && mid < 1.0);
++    }
++
++    #[test]
++    fn vanilla_shape_is_vanilla() {
++        assert!(TerrainShape::VANILLA.is_vanilla());
++        let slide = TerrainShape {
++            top_slide: Some(VANILLA_SLIDE),
++            ..TerrainShape::VANILLA
++        };
++        assert!(slide.is_vanilla());
++        let taller = TerrainShape {
++            peak_scale: 1.1,
++            ..TerrainShape::VANILLA
++        };
++        assert!(!taller.is_vanilla());
++    }
++
++    #[test]
++    fn the_overworld_router_has_the_expected_relief_parts() {
++        let base = &OVERWORLD_BASE_NOISE_ROUTER;
++        let roles = |stack: &[Component]| {
++            let mut roles: Vec<Role> = find_splines(stack).into_iter().map(|(r, _)| r).collect();
++            roles.sort_by_key(|r| *r as u8);
++            roles
++        };
++        assert_eq!(
++            roles(base.noise.full_component_stack),
++            [Role::Offset, Role::Factor, Role::Jaggedness]
++        );
++        assert_eq!(
++            roles(base.surface_estimator.full_component_stack),
++            [Role::Offset, Role::Factor]
++        );
++        assert_eq!(roles(base.multi_noise.full_component_stack), [Role::Offset]);
++        let slides = |stack: &[Component]| {
++            stack
++                .iter()
++                .filter(|c| matches!(c, Component::Gradient { data } if is_top_slide(data)))
++                .count()
++        };
++        assert_eq!(slides(base.noise.full_component_stack), 1);
++        assert_eq!(slides(base.surface_estimator.full_component_stack), 1);
++    }
++
++    /// Height of the highest solid block (final density above 0) of a grid of columns.
++    fn surface_heights(
++        base: &'static BaseNoiseRouters,
++        seed: u64,
++        stride: i32,
++        n: i32,
++    ) -> Vec<i32> {
++        use pumpkin_util::math::vector3::Vector3;
++
++        use crate::generation::GlobalRandomConfig;
++        use crate::generation::noise::router::chunk_density_function::ChunkNoiseFunctionBuilderOptions;
++        use crate::generation::noise::router::chunk_noise_router::ChunkNoiseRouter;
++        use crate::generation::noise::router::proto_noise_router::ProtoNoiseRouters;
++
++        let random_config = GlobalRandomConfig::new(seed, false);
++        let proto = ProtoNoiseRouters::generate(base, &random_config);
++        let options = ChunkNoiseFunctionBuilderOptions::new(Vec::new(), Vec::new(), None);
++        let mut router = ChunkNoiseRouter::generate(&proto.noise, &options);
++        let mut heights = Vec::new();
++        for ix in 0..n {
++            for iz in 0..n {
++                let (x, z) = ((ix - n / 2) * stride, (iz - n / 2) * stride);
++                let top = (-64..320)
++                    .rev()
++                    .find(|&y| router.final_density(&Vector3::new(x, y, z)) > 0.0)
++                    .unwrap_or(-64);
++                heights.push(top);
++            }
++        }
++        heights
++    }
++
++    const TALL: TerrainShape = TerrainShape {
++        land_pivot: 0.12,
++        peak_scale: 1.22,
++        valley_scale: 1.4,
++        jaggedness_scale: 1.25,
++        top_slide: Some((304, 320)),
++    };
++
++    #[test]
++    fn a_tall_shape_raises_peaks_deepens_valleys_and_leaves_the_sea_alone() {
++        let mut vanilla_all = Vec::new();
++        let mut shaped_all = Vec::new();
++        for seed in [7u64, 1234] {
++            vanilla_all.extend(surface_heights(&OVERWORLD_BASE_NOISE_ROUTER, seed, 160, 40));
++            shaped_all.extend(surface_heights(
++                shaped(&OVERWORLD_BASE_NOISE_ROUTER, &TALL),
++                seed,
++                160,
++                40,
++            ));
++        }
++        let max = |v: &[i32]| *v.iter().max().unwrap();
++        let above = |v: &[i32], y: i32| v.iter().filter(|&&h| h > y).count();
++        let sea = |v: &[i32]| v.iter().filter(|&&h| h < 55).count();
++        println!(
++            "columns {}: max vanilla {} shaped {}; above 180: {} -> {}; above 230: {} -> {}; ocean columns {} -> {}",
++            vanilla_all.len(),
++            max(&vanilla_all),
++            max(&shaped_all),
++            above(&vanilla_all, 180),
++            above(&shaped_all, 180),
++            above(&vanilla_all, 230),
++            above(&shaped_all, 230),
++            sea(&vanilla_all),
++            sea(&shaped_all),
++        );
++        if let Ok(path) = std::env::var("RELIEF_DUMP") {
++            let rows: Vec<String> = vanilla_all
++                .iter()
++                .zip(&shaped_all)
++                .map(|(a, b)| format!("{a},{b}"))
++                .collect();
++            std::fs::write(path, rows.join("\n")).unwrap();
++        }
++        assert!(max(&shaped_all) > max(&vanilla_all), "no taller peak");
++        assert!(max(&shaped_all) < 320, "terrain hits the world limit");
++        assert!(
++            above(&shaped_all, 180) >= above(&vanilla_all, 180),
++            "fewer high columns"
++        );
++        // Deeper valleys sink a few shore columns below Y 55, but the sea stays the sea: the
++        // columns that were already below stay below, and only a few more join them.
++        let both_sea = vanilla_all
++            .iter()
++            .zip(&shaped_all)
++            .filter(|(a, b)| **a < 55 && **b < 55)
++            .count();
++        assert_eq!(
++            both_sea,
++            sea(&vanilla_all),
++            "a sea column came out above Y 55"
++        );
++        assert!(sea(&shaped_all) <= sea(&vanilla_all) + vanilla_all.len() / 25);
++        // Plains stay plains: most columns of the middle band are untouched.
++        let plains: Vec<(i32, i32)> = vanilla_all
++            .iter()
++            .zip(&shaped_all)
++            .filter(|(a, _)| (63..90).contains(*a))
++            .map(|(a, b)| (*a, *b))
++            .collect();
++        let moved = plains.iter().filter(|(a, b)| (a - b).abs() > 3).count();
++        assert!(
++            moved * 10 < plains.len(),
++            "plains moved: {moved} of {}",
++            plains.len()
++        );
++        assert!(shaped_all.iter().all(|&h| h <= 319));
++    }
++
++    #[test]
++    fn jaggedness_scale_roughens_the_peaks() {
++        let rugged = TerrainShape {
++            jaggedness_scale: 1.6,
++            ..TerrainShape::VANILLA
++        };
++        let base = surface_heights(&OVERWORLD_BASE_NOISE_ROUTER, 7, 160, 40);
++        let more = surface_heights(shaped(&OVERWORLD_BASE_NOISE_ROUTER, &rugged), 7, 160, 40);
++        assert!(base != more, "jaggedness changed nothing");
++        let max = |v: &[i32]| *v.iter().max().unwrap();
++        assert!(max(&more) >= max(&base));
++    }
++
++    #[test]
++    fn shaped_routers_are_cached() {
++        let shape = TerrainShape {
++            peak_scale: 1.15,
++            ..TerrainShape::VANILLA
++        };
++        let a = shaped(&OVERWORLD_BASE_NOISE_ROUTER, &shape);
++        let b = shaped(&OVERWORLD_BASE_NOISE_ROUTER, &shape);
++        assert!(std::ptr::eq(a, b));
++        assert!(!std::ptr::eq(a, &OVERWORLD_BASE_NOISE_ROUTER));
++    }
++}

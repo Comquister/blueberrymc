@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 20:42:14 -0300
+Subject: [PATCH 048/142] fix(inventory): a drag no longer sends the old cursor
+ back before its last packet
+
+The client sends a whole drag on release, already applied on its side. Every packet but
+the last repeats the cursor from before the drag, and its hash was recorded as what the
+client holds. For items whose components we hash differently that looked out of date, so
+the old cursor went back over the shrunk one; with the cursor left empty nothing ever
+corrected it.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ crates/pumpkin-core/src/entity/player.rs      |  6 +-
+ .../src/player/player_screen_handler.rs       | 71 ++++++++++++++++++-
+ .../pumpkin-inventory/src/screen_handler.rs   | 17 ++++-
+ 3 files changed, 88 insertions(+), 6 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index f1dd73963..2dcbfaf84 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -8880,7 +8880,11 @@ impl Player {
+             screen_handler.set_received_hash(key as usize, value);
+         }
+ 
+-        screen_handler.set_received_cursor_hash(packet.carried_item);
++        screen_handler.set_received_cursor_hash(
++            packet.carried_item,
++            packet.mode,
++            i32::from(packet.button),
++        );
+         screen_handler.enable_sync();
+ 
+         if not_in_sync {
+diff --git a/crates/pumpkin-inventory/src/player/player_screen_handler.rs b/crates/pumpkin-inventory/src/player/player_screen_handler.rs
+index afa77f72a..43ba720dc 100644
+--- a/crates/pumpkin-inventory/src/player/player_screen_handler.rs
++++ b/crates/pumpkin-inventory/src/player/player_screen_handler.rs
+@@ -275,6 +275,7 @@ mod tests {
+     use pumpkin_data::item::Item;
+     use pumpkin_data::sound::Sound;
+     use pumpkin_data::statistic::StatisticCategory;
++    use pumpkin_protocol::codec::item_stack_seralizer::OptionalItemStackHash;
+     use pumpkin_protocol::java::client::play::{
+         CSetContainerContent, CSetContainerProperty, CSetContainerSlot, CSetCursorItem,
+         CSetPlayerInventory, CSetSelectedSlot,
+@@ -283,9 +284,24 @@ mod tests {
+     use std::borrow::Cow;
+     use std::sync::Mutex;
+ 
++    /// Packets sent to the client since the last reset.
++    #[derive(Default)]
++    struct Sent(std::sync::atomic::AtomicUsize);
++
++    impl Sent {
++        fn count(&self) {
++            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        }
++
++        fn take(&self) -> usize {
++            self.0.swap(0, std::sync::atomic::Ordering::Relaxed)
++        }
++    }
++
+     struct TestPlayer {
+         inventory: Arc<PlayerInventory>,
+         creative: bool,
++        sent: Sent,
+     }
+ 
+     impl InventoryPlayer for TestPlayer {
+@@ -310,9 +326,15 @@ mod tests {
+             0
+         }
+         fn set_enchantment_seed(&self, _seed: i32) {}
+-        fn enqueue_inventory_packet(&self, _: &CSetContainerContent, _: Option<WindowType>) {}
+-        fn enqueue_slot_packet(&self, _: &CSetContainerSlot, _: Option<WindowType>, _: usize) {}
+-        fn enqueue_cursor_packet(&self, _: &CSetCursorItem) {}
++        fn enqueue_inventory_packet(&self, _: &CSetContainerContent, _: Option<WindowType>) {
++            self.sent.count();
++        }
++        fn enqueue_slot_packet(&self, _: &CSetContainerSlot, _: Option<WindowType>, _: usize) {
++            self.sent.count();
++        }
++        fn enqueue_cursor_packet(&self, _: &CSetCursorItem) {
++            self.sent.count();
++        }
+         fn enqueue_property_packet(&self, _: &CSetContainerProperty, _: Option<WindowType>) {}
+         fn enqueue_slot_set_packet(&self, _: &CSetPlayerInventory) {}
+         fn enqueue_set_held_item_packet(&self, _: &CSetSelectedSlot) {}
+@@ -331,10 +353,52 @@ mod tests {
+         let player = TestPlayer {
+             inventory: inv,
+             creative,
++            sent: Sent::default(),
+         };
+         (handler, player)
+     }
+ 
++    #[test]
++    fn a_drag_sends_nothing_before_its_last_packet() {
++        let (mut handler, player) = make_handler(false);
++        let client = Arc::new(TestPlayer {
++            inventory: player.inventory.clone(),
++            creative: false,
++            sent: Sent::default(),
++        });
++        let sync = Arc::new(crate::sync_handler::SyncHandler::new());
++        sync.store_player(client.clone());
++        handler.update_sync_handler(sync);
++        handler
++            .get_slot(9)
++            .set_stack(ItemStack::new(3, &Item::STONE));
++        handler.on_slot_click(9, 0, SlotActionType::Pickup, &player);
++        handler.sync_state();
++        client.sent.take();
++
++        // Start, two slots, end. The client's cursor hash never matches, as happens with items
++        // whose components we hash differently.
++        for (slot, button) in [(-999, 0), (10, 1), (11, 1), (-999, 2)] {
++            handler.disable_sync();
++            handler.on_slot_click(slot, button, SlotActionType::QuickCraft, &player);
++            let hash = OptionalItemStackHash(None);
++            handler.set_received_cursor_hash(hash, SlotActionType::QuickCraft, button);
++            handler.enable_sync();
++            // The player's tick may run between two packets of the same drag.
++            handler.send_content_updates();
++            if button != 2 {
++                assert_eq!(
++                    client.sent.take(),
++                    0,
++                    "sent during the drag, at slot {slot}"
++                );
++            }
++        }
++        assert!(client.sent.take() > 0, "the end of the drag is synced");
++        assert_eq!(handler.get_slot(10).get_stack().item_count, 1);
++        assert_eq!(handler.get_slot(11).get_stack().item_count, 1);
++    }
++
+     #[test]
+     fn binding_curse_blocks_non_creative_unequip_and_ctrl_q_hang() {
+         let (mut handler, survival_player) = make_handler(false);
+@@ -368,6 +432,7 @@ mod tests {
+         let creative_player = TestPlayer {
+             inventory: survival_player.inventory,
+             creative: true,
++            sent: Sent::default(),
+         };
+         handler.on_slot_click(5, 0, SlotActionType::QuickMove, &creative_player);
+         assert!(handler.get_slot(5).get_stack().is_empty());
+diff --git a/crates/pumpkin-inventory/src/screen_handler.rs b/crates/pumpkin-inventory/src/screen_handler.rs
+index f725c5096..9bf9c2563 100644
+--- a/crates/pumpkin-inventory/src/screen_handler.rs
++++ b/crates/pumpkin-inventory/src/screen_handler.rs
+@@ -382,8 +382,21 @@ pub trait ScreenHandler: Send + Sync {
+         behaviour.previous_tracked_stacks[slot].set_received_stack(stack);
+     }
+ 
+-    /// Records a received cursor hash (for sync tracking).
+-    fn set_received_cursor_hash(&mut self, hash: OptionalItemStackHash) {
++    /// Records the cursor the client says it holds after the click `action`/`button`.
++    ///
++    /// A drag is sent whole when the button is released, already applied on the client's side, and
++    /// only its last packet changes anything here: the others repeat the cursor from before the
++    /// drag. Recording those (a hash, which we may fail to confirm) would send that old cursor
++    /// over the one the client has already shrunk.
++    fn set_received_cursor_hash(
++        &mut self,
++        hash: OptionalItemStackHash,
++        action: SlotActionType,
++        button: i32,
++    ) {
++        if action == SlotActionType::QuickCraft && button & 3 != 2 {
++            return;
++        }
+         let behaviour = self.get_behaviour_mut();
+         behaviour.previous_cursor_stack.set_received_hash(hash);
+     }

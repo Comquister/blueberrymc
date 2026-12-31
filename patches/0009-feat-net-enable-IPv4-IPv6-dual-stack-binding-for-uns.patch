@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:23:43 -0300
+Subject: [PATCH 009/142] feat(net): enable IPv4+IPv6 dual-stack binding for
+ unspecified IPv6 addresses
+
+---
+ Cargo.toml                                    |  1 +
+ crates/pumpkin-core/Cargo.toml                |  1 +
+ crates/pumpkin-core/src/lib.rs                |  5 +-
+ .../src/net/bedrock/nethernet/endpoint.rs     |  7 +-
+ crates/pumpkin-core/src/net/management/mod.rs |  3 +-
+ crates/pumpkin-core/src/net/mod.rs            |  1 +
+ crates/pumpkin-core/src/net/query.rs          |  2 +-
+ crates/pumpkin-core/src/net/socket.rs         | 94 +++++++++++++++++++
+ 8 files changed, 104 insertions(+), 10 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/net/socket.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index a02bd1d40..8cd496652 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -299,6 +299,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features =
+     "std",
+ ] }
+ slotmap = { version = "1.1", default-features = false, features = ["std"] }
++socket2 = { version = "0.6", default-features = false }
+ time = { version = "0.3", default-features = false, features = ["std"] }
+ arc-swap = { version = "1.9", default-features = false }
+ tokio-util = { version = "0.7.20", default-features = false }
+diff --git a/crates/pumpkin-core/Cargo.toml b/crates/pumpkin-core/Cargo.toml
+index 008d336ec..eab9492cf 100644
+--- a/crates/pumpkin-core/Cargo.toml
++++ b/crates/pumpkin-core/Cargo.toml
+@@ -28,6 +28,7 @@ pumpkin-gametest = { path = "../pumpkin-gametest" }
+ 
+ dashmap.workspace = true
+ crossbeam.workspace = true
++socket2.workspace = true
+ uuid.workspace = true
+ tokio = { workspace = true, features = [
+     "macros",
+diff --git a/crates/pumpkin-core/src/lib.rs b/crates/pumpkin-core/src/lib.rs
+index 884bcd814..86ba4c96b 100644
+--- a/crates/pumpkin-core/src/lib.rs
++++ b/crates/pumpkin-core/src/lib.rs
+@@ -402,7 +402,7 @@ impl PumpkinServer {
+     }
+ 
+     async fn bind_java(address: SocketAddr) -> Result<TcpListener, ServerSetupError> {
+-        TcpListener::bind(address).await.map_err(|e| {
++        net::socket::bind_tcp_listener(address).await.map_err(|e| {
+             match e.kind() {
+                 ErrorKind::AddrInUse => {
+                     error!("Make sure another instance of the server isn't already running");
+@@ -634,7 +634,8 @@ impl PumpkinServer {
+             // Branch for TCP connections (Java Edition)
+             tcp_result = resolve_some(self.tcp_listener.as_ref(), tokio::net::TcpListener::accept) => {
+                 match tcp_result {
+-                    Ok((connection, client_addr)) => {
++                    Ok((connection, raw_client_addr)) => {
++                        let client_addr = net::socket::normalize_peer_addr(raw_client_addr);
+                         if let Err(e) = connection.set_nodelay(true) {
+                             warn!("Failed to set TCP_NODELAY: {e}");
+                         }
+diff --git a/crates/pumpkin-core/src/net/bedrock/nethernet/endpoint.rs b/crates/pumpkin-core/src/net/bedrock/nethernet/endpoint.rs
+index fc1201df0..713841d0f 100644
+--- a/crates/pumpkin-core/src/net/bedrock/nethernet/endpoint.rs
++++ b/crates/pumpkin-core/src/net/bedrock/nethernet/endpoint.rs
+@@ -14,10 +14,7 @@ use axum::{
+ use pumpkin_auth::{jwt::Jwks, p384::ecdsa::SigningKey};
+ use pumpkin_world::{CURRENT_BEDROCK_MC_PROTOCOL, CURRENT_BEDROCK_MC_VERSION};
+ use serde::Serialize;
+-use tokio::{
+-    net::TcpListener,
+-    sync::{Mutex, OnceCell, mpsc},
+-};
++use tokio::sync::{Mutex, OnceCell, mpsc};
+ use tracing::{debug, info, trace, warn};
+ 
+ use crate::server::Server;
+@@ -46,7 +43,7 @@ impl NetherNetListener {
+     ) -> std::io::Result<Self> {
+         let config = &server.advanced_config.networking.bedrock.nethernet;
+         let address = config.address;
+-        let listener = TcpListener::bind(address).await?;
++        let listener = crate::net::socket::bind_tcp_listener(address).await?;
+         let local_addr = listener.local_addr()?;
+         let ice_router = Arc::new(
+             IceRouter::bind(
+diff --git a/crates/pumpkin-core/src/net/management/mod.rs b/crates/pumpkin-core/src/net/management/mod.rs
+index d60c96215..72b5bfa0c 100644
+--- a/crates/pumpkin-core/src/net/management/mod.rs
++++ b/crates/pumpkin-core/src/net/management/mod.rs
+@@ -26,7 +26,6 @@ use futures::{SinkExt, StreamExt};
+ use pumpkin_config::networking::management::ManagementServerConfig;
+ use pumpkin_data::packet::CURRENT_MC_VERSION;
+ use serde_json::Value;
+-use tokio::net::TcpListener;
+ use tracing::{debug, error, info, warn};
+ 
+ use crate::server::Server;
+@@ -53,7 +52,7 @@ impl ManagementServer {
+         }
+ 
+         let address = config.address;
+-        let listener = match TcpListener::bind(address).await {
++        let listener = match crate::net::socket::bind_tcp_listener(address).await {
+             Ok(listener) => listener,
+             Err(e) => {
+                 error!("Failed to bind management server on {address}: {e}");
+diff --git a/crates/pumpkin-core/src/net/mod.rs b/crates/pumpkin-core/src/net/mod.rs
+index 98c731337..0dd0f0bee 100644
+--- a/crates/pumpkin-core/src/net/mod.rs
++++ b/crates/pumpkin-core/src/net/mod.rs
+@@ -42,6 +42,7 @@ pub use packet_limiter::PacketRateLimiter;
+ pub mod management;
+ mod proxy;
+ pub mod query;
++pub mod socket;
+ 
+ #[derive(Deserialize, Debug)]
+ pub struct GameProfile {
+diff --git a/crates/pumpkin-core/src/net/query.rs b/crates/pumpkin-core/src/net/query.rs
+index 64b44841b..f1d5e6077 100644
+--- a/crates/pumpkin-core/src/net/query.rs
++++ b/crates/pumpkin-core/src/net/query.rs
+@@ -18,7 +18,7 @@ use tracing::{error, info};
+ use crate::server::Server;
+ 
+ pub async fn start_query_handler(server: Arc<Server>, query_addr: SocketAddr) {
+-    let Ok(socket) = UdpSocket::bind(query_addr).await else {
++    let Ok(socket) = crate::net::socket::bind_udp_socket(query_addr).await else {
+         error!("Unable to bind query UDP socket");
+         return;
+     };
+diff --git a/crates/pumpkin-core/src/net/socket.rs b/crates/pumpkin-core/src/net/socket.rs
+new file mode 100644
+index 000000000..40e9ffc8b
+--- /dev/null
++++ b/crates/pumpkin-core/src/net/socket.rs
+@@ -0,0 +1,94 @@
++use std::net::{IpAddr, SocketAddr};
++
++use socket2::{Domain, Protocol, Socket, Type};
++use tokio::net::{TcpListener, UdpSocket};
++
++/// Binds a TCP listener to `address`.
++///
++/// When `address` is the unspecified IPv6 address (`::`), dual-stack mode (`IPV6_V6ONLY = false`)
++/// is explicitly enabled so both IPv4 and IPv6 clients can connect on platforms like Windows where
++/// IPv6 sockets default to IPv6-only.
++pub async fn bind_tcp_listener(address: SocketAddr) -> std::io::Result<TcpListener> {
++    if let SocketAddr::V6(v6) = address
++        && v6.ip().is_unspecified()
++    {
++        let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
++        socket.set_only_v6(false)?;
++        #[cfg(unix)]
++        socket.set_reuse_address(true)?;
++        socket.set_nonblocking(true)?;
++        socket.bind(&address.into())?;
++        socket.listen(1024)?;
++        let std_listener: std::net::TcpListener = socket.into();
++        return TcpListener::from_std(std_listener);
++    }
++
++    TcpListener::bind(address).await
++}
++
++/// Binds a UDP socket to `address`, enabling dual-stack (`IPV6_V6ONLY = false`) for `::`.
++pub async fn bind_udp_socket(address: SocketAddr) -> std::io::Result<UdpSocket> {
++    if let SocketAddr::V6(v6) = address
++        && v6.ip().is_unspecified()
++    {
++        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
++        socket.set_only_v6(false)?;
++        socket.set_nonblocking(true)?;
++        socket.bind(&address.into())?;
++        let std_socket: std::net::UdpSocket = socket.into();
++        return UdpSocket::from_std(std_socket);
++    }
++
++    UdpSocket::bind(address).await
++}
++
++/// Converts IPv4-mapped IPv6 peer addresses (`::ffff:a.b.c.d`) back into plain IPv4 addresses.
++#[must_use]
++pub const fn normalize_peer_addr(addr: SocketAddr) -> SocketAddr {
++    match addr {
++        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
++            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
++            None => addr,
++        },
++        SocketAddr::V4(_) => addr,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::net::{Ipv4Addr, Ipv6Addr};
++
++    use tokio::net::TcpStream;
++
++    use super::*;
++
++    #[tokio::test]
++    async fn dual_stack_tcp_accepts_ipv4_and_ipv6() -> std::io::Result<()> {
++        let listener = bind_tcp_listener(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)).await?;
++        let port = listener.local_addr()?.port();
++
++        let v4_connect = TcpStream::connect((Ipv4Addr::LOCALHOST, port));
++        let (v4_accept, v4_client) = tokio::join!(listener.accept(), v4_connect);
++        let (_stream, peer_v4) = v4_accept?;
++        let _client = v4_client?;
++        assert_eq!(normalize_peer_addr(peer_v4).ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
++
++        let v6_connect = TcpStream::connect((Ipv6Addr::LOCALHOST, port));
++        let (v6_accept, v6_client) = tokio::join!(listener.accept(), v6_connect);
++        let (_stream, peer_v6) = v6_accept?;
++        let _client = v6_client?;
++        assert_eq!(normalize_peer_addr(peer_v6).ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
++
++        Ok(())
++    }
++
++    #[test]
++    fn normalizes_ipv4_mapped_v6_address() {
++        let mapped = Ipv4Addr::new(192, 168, 1, 10).to_ipv6_mapped();
++        let addr = SocketAddr::new(IpAddr::V6(mapped), 25565);
++        assert_eq!(
++            normalize_peer_addr(addr),
++            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 25565)
++        );
++    }
++}

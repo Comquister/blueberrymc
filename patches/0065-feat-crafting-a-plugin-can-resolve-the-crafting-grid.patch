@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:38:51 -0300
+Subject: [PATCH 065/142] feat(crafting): a plugin can resolve the crafting
+ grid (custom results, keep vanilla recipes out)
+
+Recipes match on the item's registry key alone, so an item that is a vanilla item with other
+components (a custom ingot on iron_ingot) is a plain ingredient to every vanilla recipe, and a
+recipe of a plugin cannot ask for it or make an item with components. match_crafting_recipe now asks
+crafting::grid_hook first, with the width, height and the whole stacks of the grid: Vanilla keeps the
+usual recipes, Deny makes nothing, Result makes a stack with its components (taking it uses one item
+of every filled slot, with optional remainders). It covers the crafting table, the 2x2 grid of the
+inventory and the crafter. No hook installed keeps vanilla behaviour.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../src/crafting/crafting_screen_handler.rs   | 12 +++
+ .../src/crafting/grid_hook.rs                 | 73 +++++++++++++++++++
+ crates/pumpkin-inventory/src/crafting/mod.rs  |  1 +
+ 3 files changed, 86 insertions(+)
+ create mode 100644 crates/pumpkin-inventory/src/crafting/grid_hook.rs
+
+diff --git a/crates/pumpkin-inventory/src/crafting/crafting_screen_handler.rs b/crates/pumpkin-inventory/src/crafting/crafting_screen_handler.rs
+index 3692f89b8..73d7b0cd0 100644
+--- a/crates/pumpkin-inventory/src/crafting/crafting_screen_handler.rs
++++ b/crates/pumpkin-inventory/src/crafting/crafting_screen_handler.rs
+@@ -1028,6 +1028,18 @@ pub fn match_crafting_recipe(
+     if count == 0 {
+         return None;
+     }
++    if super::grid_hook::installed() {
++        let grid: Vec<ItemStack> = (0..inventory.size())
++            .map(|i| inventory.get_stack(i))
++            .collect();
++        match super::grid_hook::resolve(inventory_width, inventory.get_height(), &grid) {
++            super::grid_hook::GridOutcome::Vanilla => {}
++            super::grid_hook::GridOutcome::Deny => return None,
++            super::grid_hook::GridOutcome::Result { stack, remaining } => {
++                return Some(RecipeResult::from_stack(stack, remaining));
++            }
++        }
++    }
+     let input_width = bottom_x + 1 - top_x;
+     let input_height = bottom_y + 1 - top_y;
+ 
+diff --git a/crates/pumpkin-inventory/src/crafting/grid_hook.rs b/crates/pumpkin-inventory/src/crafting/grid_hook.rs
+new file mode 100644
+index 000000000..e87a4cf73
+--- /dev/null
++++ b/crates/pumpkin-inventory/src/crafting/grid_hook.rs
+@@ -0,0 +1,73 @@
++//! A hook a plugin installs to decide what a crafting grid makes, before the vanilla recipes are
++//! looked at. Recipes match on the item's registry key alone, so an item that is the same vanilla
++//! item with other components (a custom ingot drawn on `iron_ingot`) is a plain ingredient to every
++//! vanilla recipe and cannot be asked for by a recipe of its own. The hook sees the whole stacks.
++
++use std::sync::OnceLock;
++
++use pumpkin_data::item_stack::ItemStack;
++
++/// What the hook decided for one grid.
++#[derive(Clone)]
++pub enum GridOutcome {
++    /// Not the hook's grid: the vanilla and dynamic recipes decide.
++    Vanilla,
++    /// The grid makes nothing, whatever the vanilla recipes would say (an ingredient the hook
++    /// keeps out of vanilla recipes).
++    Deny,
++    /// The grid makes `stack` (components included). Taking it uses one item of every filled
++    /// slot, like a vanilla recipe; `remaining[slot]` is what is left in a slot instead of
++    /// nothing (leave `None` for the item's own crafting remainder).
++    Result {
++        stack: ItemStack,
++        remaining: Option<Vec<Option<ItemStack>>>,
++    },
++}
++
++type Hook = Box<dyn Fn(usize, usize, &[ItemStack]) -> GridOutcome + Send + Sync>;
++
++static HOOK: OnceLock<Hook> = OnceLock::new();
++
++/// Installs the hook (first call wins). It gets the grid's width, height and its slots row by row
++/// (empty slots are empty stacks), every time a grid is looked at: on each change of a crafting
++/// table, of the 2x2 grid of the inventory and of a crafter. Keep it quick.
++pub fn set_hook(
++    hook: impl Fn(usize, usize, &[ItemStack]) -> GridOutcome + Send + Sync + 'static,
++) -> bool {
++    HOOK.set(Box::new(hook)).is_ok()
++}
++
++/// Whether a hook is installed (callers skip building the grid when not).
++#[must_use]
++pub fn installed() -> bool {
++    HOOK.get().is_some()
++}
++
++/// Asks the hook about a grid; [`GridOutcome::Vanilla`] when there is none.
++#[must_use]
++pub fn resolve(width: usize, height: usize, grid: &[ItemStack]) -> GridOutcome {
++    HOOK.get()
++        .map_or(GridOutcome::Vanilla, |hook| hook(width, height, grid))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_hook_answers_and_defaults_to_vanilla() {
++        // A grid 7 wide never happens in the game, so the process-wide hook leaves the other tests alone.
++        assert!(set_hook(|width, _, _| {
++            if width == 7 {
++                GridOutcome::Deny
++            } else {
++                GridOutcome::Vanilla
++            }
++        }));
++        assert!(installed());
++        assert!(!set_hook(|_, _, _| GridOutcome::Vanilla), "the first call wins");
++        let grid = vec![ItemStack::EMPTY.clone(); 9];
++        assert!(matches!(resolve(7, 1, &grid), GridOutcome::Deny));
++        assert!(matches!(resolve(3, 3, &grid), GridOutcome::Vanilla));
++    }
++}
+diff --git a/crates/pumpkin-inventory/src/crafting/mod.rs b/crates/pumpkin-inventory/src/crafting/mod.rs
+index 0b8dae067..08ea0d0ce 100644
+--- a/crates/pumpkin-inventory/src/crafting/mod.rs
++++ b/crates/pumpkin-inventory/src/crafting/mod.rs
+@@ -7,5 +7,6 @@
+ 
+ pub mod crafting_inventory;
+ pub mod crafting_screen_handler;
++pub mod grid_hook;
+ pub mod recipe_provider;
+ pub mod recipes;

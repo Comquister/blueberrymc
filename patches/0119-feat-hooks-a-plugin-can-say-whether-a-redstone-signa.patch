@@ -1,0 +1,831 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 04:28:59 -0300
+Subject: [PATCH 119/142] feat(hooks): a plugin can say whether a redstone
+ signal may act
+
+Asked only where there is a signal, by a piston for every cell it would move
+through and by an observer before it pulses. With no plugin the game behaves
+as before.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+ .../src/block/blocks/piston/mod.rs            |  21 +
+ .../blocks/redstone/abstract_redstone_gate.rs |   9 +-
+ .../src/block/blocks/redstone/comparator.rs   |   7 +-
+ .../src/block/blocks/redstone/mod.rs          |  52 ++-
+ .../src/block/blocks/redstone/observer.rs     |  15 +-
+ .../blocks/redstone/rails/powered_rail.rs     |  26 +-
+ .../block/blocks/redstone/redstone_wire.rs    |  15 +-
+ crates/pumpkin-core/src/hooks.rs              |  16 +-
+ crates/pumpkin-core/src/world/tests/mod.rs    |   1 +
+ .../src/world/tests/redstone_gate_tests.rs    | 366 ++++++++++++++++++
+ 10 files changed, 480 insertions(+), 48 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/world/tests/redstone_gate_tests.rs
+
+diff --git a/crates/pumpkin-core/src/block/blocks/piston/mod.rs b/crates/pumpkin-core/src/block/blocks/piston/mod.rs
+index 523af9996..408980c34 100644
+--- a/crates/pumpkin-core/src/block/blocks/piston/mod.rs
++++ b/crates/pumpkin-core/src/block/blocks/piston/mod.rs
+@@ -79,6 +79,27 @@ impl<'a> PistonHandler<'a> {
+     }
+ 
+     pub fn calculate_push(&mut self) -> bool {
++        self.collect_push() && self.within_reach()
++    }
++
++    /// Whether every cell the move touches is within reach of the piston (`hooks::REDSTONE`): it
++    /// moves nothing into or out of where its signal may not go.
++    fn within_reach(&self) -> bool {
++        let block = self.world.get_block(&self.pos_from);
++        let passes = |cell: BlockPos| {
++            crate::hooks::redstone_passes(self.world, &self.pos_from, block, &cell)
++        };
++        let motion = self.motion_direction.to_offset();
++        // `retracted` is the piston's state before the move: it is extending, and the head comes out.
++        (!self.retracted || passes(self.pos_from.offset(self.piston_direction.to_offset())))
++            && self
++                .moved_blocks
++                .iter()
++                .all(|&cell| passes(cell) && passes(cell.offset(motion)))
++            && self.broken_blocks.iter().all(|&cell| passes(cell))
++    }
++
++    fn collect_push(&mut self) -> bool {
+         self.moved_blocks.clear();
+         self.broken_blocks.clear();
+         let (block, block_state) = self.get_block_and_state(&self.pos_to);
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/abstract_redstone_gate.rs b/crates/pumpkin-core/src/block/blocks/redstone/abstract_redstone_gate.rs
+index 8548551ee..b05c5d1c3 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/abstract_redstone_gate.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/abstract_redstone_gate.rs
+@@ -19,7 +19,7 @@ use crate::{
+     world::World,
+ };
+ 
+-use super::{get_redstone_power, is_diode};
++use super::{get_redstone_power, is_diode, passed};
+ 
+ pub trait RedstoneGateBlockProperties {
+     fn is_powered(&self) -> bool;
+@@ -226,7 +226,7 @@ pub fn get_power<T: BlockProperties + RedstoneGateBlockProperties + Send>(
+     } else {
+         source_level.max(if source_block == &Block::REDSTONE_WIRE {
+             let props = RedstoneWireLikeProperties::from_state_id(source_state.id);
+-            props.power
++            passed(world, &source_pos, source_block, &pos, props.power)
+         } else {
+             0
+         })
+@@ -243,7 +243,7 @@ pub fn get_power_on_side(
+     let (side_block, side_state) = world.get_block_and_state(&side_pos);
+     let side_direction = side.to_block_direction();
+ 
+-    if only_gate {
++    let power = if only_gate {
+         if is_diode(side_block) {
+             world.block_registry.get_strong_redstone_power(
+                 side_block,
+@@ -273,5 +273,6 @@ pub fn get_power_on_side(
+         )
+     } else {
+         0
+-    }
++    };
++    passed(world, &side_pos, side_block, pos, power)
+ }
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/comparator.rs b/crates/pumpkin-core/src/block/blocks/redstone/comparator.rs
+index a2b2ee365..ff490907a 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/comparator.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/comparator.rs
+@@ -217,7 +217,7 @@ impl RedstoneGateBlock<ComparatorLikeProperties> for ComparatorBlock {
+         let (target_block, target_state) = world.get_block_and_state(&target_pos);
+ 
+         if target_state.has_analog_output_signal() {
+-            result_signal = world
++            let output = world
+                 .block_registry
+                 .get_pumpkin_block(target_block.id)
+                 .and_then(|pumpkin_block| {
+@@ -230,6 +230,7 @@ impl RedstoneGateBlock<ComparatorLikeProperties> for ComparatorBlock {
+                     })
+                 })
+                 .unwrap_or(0);
++            result_signal = super::passed(world, &target_pos, target_block, &pos, output);
+         } else if result_signal < 15 && target_state.is_solid_block() {
+             target_pos = target_pos.offset(facing.to_offset());
+             let (target_block, target_state) = world.get_block_and_state(&target_pos);
+@@ -261,7 +262,9 @@ impl RedstoneGateBlock<ComparatorLikeProperties> for ComparatorBlock {
+                 (None, None) => None,
+             };
+ 
+-            if let Some(signal) = item_frame_or_block_signal {
++            if let Some(signal) = item_frame_or_block_signal
++                && crate::hooks::redstone_passes(world, &target_pos, target_block, &pos)
++            {
+                 result_signal = signal as u8;
+             }
+         }
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/mod.rs b/crates/pumpkin-core/src/block/blocks/redstone/mod.rs
+index 04fadb6ec..d7ca96dcb 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/mod.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/mod.rs
+@@ -35,6 +35,11 @@ pub mod dispenser;
+ /// Strongest redstone signal (`Redstone.SIGNAL_MAX`).
+ pub const SIGNAL_MAX: u8 = 15;
+ 
++/// The block looking at `pos` from the `facing` side of it.
++fn reader(pos: &BlockPos, facing: BlockDirection) -> BlockPos {
++    pos.offset(facing.opposite().to_offset())
++}
++
+ pub fn is_emitting_redstone_power(
+     block: &Block,
+     state: &BlockState,
+@@ -42,8 +47,9 @@ pub fn is_emitting_redstone_power(
+     pos: &BlockPos,
+     facing: BlockDirection,
+ ) -> bool {
+-    get_weak_power(block, state, world, pos, facing, true) > 0
+-        || (state.is_solid_block() && get_max_strong_power(world, pos, true) > 0)
++    let to = reader(pos, facing);
++    get_weak_power(block, state, world, pos, facing, true, &to) > 0
++        || (state.is_solid_block() && get_max_strong_power(world, pos, true, &to) > 0)
+ }
+ 
+ pub fn get_redstone_power(
+@@ -53,11 +59,12 @@ pub fn get_redstone_power(
+     pos: &BlockPos,
+     facing: BlockDirection,
+ ) -> u8 {
+-    let weak_power = get_weak_power(block, state, world, pos, facing, true);
++    let to = reader(pos, facing);
++    let weak_power = get_weak_power(block, state, world, pos, facing, true, &to);
+     if weak_power >= SIGNAL_MAX || !state.is_solid_block() {
+         return weak_power;
+     }
+-    weak_power.max(get_max_strong_power(world, pos, true))
++    weak_power.max(get_max_strong_power(world, pos, true, &to))
+ }
+ 
+ pub fn get_redstone_power_no_dust(
+@@ -67,21 +74,23 @@ pub fn get_redstone_power_no_dust(
+     pos: BlockPos,
+     facing: BlockDirection,
+ ) -> u8 {
+-    let weak_power = get_weak_power(block, state, world, &pos, facing, false);
++    let to = reader(&pos, facing);
++    let weak_power = get_weak_power(block, state, world, &pos, facing, false, &to);
+     if weak_power >= SIGNAL_MAX || !state.is_solid_block() {
+         return weak_power;
+     }
+-    weak_power.max(get_max_strong_power(world, &pos, false))
++    weak_power.max(get_max_strong_power(world, &pos, false, &to))
+ }
+ 
+ /// Stops at the first full signal, like vanilla `getDirectSignalTo`: nothing is stronger.
+-pub fn get_max_strong_power(world: &World, pos: &BlockPos, dust_power: bool) -> u8 {
++/// `to` is the block reading the signal through the one at `pos`.
++pub fn get_max_strong_power(world: &World, pos: &BlockPos, dust_power: bool, to: &BlockPos) -> u8 {
+     let mut max_power = 0;
+     for side in BlockDirection::all() {
+         let side_pos = pos.offset(side.to_offset());
+         let (block, state) = world.get_block_and_state(&side_pos);
+         max_power = max_power.max(get_strong_power(
+-            block, state, world, &side_pos, side, dust_power,
++            block, state, world, &side_pos, side, dust_power, to,
+         ));
+         if max_power >= SIGNAL_MAX {
+             break;
+@@ -96,12 +105,22 @@ pub fn get_max_weak_power(world: &World, pos: &BlockPos, dust_power: bool) -> u8
+         let side_pos = pos.offset(side.to_offset());
+         let (block, state) = world.get_block_and_state(&side_pos);
+         max_power = max_power.max(get_weak_power(
+-            block, state, world, &side_pos, side, dust_power,
++            block, state, world, &side_pos, side, dust_power, pos,
+         ));
+     }
+     max_power
+ }
+ 
++/// The signal of `block` at `from` on its way to `to`, unless a plugin holds it back
++/// (`hooks::REDSTONE`, asked only when there is a signal).
++pub(crate) fn passed(world: &World, from: &BlockPos, block: &Block, to: &BlockPos, power: u8) -> u8 {
++    if power > 0 && !crate::hooks::redstone_passes(world, from, block, to) {
++        0
++    } else {
++        power
++    }
++}
++
+ fn get_weak_power(
+     block: &Block,
+     state: &BlockState,
+@@ -109,13 +128,15 @@ fn get_weak_power(
+     pos: &BlockPos,
+     side: BlockDirection,
+     dust_power: bool,
++    to: &BlockPos,
+ ) -> u8 {
+     if !dust_power && block == &Block::REDSTONE_WIRE {
+         return 0;
+     }
+-    world
++    let power = world
+         .block_registry
+-        .get_weak_redstone_power(block, world, pos, state, side)
++        .get_weak_redstone_power(block, world, pos, state, side);
++    passed(world, pos, block, to, power)
+ }
+ 
+ fn get_strong_power(
+@@ -125,13 +146,15 @@ fn get_strong_power(
+     pos: &BlockPos,
+     side: BlockDirection,
+     dust_power: bool,
++    to: &BlockPos,
+ ) -> u8 {
+     if !dust_power && block == &Block::REDSTONE_WIRE {
+         return 0;
+     }
+-    world
++    let power = world
+         .block_registry
+-        .get_strong_redstone_power(block, world, pos, state, side)
++        .get_strong_redstone_power(block, world, pos, state, side);
++    passed(world, pos, block, to, power)
+ }
+ 
+ pub fn block_receives_redstone_power(world: &World, pos: &BlockPos) -> bool {
+@@ -158,7 +181,8 @@ pub fn diode_get_input_strength(world: &World, pos: &BlockPos, facing: BlockDire
+         return power;
+     }
+     power.max(if input_block == &Block::REDSTONE_WIRE {
+-        RedstoneWireLikeProperties::from_state_id(input_state.id).power
++        let wire = RedstoneWireLikeProperties::from_state_id(input_state.id).power;
++        passed(world, &input_pos, input_block, pos, wire)
+     } else {
+         0
+     })
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/observer.rs b/crates/pumpkin-core/src/block/blocks/redstone/observer.rs
+index 7ca51e8bc..2a113f2cf 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/observer.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/observer.rs
+@@ -34,7 +34,12 @@ impl BlockBehaviour for ObserverBlock {
+                 props.to_state_id(args.block),
+                 BlockFlags::NOTIFY_LISTENERS,
+             );
+-        } else {
++        } else if crate::hooks::redstone_passes(
++            args.world,
++            args.position,
++            args.block,
++            args.position,
++        ) {
+             props.powered = true;
+             args.world.set_block_state(
+                 args.position,
+@@ -43,6 +48,8 @@ impl BlockBehaviour for ObserverBlock {
+             );
+             args.world
+                 .schedule_block_tick(args.block, *args.position, 2, TickPriority::Normal);
++        } else {
++            return;
+         }
+         Self::update_neighbors(args.world, args.block, args.position, props);
+     }
+@@ -58,6 +65,12 @@ impl BlockBehaviour for ObserverBlock {
+             && !args
+                 .world
+                 .is_block_tick_scheduled(args.position, &Block::OBSERVER)
++            && crate::hooks::redstone_passes(
++                args.world,
++                args.position,
++                &Block::OBSERVER,
++                args.position,
++            )
+         {
+             Self::schedule_tick(args.world, args.position, args.neighbor_position);
+         }
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/rails/powered_rail.rs b/crates/pumpkin-core/src/block/blocks/redstone/rails/powered_rail.rs
+index 2f060f9f2..be4a9b220 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/rails/powered_rail.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/rails/powered_rail.rs
+@@ -173,26 +173,12 @@ impl PoweredRailBlock {
+             _ => return false,
+         }
+ 
+-        if self.is_powered_at_position(
+-            world,
+-            rail_block,
+-            &BlockPos::new(x, y, z),
+-            direction,
+-            distance,
+-            next_shape,
+-        ) {
+-            return true;
+-        }
+-
+-        check_down
+-            && self.is_powered_at_position(
+-                world,
+-                rail_block,
+-                &BlockPos::new(x, y - 1, z),
+-                direction,
+-                distance,
+-                next_shape,
+-            )
++        // Each rail hands the power on to the one beside it: the gate hears every hop.
++        let reaches = |next: BlockPos| {
++            self.is_powered_at_position(world, rail_block, &next, direction, distance, next_shape)
++                && crate::hooks::redstone_passes(world, &next, rail_block, pos)
++        };
++        reaches(BlockPos::new(x, y, z)) || (check_down && reaches(BlockPos::new(x, y - 1, z)))
+     }
+ 
+     fn is_powered_at_position(
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/redstone_wire.rs b/crates/pumpkin-core/src/block/blocks/redstone/redstone_wire.rs
+index 8e6931f61..89dacd5bb 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/redstone_wire.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/redstone_wire.rs
+@@ -20,7 +20,7 @@ use crate::block::{
+ };
+ use crate::world::World;
+ 
+-use super::get_redstone_power_no_dust;
++use super::{get_redstone_power_no_dust, passed};
+ 
+ type RedstoneWireProperties = RedstoneWireLikeProperties;
+ 
+@@ -318,7 +318,7 @@ fn calculate_target_strength(world: &World, pos: &BlockPos) -> u8 {
+     if block_signal == 15 {
+         return 15;
+     }
+-    let wire_signal = get_incoming_wire_signal(world, &neighbors);
++    let wire_signal = get_incoming_wire_signal(world, pos, &neighbors);
+     block_signal.max(wire_signal)
+ }
+ 
+@@ -340,7 +340,7 @@ fn get_block_signal(world: &World, neighbors: &[Neighbor]) -> u8 {
+     max_signal
+ }
+ 
+-fn get_incoming_wire_signal(world: &World, neighbors: &[Neighbor]) -> u8 {
++fn get_incoming_wire_signal(world: &World, pos: &BlockPos, neighbors: &[Neighbor]) -> u8 {
+     let mut max_wire_signal = 0;
+     let is_up_conductor = neighbors
+         .iter()
+@@ -355,7 +355,8 @@ fn get_incoming_wire_signal(world: &World, neighbors: &[Neighbor]) -> u8 {
+         // Same level
+         if neighbor_block == &Block::REDSTONE_WIRE {
+             let wire = RedstoneWireProperties::from_state_id(neighbor_state.id);
+-            max_wire_signal = max_wire_signal.max(wire.power);
++            let power = passed(world, &neighbor.pos, neighbor_block, pos, wire.power);
++            max_wire_signal = max_wire_signal.max(power);
+         }
+ 
+         // Wire UP: if pos.up() is not a solid conductor, and neighbor is a solid conductor
+@@ -364,7 +365,8 @@ fn get_incoming_wire_signal(world: &World, neighbors: &[Neighbor]) -> u8 {
+             let (up_block, up_state) = world.get_block_and_state(&neighbor_up_pos);
+             if up_block == &Block::REDSTONE_WIRE {
+                 let wire = RedstoneWireProperties::from_state_id(up_state.id);
+-                max_wire_signal = max_wire_signal.max(wire.power);
++                let power = passed(world, &neighbor_up_pos, up_block, pos, wire.power);
++                max_wire_signal = max_wire_signal.max(power);
+             }
+         } else if !neighbor_state.is_solid_block() {
+             // Wire DOWN: if neighbor is not a solid conductor
+@@ -372,7 +374,8 @@ fn get_incoming_wire_signal(world: &World, neighbors: &[Neighbor]) -> u8 {
+             let (down_block, down_state) = world.get_block_and_state(&neighbor_down_pos);
+             if down_block == &Block::REDSTONE_WIRE {
+                 let wire = RedstoneWireProperties::from_state_id(down_state.id);
+-                max_wire_signal = max_wire_signal.max(wire.power);
++                let power = passed(world, &neighbor_down_pos, down_block, pos, wire.power);
++                max_wire_signal = max_wire_signal.max(power);
+             }
+         }
+     }
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index a24509ee0..dbab7adfb 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -7,7 +7,7 @@ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use arc_swap::ArcSwapOption;
+-use pumpkin_data::BlockStateId;
++use pumpkin_data::{Block, BlockStateId};
+ use pumpkin_data::item::Item;
+ use pumpkin_util::math::position::BlockPos;
+ use pumpkin_util::math::vector3::Vector3;
+@@ -47,6 +47,11 @@ pub type AdvancementsEverything = dyn Fn(&Arc<Player>, bool) -> i32 + Send + Syn
+ /// written there nor brought back from there: whoever made it makes it again.
+ pub type SavedEntity = dyn Fn(&dyn EntityBase) -> bool + Send + Sync;
+ 
++/// Whether the redstone of the block at `from`, a `block`, may act on the block at `to`. Asked
++/// where there is a signal, by a piston for every cell it would move through, and by an observer
++/// about itself (`from` is `to`) before it pulses.
++pub type RedstoneGate = dyn Fn(&World, &BlockPos, &Block, &BlockPos) -> bool + Send + Sync;
++
+ /// What a use of an item was aimed at.
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ pub enum ClickedOn {
+@@ -165,6 +170,15 @@ pub static BLOCK_CHANGED: Slot<BlockChanged> = Slot::new();
+ pub static GROUND: Slot<GroundClaim> = Slot::new();
+ pub static ADVANCEMENTS_EVERYTHING: Slot<AdvancementsEverything> = Slot::new();
+ pub static SAVED_ENTITY: Slot<SavedEntity> = Slot::new();
++pub static REDSTONE: Slot<RedstoneGate> = Slot::new();
++
++/// `true` while no gate is installed.
++#[must_use]
++pub fn redstone_passes(world: &World, from: &BlockPos, block: &Block, to: &BlockPos) -> bool {
++    REDSTONE
++        .with(|hook| hook(world, from, block, to))
++        .unwrap_or(true)
++}
+ pub static MAKE: Slot<MayMake> = Slot::new();
+ 
+ #[must_use]
+diff --git a/crates/pumpkin-core/src/world/tests/mod.rs b/crates/pumpkin-core/src/world/tests/mod.rs
+index 049624682..f71813f80 100644
+--- a/crates/pumpkin-core/src/world/tests/mod.rs
++++ b/crates/pumpkin-core/src/world/tests/mod.rs
+@@ -1,5 +1,6 @@
+ mod keep_inventory_tests;
+ mod late_peaceful_tests;
++mod redstone_gate_tests;
+ mod tnt_bench;
+ 
+ #[tokio::test]
+diff --git a/crates/pumpkin-core/src/world/tests/redstone_gate_tests.rs b/crates/pumpkin-core/src/world/tests/redstone_gate_tests.rs
+new file mode 100644
+index 000000000..2b9a70652
+--- /dev/null
++++ b/crates/pumpkin-core/src/world/tests/redstone_gate_tests.rs
+@@ -0,0 +1,366 @@
++//! The redstone gate (`hooks::REDSTONE`): every way a signal reaches a block asks it.
++//!
++//! The rig's "claim" is x 0..8. What the gate says is up to whoever installs it; these tests pin
++//! down that the server asks it, and with the right blocks.
++
++use std::sync::{Arc, PoisonError, atomic::Ordering};
++
++use pumpkin_data::{
++    Block, BlockStateId,
++    block_properties::{
++        AttachFace, BlockProperties, ComparatorLikeProperties, DoubleBlockHalf, Facing,
++        HorizontalFacing, LeverLikeProperties, OakDoorLikeProperties, ObserverLikeProperties,
++        PoweredRailLikeProperties, RailShapeStraight, RedstoneOreLikeProperties,
++        RedstoneWireLikeProperties, RepeaterLikeProperties, StickyPistonLikeProperties,
++        WaterCauldronLikeProperties,
++    },
++};
++use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
++use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
++use tempfile::TempDir;
++
++use crate::{entity::ai::test_support, hooks, server::Server, world::World};
++
++/// The gate is one for the whole process: the tests that install it take turns.
++static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
++
++struct Rig {
++    world: Arc<World>,
++    _server: Arc<Server>,
++    _folder: TempDir,
++    _turn: tokio::sync::MutexGuard<'static, ()>,
++}
++
++impl Drop for Rig {
++    fn drop(&mut self) {
++        hooks::REDSTONE.set(None);
++    }
++}
++
++fn at(x: i32, z: i32) -> BlockPos {
++    BlockPos::new(x, 64, z)
++}
++
++async fn rig() -> Result<Rig, Box<dyn std::error::Error>> {
++    let turn = ONE_AT_A_TIME.lock().await;
++    hooks::REDSTONE.set(None);
++    let folder = tempfile::tempdir()?;
++    let server = test_support::server(&folder).await?;
++    let world = server
++        .worlds
++        .load()
++        .first()
++        .cloned()
++        .ok_or("missing overworld")?;
++    {
++        let mut active = world
++            .active_chunks
++            .write()
++            .unwrap_or_else(PoisonError::into_inner);
++        let active = Arc::make_mut(&mut active);
++        for cx in -2..=2 {
++            for cz in -2..=3 {
++                world
++                    .level
++                    .loaded_chunks
++                    .insert(Vector2::new(cx, cz), ChunkData::empty_sync(cx, cz));
++                active.insert(Vector2::new(cx, cz));
++            }
++        }
++    }
++    // Scheduled ticks only run where the entities are in.
++    for cx in -2..=2 {
++        for cz in -2..=3 {
++            let pos = Vector2::new(cx, cz);
++            let entities = world
++                .level
++                .load_entity_chunk(pos)
++                .await
++                .ok_or("no entity chunk")?;
++            entities.live.store(true, Ordering::Release);
++            world.level.queue_entity_tick_update(pos);
++        }
++    }
++    for x in -4..24 {
++        for z in -4..24 {
++            world.set_block_state(
++                &BlockPos::new(x, 63, z),
++                Block::STONE.default_state.id,
++                BlockFlags::NOTIFY_LISTENERS,
++            );
++        }
++    }
++    let rig = Rig {
++        world,
++        _server: server,
++        _folder: folder,
++        _turn: turn,
++    };
++    Ok(rig)
++}
++
++impl Rig {
++    /// A lever opens a door anywhere; everything else acts only inside x 0..8, from inside.
++    fn claim_the_west(&self) {
++        let here = Arc::as_ptr(&self.world) as usize;
++        let gate: Arc<hooks::RedstoneGate> = Arc::new(
++            move |world: &World, from: &BlockPos, block: &Block, to: &BlockPos| {
++                if std::ptr::from_ref(world) as usize != here {
++                    return true;
++                }
++                let inside = |pos: &BlockPos| (0..8).contains(&pos.0.x);
++                (block == &Block::LEVER && world.get_block(to) == &Block::OAK_DOOR)
++                    || (inside(from) && inside(to))
++            },
++        );
++        hooks::REDSTONE.set(Some(gate));
++    }
++
++    fn put(&self, pos: BlockPos, state: BlockStateId) {
++        self.world
++            .set_block_state(&pos, state, BlockFlags::NOTIFY_ALL);
++    }
++
++    fn block(&self, pos: BlockPos, block: &Block) {
++        self.put(pos, block.default_state.id);
++    }
++
++    /// Sets a state with no neighbour told and no callback of its own.
++    fn put_quietly(&self, pos: BlockPos, state: BlockStateId) {
++        self.world.set_block_state(
++            &pos,
++            state,
++            BlockFlags::NOTIFY_LISTENERS | BlockFlags::SKIP_BLOCK_ADDED_CALLBACK,
++        );
++    }
++
++    fn run(&self, ticks: u32) {
++        for _ in 0..ticks {
++            self.world.tick_chunks();
++            self.world.flush_block_updates();
++            self.world.flush_synced_block_events();
++        }
++    }
++
++    fn state(&self, pos: BlockPos) -> BlockStateId {
++        self.world.get_block_state(&pos).id
++    }
++
++    fn is(&self, pos: BlockPos, block: &Block) -> bool {
++        self.world.get_block(&pos) == block
++    }
++
++    fn lit(&self, pos: BlockPos) -> bool {
++        RedstoneOreLikeProperties::from_state_id(self.state(pos)).lit
++    }
++
++    fn power(&self, pos: BlockPos) -> u8 {
++        RedstoneWireLikeProperties::from_state_id(self.state(pos)).power
++    }
++
++    fn comparing(&self, pos: BlockPos) -> bool {
++        ComparatorLikeProperties::from_state_id(self.state(pos)).powered
++    }
++
++    fn comparator(&self, pos: BlockPos, facing: HorizontalFacing) {
++        let mut props = ComparatorLikeProperties::default(&Block::COMPARATOR);
++        props.facing = facing;
++        self.put(pos, props.to_state_id(&Block::COMPARATOR));
++        // Setting it down quietly reads nothing: a player's hand would.
++        self.world.update_neighbor(&pos, &Block::AIR);
++    }
++
++    fn full_cauldron(&self, pos: BlockPos) {
++        let mut props = WaterCauldronLikeProperties::default(&Block::WATER_CAULDRON);
++        props.level = 3;
++        self.put(pos, props.to_state_id(&Block::WATER_CAULDRON));
++    }
++
++    fn piston_facing_east(&self, pos: BlockPos) {
++        let mut props = StickyPistonLikeProperties::default(&Block::PISTON);
++        props.facing = Facing::East;
++        self.put(pos, props.to_state_id(&Block::PISTON));
++    }
++
++    fn extended(&self, pos: BlockPos) -> bool {
++        !self.is(pos, &Block::PISTON)
++            || StickyPistonLikeProperties::from_state_id(self.state(pos)).extended
++    }
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_source_outside_the_claim_powers_nothing() -> Result<(), Box<dyn std::error::Error>> {
++    let rig = rig().await?;
++    rig.claim_the_west();
++    for x in [2, 12] {
++        rig.block(at(x, 0), &Block::REDSTONE_LAMP);
++        rig.block(at(x + 1, 0), &Block::REDSTONE_BLOCK);
++    }
++    rig.run(2);
++    assert!(rig.lit(at(2, 0)), "inside the claim");
++    assert!(!rig.lit(at(12, 0)), "outside the claim");
++
++    hooks::REDSTONE.set(None);
++    rig.world.update_neighbors(&at(13, 0), None);
++    rig.run(2);
++    assert!(rig.lit(at(12, 0)), "without a gate, as the game does");
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_signal_does_not_cross_the_border() -> Result<(), Box<dyn std::error::Error>> {
++    let rig = rig().await?;
++    rig.claim_the_west();
++    // A wire running out of the claim to a lamp.
++    for x in 6..=8 {
++        rig.block(at(x, 0), &Block::REDSTONE_WIRE);
++    }
++    rig.block(at(9, 0), &Block::REDSTONE_LAMP);
++    rig.block(at(5, 0), &Block::REDSTONE_BLOCK);
++    // A source right at the edge, each way.
++    rig.block(at(8, 4), &Block::REDSTONE_LAMP);
++    rig.block(at(7, 4), &Block::REDSTONE_BLOCK);
++    rig.block(at(7, 8), &Block::REDSTONE_LAMP);
++    rig.block(at(8, 8), &Block::REDSTONE_BLOCK);
++    rig.run(2);
++    assert!(rig.power(at(7, 0)) > 0, "the wire inside carries it");
++    assert_eq!(rig.power(at(8, 0)), 0, "the wire outside takes nothing");
++    assert!(!rig.lit(at(9, 0)));
++    assert!(!rig.lit(at(8, 4)), "from inside to outside");
++    assert!(!rig.lit(at(7, 8)), "from outside to inside");
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn through_a_solid_block_the_gate_hears_who_reads() -> Result<(), Box<dyn std::error::Error>>
++{
++    let rig = rig().await?;
++    rig.claim_the_west();
++    let wall = at(12, 0);
++    rig.block(wall, &Block::STONE);
++    let mut door = OakDoorLikeProperties::default(&Block::OAK_DOOR);
++    door.facing = HorizontalFacing::North;
++    door.half = DoubleBlockHalf::Lower;
++    rig.put_quietly(at(11, 0), door.to_state_id(&Block::OAK_DOOR));
++    door.half = DoubleBlockHalf::Upper;
++    rig.put_quietly(BlockPos::new(11, 65, 0), door.to_state_id(&Block::OAK_DOOR));
++    rig.block(at(12, 1), &Block::REDSTONE_LAMP);
++
++    let mut lever = LeverLikeProperties::default(&Block::LEVER);
++    lever.face = AttachFace::Wall;
++    lever.facing = HorizontalFacing::East;
++    lever.powered = true;
++    rig.put_quietly(at(13, 0), lever.to_state_id(&Block::LEVER));
++    rig.world.update_neighbors(&wall, None);
++    rig.run(2);
++
++    assert!(
++        OakDoorLikeProperties::from_state_id(rig.state(at(11, 0))).open,
++        "the lever on the wall opens the door beside it"
++    );
++    assert!(!rig.lit(at(12, 1)), "and lights nothing");
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn an_observer_outside_never_pulses() -> Result<(), Box<dyn std::error::Error>> {
++    let rig = rig().await?;
++    rig.claim_the_west();
++    let mut observer = ObserverLikeProperties::default(&Block::OBSERVER);
++    observer.facing = Facing::East;
++    for x in [2, 12] {
++        rig.put_quietly(at(x, 0), observer.to_state_id(&Block::OBSERVER));
++        rig.block(at(x + 1, 0), &Block::STONE);
++    }
++    assert!(rig.world.is_block_tick_scheduled(&at(2, 0), &Block::OBSERVER));
++    assert!(!rig.world.is_block_tick_scheduled(&at(12, 0), &Block::OBSERVER));
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_piston_moves_nothing_across_the_border() -> Result<(), Box<dyn std::error::Error>> {
++    let rig = rig().await?;
++    rig.claim_the_west();
++    // Would push the stone out of the claim.
++    rig.block(at(7, 0), &Block::STONE);
++    rig.piston_facing_east(at(6, 0));
++    rig.block(at(5, 0), &Block::REDSTONE_BLOCK);
++    // Nothing to push, but the head would stick out.
++    rig.piston_facing_east(at(7, 4));
++    rig.block(at(6, 4), &Block::REDSTONE_BLOCK);
++    // All inside.
++    rig.block(at(3, 8), &Block::STONE);
++    rig.piston_facing_east(at(2, 8));
++    rig.block(at(1, 8), &Block::REDSTONE_BLOCK);
++    rig.run(6);
++
++    assert!(!rig.extended(at(6, 0)), "the pushed block would leave");
++    assert!(rig.is(at(7, 0), &Block::STONE));
++    assert!(!rig.extended(at(7, 4)), "the head would leave");
++    assert!(rig.extended(at(2, 8)), "all inside, it works");
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_comparator_takes_nothing_from_across_the_border()
++-> Result<(), Box<dyn std::error::Error>> {
++    let rig = rig().await?;
++    rig.claim_the_west();
++    // What a container holds is a signal of the container's place.
++    rig.full_cauldron(at(8, 0));
++    rig.comparator(at(7, 0), HorizontalFacing::East);
++    rig.full_cauldron(at(4, 4));
++    rig.comparator(at(3, 4), HorizontalFacing::East);
++    // A side input from outside does not hold back the one from inside.
++    rig.full_cauldron(at(7, 7));
++    rig.block(at(8, 8), &Block::REDSTONE_BLOCK);
++    rig.comparator(at(7, 8), HorizontalFacing::North);
++    rig.run(6);
++
++    assert!(!rig.comparing(at(7, 0)), "container outside");
++    assert!(rig.comparing(at(3, 4)), "container inside");
++    assert!(rig.comparing(at(7, 8)), "the block beside it is outside");
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_wire_left_powered_outside_feeds_no_repeater_inside()
++-> Result<(), Box<dyn std::error::Error>> {
++    let rig = rig().await?;
++    rig.claim_the_west();
++    let mut repeater = RepeaterLikeProperties::default(&Block::REPEATER);
++    repeater.facing = HorizontalFacing::East;
++    let mut wire = RedstoneWireLikeProperties::default(&Block::REDSTONE_WIRE);
++    wire.power = 15;
++    // The same pair twice: all inside, and with the wire across the border.
++    for x in [2, 7] {
++        rig.put_quietly(at(x, 0), repeater.to_state_id(&Block::REPEATER));
++        rig.put_quietly(at(x + 1, 0), wire.to_state_id(&Block::REDSTONE_WIRE));
++        rig.world.update_neighbor(&at(x, 0), &Block::AIR);
++    }
++    rig.run(6);
++
++    let powered = |x| RepeaterLikeProperties::from_state_id(rig.state(at(x, 0))).powered;
++    assert!(powered(2), "the wire beside it inside");
++    assert!(!powered(7), "the wire across the border");
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_chain_of_powered_rails_stops_at_the_border() -> Result<(), Box<dyn std::error::Error>> {
++    let rig = rig().await?;
++    rig.claim_the_west();
++    let mut rail = PoweredRailLikeProperties::default(&Block::POWERED_RAIL);
++    rail.shape = RailShapeStraight::EastWest;
++    for x in 3..=11 {
++        rig.put_quietly(at(x, 0), rail.to_state_id(&Block::POWERED_RAIL));
++    }
++    rig.block(at(3, 1), &Block::REDSTONE_BLOCK);
++    rig.run(2);
++
++    let powered =
++        |x| PoweredRailLikeProperties::from_state_id(rig.state(at(x, 0))).powered;
++    assert!(powered(3) && powered(7), "inside");
++    assert!(!powered(8) && !powered(9), "outside");
++    Ok(())
++}

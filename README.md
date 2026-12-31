@@ -1,2 +1,57 @@
 # blueberrymc
-Patches para deixar o Pumpkin melhor para os meus servidores
+
+Patches para o [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), o servidor de Minecraft escrito em Rust: correções, desempenho e ganchos a mais para quem constrói servidores em cima dele.
+
+## Baixar
+
+Cada mudança na `main` é compilada pelo GitHub Actions. O executável (Linux e Windows) fica nos artefatos da execução, na aba [Actions](https://github.com/Comquister/blueberrymc/actions).
+
+## Compilar
+
+Precisa de `git`, Rust estável e um shell bash (no Windows, o Git Bash).
+
+```sh
+bash scripts/build.sh
+```
+
+O resultado sai em `Pumpkin/target/release/`.
+
+## Criar ou mudar um patch
+
+1. `bash scripts/apply.sh` cria `Pumpkin/` com um commit para cada patch.
+2. Faça a mudança lá dentro e crie um commit (ou `git rebase -i` para editar um patch antigo).
+3. `bash scripts/rebuild.sh` regera a pasta `patches/`.
+4. Faça commit de `patches/` aqui.
+
+`apply.sh` recria a branch `blueberry` do zero, então rode `rebuild.sh` antes de aplicar de novo. Os patches levam o nome e o e-mail do autor do commit.
+
+## Atualizar o Pumpkin
+
+Com os patches aplicados:
+
+```sh
+cd Pumpkin
+git fetch origin
+old=$(cat ../upstream-commit.txt)
+git rebase --onto origin/master "$old" blueberry
+git rev-parse origin/master > ../upstream-commit.txt
+cd .. && bash scripts/rebuild.sh
+```
+
+## O que tem
+
+A lista completa é a pasta [`patches/`](patches), em ordem: cada patch depende dos anteriores. Os grupos principais são correções de bugs, desempenho, ganchos para plugins, biomas e geração de mundo.
+
+O host de plugins WebAssembly do Pumpkin continua incluído.
+
+## Próximo passo: ganchos no WebAssembly
+
+Muitos ganchos novos só estão disponíveis, por enquanto, para código Rust do próprio servidor ou plugins nativos. Levar um deles para plugins WebAssembly passa por:
+
+1. a interface WIT em `crates/pumpkin-plugin-wit`;
+2. a conversão do evento em `crates/pumpkin-wasm-host/src/events`;
+3. a API do plugin em `crates/pumpkin-plugin-api`.
+
+## Licença
+
+GPL-3.0, a mesma do Pumpkin.

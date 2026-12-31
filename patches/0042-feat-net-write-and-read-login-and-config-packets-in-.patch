@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 11:16:40 -0300
+Subject: [PATCH 042/142] feat(net): write and read login and config packets in
+ the client's own version
+
+A client a plugin admitted below the current version now gets its own login and configuration formats
+(encryption request, login success, known packs version) instead of the current one.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../src/net/java/login/login_acknowledged.rs      |  2 +-
+ crates/pumpkin-core/src/net/java/pending.rs       | 15 +++++++++++----
+ 2 files changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/net/java/login/login_acknowledged.rs b/crates/pumpkin-core/src/net/java/login/login_acknowledged.rs
+index 18e522ad0..a2437612b 100644
+--- a/crates/pumpkin-core/src/net/java/login/login_acknowledged.rs
++++ b/crates/pumpkin-core/src/net/java/login/login_acknowledged.rs
+@@ -125,7 +125,7 @@ impl PendingConnection {
+     pub async fn send_known_packs(&mut self, server: &Server) {
+         let features = server.get_enabled_features();
+         self.send_packet_now(&CFeatureFlags::new(&features)).await;
+-        let version_str = CURRENT_MC_VERSION.to_string();
++        let version_str = self.wire_version().to_string();
+         let loaded_packs = server.datapack_manager.get_loaded_packs();
+         let known_packs = server.get_known_packs(&version_str, &loaded_packs);
+         self.awaiting_known_packs = true;
+diff --git a/crates/pumpkin-core/src/net/java/pending.rs b/crates/pumpkin-core/src/net/java/pending.rs
+index 805572378..b3bbc458e 100644
+--- a/crates/pumpkin-core/src/net/java/pending.rs
++++ b/crates/pumpkin-core/src/net/java/pending.rs
+@@ -227,6 +227,13 @@ impl PendingConnection {
+         }
+     }
+ 
++    /// Version the pre-play packets are written and read in: the client's own, capped at the
++    /// server's. Pumpkin keeps version branches for these packets, so a client a
++    /// plugin admitted below the current version gets its own login and configuration formats.
++    pub(crate) fn wire_version(&self) -> JavaMinecraftVersion {
++        self.version.load().min(CURRENT_MC_VERSION)
++    }
++
+     /// Server for the connection packet events, only for clients below 26.3 after handshake.
+     fn translating_server(&self) -> Option<Arc<Server>> {
+         if self.version.load() == CURRENT_MC_VERSION
+@@ -252,9 +259,9 @@ impl PendingConnection {
+         }
+     }
+ 
+-    /// Encoded as `CURRENT_MC_VERSION`. `JavaConnectionPacketSentEvent` can rewrite it.
++    /// Encoded as [`Self::wire_version`]. `JavaConnectionPacketSentEvent` can rewrite it.
+     pub async fn send_packet_now<P: ClientPacket>(&mut self, packet: &P) {
+-        self.send_packet_now_as(packet, CURRENT_MC_VERSION).await;
++        self.send_packet_now_as(packet, self.wire_version()).await;
+     }
+ 
+     /// [`Self::send_packet_now`] with the packet encoded as `layout`.
+@@ -559,7 +566,7 @@ impl PendingConnection {
+     ) -> Result<Option<PacketHandlerResult>, ReadingError> {
+         debug!("Handling login group");
+         let mut payload = &packet.payload[..];
+-        let version = CURRENT_MC_VERSION;
++        let version = self.wire_version();
+ 
+         match packet.id {
+             id if id == pumpkin_protocol::java::server::login::SLoginStart::to_id(version) => {
+@@ -632,7 +639,7 @@ impl PendingConnection {
+     ) -> Result<Option<PacketHandlerResult>, ReadingError> {
+         debug!("Handling config group");
+         let mut payload = &packet.payload[..];
+-        let version = CURRENT_MC_VERSION;
++        let version = self.wire_version();
+ 
+         match packet.id {
+             id if id == SClientInformationConfig::to_id(version) => {

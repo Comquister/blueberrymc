@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 10:53:37 -0300
+Subject: [PATCH 069/142] feat(world): expose base natural terrain generation
+ without structures
+
+---
+ .../src/chunk_system/generation_cache.rs      | 26 ++++++++----
+ .../src/generation/generator/mod.rs           | 41 +++++++++++++++++++
+ 2 files changed, 60 insertions(+), 7 deletions(-)
+
+diff --git a/crates/pumpkin-world/src/chunk_system/generation_cache.rs b/crates/pumpkin-world/src/chunk_system/generation_cache.rs
+index 285e6a7a6..f9634c753 100644
+--- a/crates/pumpkin-world/src/chunk_system/generation_cache.rs
++++ b/crates/pumpkin-world/src/chunk_system/generation_cache.rs
+@@ -34,15 +34,19 @@ struct SurfaceBiomePalette {
+ }
+ 
+ impl SurfaceBiomePalette {
++    fn from_proto(chunk: &ProtoChunk) -> Self {
++        Self {
++            chunk_x: chunk.x,
++            chunk_z: chunk.z,
++            bottom_quart_y: biome_coords::from_block(chunk.bottom_y() as i32),
++            height_quarts: chunk.height() as usize >> 2,
++            biomes: chunk.flat_biome_map.clone(),
++        }
++    }
++
+     fn from_chunk(chunk: &Chunk) -> Option<Self> {
+         match chunk {
+-            Chunk::Proto(chunk) => Some(Self {
+-                chunk_x: chunk.x,
+-                chunk_z: chunk.z,
+-                bottom_quart_y: biome_coords::from_block(chunk.bottom_y() as i32),
+-                height_quarts: chunk.height() as usize >> 2,
+-                biomes: chunk.flat_biome_map.clone(),
+-            }),
++            Chunk::Proto(chunk) => Some(Self::from_proto(chunk)),
+             Chunk::Level(chunk) => {
+                 let bottom_y = chunk.section.min_y;
+                 let height_quarts = chunk.section.count * 4;
+@@ -114,6 +118,14 @@ impl SurfaceBiomeNeighborhood {
+         let Some(palette) = SurfaceBiomePalette::from_chunk(chunk) else {
+             return false;
+         };
++        self.push_palette(palette)
++    }
++
++    pub(crate) fn push_proto(&mut self, chunk: &ProtoChunk) -> bool {
++        self.push_palette(SurfaceBiomePalette::from_proto(chunk))
++    }
++
++    fn push_palette(&mut self, palette: SurfaceBiomePalette) -> bool {
+         let dx = palette.chunk_x - self.center_x;
+         let dz = palette.chunk_z - self.center_z;
+         if !(-1..=1).contains(&dx) || !(-1..=1).contains(&dz) {
+diff --git a/crates/pumpkin-world/src/generation/generator/mod.rs b/crates/pumpkin-world/src/generation/generator/mod.rs
+index b7388dbcb..f03588dcc 100644
+--- a/crates/pumpkin-world/src/generation/generator/mod.rs
++++ b/crates/pumpkin-world/src/generation/generator/mod.rs
+@@ -879,6 +879,47 @@ impl WorldGenerator {
+             Self::Flat(_) => pumpkin_util::math::position::BlockPos::ZERO,
+         }
+     }
++
++    /// Generates the base natural terrain (`Biomes -> Noise -> Surface -> Carvers`) of chunk
++    /// `(chunk_x, chunk_z)` without structures, beardifier, or features.
++    #[must_use]
++    pub fn generate_natural_terrain(&self, chunk_x: i32, chunk_z: i32) -> Option<ProtoChunk> {
++        use crate::chunk_system::generation_cache::SurfaceBiomeNeighborhood;
++
++        match self {
++            Self::Noise(vanilla) => {
++                let mut proto = ProtoChunk::new(chunk_x, chunk_z, self);
++                proto.step_to_biomes(vanilla);
++                proto.stage = StagedChunkEnum::StructureReferences;
++                proto.step_to_noise(vanilla);
++                let mut surface_biomes = SurfaceBiomeNeighborhood::new(chunk_x, chunk_z);
++                surface_biomes.push_proto(&proto);
++                proto.step_to_surface(vanilla, &surface_biomes);
++                proto.step_to_carvers(vanilla);
++                Some(proto)
++            }
++            Self::Hybrid(hybrid) => {
++                let mut proto = ProtoChunk::new(chunk_x, chunk_z, self);
++                hybrid.run_biomes(&mut proto);
++                proto.stage = StagedChunkEnum::StructureReferences;
++                hybrid.run_noise(&mut proto);
++                let mut surface_biomes = SurfaceBiomeNeighborhood::new(chunk_x, chunk_z);
++                surface_biomes.push_proto(&proto);
++                hybrid.run_surface(&mut proto, &surface_biomes);
++                hybrid.run_carvers(&mut proto);
++                Some(proto)
++            }
++            Self::Custom(custom) => {
++                let mut proto = ProtoChunk::new(chunk_x, chunk_z, self);
++                custom.step_to_biomes(&mut proto);
++                custom.step_to_noise(&mut proto);
++                custom.step_to_surface(&mut proto);
++                custom.step_to_carvers(&mut proto);
++                Some(proto)
++            }
++            Self::Flat(_) => None,
++        }
++    }
+ }
+ 
+ pub struct VanillaGenerator {

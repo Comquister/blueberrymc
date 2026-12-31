@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:03:53 -0300
+Subject: [PATCH 101/142] feat(light): a hook for the block light a chunk
+ packet carries
+
+A plugin that hides blocks from a client can now turn off the block light they cast.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+ crates/pumpkin-core/src/hooks.rs              | 14 +++++
+ .../src/net/java/chunk_data/light.rs          | 53 ++++++++++++++++---
+ 2 files changed, 61 insertions(+), 6 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index d216ad6c2..24c1da740 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -11,6 +11,7 @@ use pumpkin_data::BlockStateId;
+ use pumpkin_util::math::position::BlockPos;
+ use pumpkin_util::math::vector3::Vector3;
+ use pumpkin_world::chunk::ChunkData;
++use pumpkin_world::chunk::format::LightContainer;
+ use pumpkin_world::chunk::palette::BlockPalette;
+ 
+ use crate::entity::EntityBase;
+@@ -22,6 +23,10 @@ use crate::world::World;
+ /// must not ask for it again.
+ pub type SectionRewrite =
+     dyn Fn(&ChunkData, &[BlockPalette], usize) -> Option<BlockPalette> + Send + Sync;
++/// The block light of section `index` as it goes into a chunk packet, if it should differ from
++/// `light`. The caller holds the chunk's light lock: the hook must not ask for it again.
++pub type BlockLightRewrite =
++    dyn Fn(&ChunkData, usize, &LightContainer) -> Option<LightContainer> + Send + Sync;
+ /// Whether the block entity at a position stays out of a chunk packet.
+ pub type BlockEntityGate = dyn Fn(&ChunkData, &BlockPos) -> bool + Send + Sync;
+ /// Whether `player` may be shown `entity`.
+@@ -89,6 +94,7 @@ impl<T: ?Sized> Default for Slot<T> {
+ }
+ 
+ pub static SECTION: Slot<SectionRewrite> = Slot::new();
++pub static BLOCK_LIGHT: Slot<BlockLightRewrite> = Slot::new();
+ pub static BLOCK_ENTITY: Slot<BlockEntityGate> = Slot::new();
+ pub static ENTITY: Slot<EntityGate> = Slot::new();
+ pub static BLOCK: Slot<BlockView> = Slot::new();
+@@ -120,6 +126,14 @@ pub fn rewrite_section(
+         .flatten()
+ }
+ 
++pub fn rewrite_block_light(
++    chunk: &ChunkData,
++    index: usize,
++    light: &LightContainer,
++) -> Option<LightContainer> {
++    BLOCK_LIGHT.with(|hook| hook(chunk, index, light)).flatten()
++}
++
+ pub fn block_changed(world: &World, pos: &BlockPos, old: BlockStateId, new: BlockStateId) {
+     BLOCK_CHANGED.with(|hook| hook(world, pos, old, new));
+ }
+diff --git a/crates/pumpkin-core/src/net/java/chunk_data/light.rs b/crates/pumpkin-core/src/net/java/chunk_data/light.rs
+index bac1c458c..7ae99c011 100644
+--- a/crates/pumpkin-core/src/net/java/chunk_data/light.rs
++++ b/crates/pumpkin-core/src/net/java/chunk_data/light.rs
+@@ -34,7 +34,9 @@ pub fn light_data_from_chunk(
+         .lock()
+         .map_err(|_| WritingError::Message("light_engine lock poisoned".into()))?;
+     let sky = sky_light_masks(&light.sky_light, has_skylight);
+-    let block = block_light_masks(&light.block_light);
++    let block = block_light_masks(&light.block_light, |index, container| {
++        crate::hooks::rewrite_block_light(chunk, index, container)
++    });
+     Ok(LightData {
+         trust_edges: true,
+         sky_light_mask: sky.mask,
+@@ -58,7 +60,9 @@ pub(super) fn write_chunk_light(
+         .lock()
+         .map_err(|_| WritingError::Message("light_engine lock poisoned".into()))?;
+     let sky = sky_light_masks(&light.sky_light, has_skylight);
+-    let block = block_light_masks(&light.block_light);
++    let block = block_light_masks(&light.block_light, |index, container| {
++        crate::hooks::rewrite_block_light(chunk, index, container)
++    });
+     LightData {
+         trust_edges: true,
+         sky_light_mask: sky.mask,
+@@ -90,6 +94,20 @@ impl<'a> LayerMasks<'a> {
+         self.empty_mask.set_bit(bit, true);
+     }
+ 
++    /// Like `section`, for a container that does not outlive the call.
++    fn replaced(&mut self, bit: usize, container: LightContainer) {
++        match container {
++            LightContainer::Full(data) => self.data(bit, Cow::Owned(data.into_vec())),
++            LightContainer::Empty(0) => self.empty(bit),
++            LightContainer::Empty(level) => self.data(bit, Cow::Borrowed(filled_array(level))),
++            compressed @ LightContainer::Compressed { .. } => {
++                if let Some(bytes) = compressed.uncompressed_bytes() {
++                    self.data(bit, Cow::Owned(bytes.into_owned()));
++                }
++            }
++        }
++    }
++
+     /// The client turns an empty-mask bit into `new DataLayer()`, which reads 0 everywhere, so
+     /// only an all-dark section may go there (vanilla `DataLayer::isEmpty`). A uniform nonzero
+     /// section needs a real array.
+@@ -151,12 +169,19 @@ fn sky_light_masks(sky: &[LightContainer], has_skylight: bool) -> LayerMasks<'_>
+     out
+ }
+ 
+-/// Block light: the client reads absent and empty sections alike as 0.
+-fn block_light_masks(block: &[LightContainer]) -> LayerMasks<'_> {
++/// Block light: the client reads absent and empty sections alike as 0. `shown` answers for the
++/// sections that go out as something else than what they hold.
++fn block_light_masks(
++    block: &[LightContainer],
++    shown: impl Fn(usize, &LightContainer) -> Option<LightContainer>,
++) -> LayerMasks<'_> {
+     let mut out = LayerMasks::default();
+     out.empty(0);
+     for (index, container) in block.iter().enumerate() {
+-        out.section(index + 1, container);
++        match shown(index, container) {
++            Some(other) => out.replaced(index + 1, other),
++            None => out.section(index + 1, container),
++        }
+     }
+     out.empty(block.len() + 1);
+     out
+@@ -231,12 +256,28 @@ mod tests {
+             1 => LightContainer::Empty(9),
+             _ => LightContainer::Empty(0),
+         });
+-        let masks = block_light_masks(&block);
++        let masks = block_light_masks(&block, |_, _| None);
+         assert_eq!(masks.mask.as_u64(), 1 << 2);
+         assert_eq!(masks.empty_mask.as_u64(), ((1u64 << 26) - 1) & !(1 << 2));
+         assert!(masks.arrays[0].iter().all(|&b| b == 0x99));
+     }
+ 
++    #[test]
++    fn a_section_goes_out_with_the_block_light_it_is_given() {
++        let block = column(|i| match i {
++            1 | 2 => LightContainer::new_filled(9),
++            _ => LightContainer::Empty(0),
++        });
++        let masks = block_light_masks(&block, |index, _| match index {
++            1 => Some(LightContainer::Empty(0)),
++            2 => Some(LightContainer::new_filled(3)),
++            _ => None,
++        });
++        assert_eq!(masks.mask.as_u64(), 1 << 3);
++        assert_eq!(masks.empty_mask.as_u64(), ((1u64 << 26) - 1) & !(1 << 3));
++        assert!(masks.arrays[0].iter().all(|&b| b == 0x33));
++    }
++
+     #[test]
+     fn chunk_light_matches_update_with_and_without_skylight()
+     -> Result<(), Box<dyn std::error::Error>> {

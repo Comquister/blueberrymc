@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:52:30 +0000
+Subject: [PATCH 138/142] feat(hooks): a plugin hears when an entity enters or
+ leaves a world
+
+Plugins that follow entities walked every entity of every world on a timer.
+PRESENCE is told at the points where the world's entity list changes: spawn,
+chunk load and unload, removal and transfer to another world.
+---
+ crates/pumpkin-core/src/entity/mod.rs |  1 +
+ crates/pumpkin-core/src/hooks.rs      | 59 +++++++++++++++++++++++++++
+ crates/pumpkin-core/src/world/mod.rs  | 26 +++++++++---
+ 3 files changed, 81 insertions(+), 5 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/entity/mod.rs b/crates/pumpkin-core/src/entity/mod.rs
+index c32585307..af7eeb0fa 100644
+--- a/crates/pumpkin-core/src/entity/mod.rs
++++ b/crates/pumpkin-core/src/entity/mod.rs
+@@ -5916,6 +5916,7 @@ impl Entity {
+         source_world
+             .entity_index
+             .take(&source_world.entities, &[self.entity_id]);
++        crate::hooks::entity_presence(source_world, &old_arc, false);
+         if let Some(mob) = old_arc.get_mob() {
+             mob.get_mob_entity().finish_removal(mob);
+         }
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index f66f02c25..b34041e01 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -260,6 +260,19 @@ pub fn may_rebuild_own(player: &Player) -> bool {
+ }
+ 
+ pub static TRACK: Slot<EntityTracked> = Slot::new();
++
++/// Told when an entity that is not a player enters (`true`) or leaves (`false`) the entity list of
++/// a world: spawned, brought by a generated or saved chunk or from another world, and removed,
++/// unloaded or sent away. It runs on whatever thread made the change, which may hold a chunk's
++/// lock: queue the entity and look at it later.
++pub type EntityPresence = dyn Fn(&World, &Arc<dyn EntityBase>, bool) + Send + Sync;
++
++pub static PRESENCE: Slot<EntityPresence> = Slot::new();
++
++/// Tells the presence hook, if one is installed.
++pub fn entity_presence(world: &World, entity: &Arc<dyn EntityBase>, present: bool) {
++    PRESENCE.with(|hook| hook(world, entity, present));
++}
+ pub static EQUIPMENT: Slot<EquipmentChanged> = Slot::new();
+ pub static TICKED: Slot<EntityTicked> = Slot::new();
+ 
+@@ -481,4 +494,50 @@ mod tests {
+         assert!(!round(false).await?, "turned away while the chunk was read");
+         Ok(())
+     }
++
++    #[tokio::test]
++    async fn an_entity_is_told_as_it_enters_and_leaves_its_world() {
++        use crate::entity::{Entity, ai::test_support::world as test_world, passive::cow::CowEntity};
++        use pumpkin_data::entity::EntityType;
++        use std::sync::Mutex;
++
++        let folder = tempfile::tempdir().expect("a folder");
++        let world = test_world(&folder);
++        let cow: Arc<dyn EntityBase> =
++            CowEntity::new(Entity::new(world.clone(), Vector3::new(8.5, 64.0, 8.5), &EntityType::COW));
++        let id = cow.get_entity().entity_uuid;
++        let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
++        let told = seen.clone();
++        // The slot is the server's: other tests spawn too, so only this cow counts.
++        PRESENCE.set(Some(Arc::new(move |_: &World, entity: &Arc<dyn EntityBase>, present| {
++            if entity.get_entity().entity_uuid == id {
++                told.lock().expect("not poisoned").push(present);
++            }
++        }) as Arc<EntityPresence>));
++
++        assert!(world.add_entity_silent(cow.clone()));
++        world.remove_entity(cow.as_ref());
++        world.remove_entity(cow.as_ref());
++        // Unloading its chunk takes it too.
++        let other: Arc<dyn EntityBase> =
++            CowEntity::new(Entity::new(world.clone(), Vector3::new(352.5, 64.0, -43.5), &EntityType::COW));
++        let other_id = other.get_entity().entity_uuid;
++        let gone: Arc<Mutex<Vec<bool>>> = Arc::default();
++        let told_other = gone.clone();
++        let first = PRESENCE.get().expect("installed");
++        PRESENCE.set(Some(Arc::new(move |world: &World, entity: &Arc<dyn EntityBase>, present| {
++            first(world, entity, present);
++            if entity.get_entity().entity_uuid == other_id {
++                told_other.lock().expect("not poisoned").push(present);
++            }
++        }) as Arc<EntityPresence>));
++        world.spawn_entity_non_save(other);
++        let chunks = world.entity_chunks_to_clean();
++        world.remove_entities_in_chunks(&chunks).await;
++        PRESENCE.set(None);
++        world.level.shutdown().await;
++
++        assert_eq!(*seen.lock().expect("not poisoned"), [true, false], "told once each way");
++        assert_eq!(*gone.lock().expect("not poisoned"), [true, false], "unloading is leaving");
++    }
+ }
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 619c4b2ec..6ebbe3917 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -8071,6 +8071,7 @@ impl World {
+         self.spawn_state.load().add_entity(self, entity.as_ref());
+ 
+         self.push_entity(&entity);
++        crate::hooks::entity_presence(self, &entity, true);
+         self.record_tick_spawn(entity.get_entity().entity_id);
+         self.add_pending_riders(&entity);
+     }
+@@ -8091,19 +8092,26 @@ impl World {
+ 
+     /// Removes every listed entity with `uuid`, or defers it to the open batch.
+     fn remove_entities_with_uuid(&self, uuid: uuid::Uuid) {
++        let mut never_listed = Vec::new();
+         let batched = ENTITY_BATCH.with_borrow_mut(|batch| match batch {
+             Some(batch) if std::ptr::eq(batch.world, self) => {
+-                let pending = batch.pushed.len();
+-                batch
+-                    .pushed
+-                    .retain(|entity| entity.get_entity().entity_uuid != uuid);
+-                if batch.pushed.len() == pending {
++                batch.pushed.retain(|entity| {
++                    let keep = entity.get_entity().entity_uuid != uuid;
++                    if !keep {
++                        never_listed.push(entity.clone());
++                    }
++                    keep
++                });
++                if never_listed.is_empty() {
+                     batch.removed.push(uuid);
+                 }
+                 true
+             }
+             _ => false,
+         });
++        for entity in &never_listed {
++            crate::hooks::entity_presence(self, entity, false);
++        }
+         if !batched {
+             self.apply_entity_changes(&[uuid], &[]);
+         }
+@@ -8403,6 +8411,7 @@ impl World {
+         self.entity_tracker.add_entity(&entity, self);
+         self.push_entity(&entity);
+         drop(pending_guard);
++        crate::hooks::entity_presence(self, &entity, true);
+         self.record_tick_spawn(base_entity.entity_id);
+         self.add_pending_riders(&entity);
+         true
+@@ -8453,6 +8462,9 @@ impl World {
+         self.spawn_state.load().remove_entity(self, entity);
+         self.entity_tracker.remove_entity(entity, self);
+         self.remove_entities_with_uuid(base_entity.entity_uuid);
++        if let Some(registered) = &registered {
++            crate::hooks::entity_presence(self, registered, false);
++        }
+         if let Some(mob) = entity.get_mob() {
+             mob.get_mob_entity().finish_removal(mob);
+         }
+@@ -8524,6 +8536,10 @@ impl World {
+         } else {
+             self.entity_index.take(&self.entities, &leaving)
+         };
++        // Told before the save: the chunk may bring them back as soon as its records are written.
++        for entity in &entities_to_remove {
++            crate::hooks::entity_presence(self, entity, false);
++        }
+ 
+         self.save_entities_by_chunk(&entities_to_remove, chunks_set.iter().copied(), true)
+             .await;

@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:41:16 +0000
+Subject: [PATCH 136/142] feat(hooks): a plugin hears when an entity enters
+ another block
+
+Told from the one place that writes an entity's block position, so walking,
+teleports and vehicles are all covered and nobody has to read the position of
+every player on a timer. Without a hook it costs one atomic load per block
+crossed.
+---
+ crates/pumpkin-core/src/entity/mod.rs |  1 +
+ crates/pumpkin-core/src/hooks.rs      | 42 +++++++++++++++++++++++++++
+ 2 files changed, 43 insertions(+)
+
+diff --git a/crates/pumpkin-core/src/entity/mod.rs b/crates/pumpkin-core/src/entity/mod.rs
+index 02a40a3a9..c32585307 100644
+--- a/crates/pumpkin-core/src/entity/mod.rs
++++ b/crates/pumpkin-core/src/entity/mod.rs
+@@ -2873,6 +2873,7 @@ impl Entity {
+                         get_section_cord(new_block_pos.z),
+                     ));
+                 }
++                crate::hooks::entity_stepped(self, old_block_pos);
+             }
+             if let Some(behavior) = &self.behavior {
+                 behavior.on_position_changed(self, old_block_pos);
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index 582208a1b..634351e90 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -210,6 +210,17 @@ pub type ProfileChanged = dyn Fn(&Arc<Player>, ProfileStep) + Send + Sync;
+ /// rebuild is waiting.
+ pub type OwnRebuild = dyn Fn(&Player) -> bool + Send + Sync;
+ 
++/// Told when an entity came to be in another block, after it moved: the entity and the block it
++/// left. It runs on whatever moved the entity, so keep it short and do not move the entity.
++pub type EntityStepped = dyn Fn(&Entity, BlockPos) + Send + Sync;
++
++pub static STEP: Slot<EntityStepped> = Slot::new();
++
++/// Tells the step hook, if one is installed, that `entity` left the block at `from`.
++pub fn entity_stepped(entity: &Entity, from: BlockPos) {
++    STEP.with(|hook| hook(entity, from));
++}
++
+ pub static READY: Slot<PlayerReady> = Slot::new();
+ 
+ /// Told after the game rules of a world changed (`/gamerule`, the client's game rule screen, the
+@@ -389,6 +400,37 @@ mod tests {
+         assert_eq!(slot.with(|hook| hook(1)), None);
+     }
+ 
++    #[tokio::test]
++    async fn the_step_hook_is_told_only_when_an_entity_enters_another_block() {
++        use crate::entity::{Entity, ai::test_support::world as test_world};
++        use pumpkin_data::entity::EntityType;
++        use std::sync::Mutex;
++
++        let folder = tempfile::tempdir().expect("a folder");
++        let world = test_world(&folder);
++        let walker = Entity::new(world.clone(), Vector3::new(0.5, 64.0, 0.5), &EntityType::COW);
++        let id = walker.entity_id;
++        let told: Arc<Mutex<Vec<(BlockPos, BlockPos)>>> = Arc::default();
++        let heard = told.clone();
++        // The slot is the server's: other tests move entities of their own.
++        STEP.set(Some(Arc::new(move |entity: &Entity, from: BlockPos| {
++            if entity.entity_id == id {
++                heard.lock().unwrap().push((from, entity.block_pos.load()));
++            }
++        })));
++        walker.set_pos(Vector3::new(0.9, 64.0, 0.1));
++        assert!(told.lock().unwrap().is_empty(), "same block");
++        walker.set_pos(Vector3::new(1.2, 64.0, 0.1));
++        walker.set_pos(Vector3::new(1.2, 64.0, 0.1));
++        STEP.set(None);
++        walker.set_pos(Vector3::new(5.0, 70.0, 5.0));
++        assert_eq!(
++            *told.lock().unwrap(),
++            vec![(BlockPos::new(0, 64, 0), BlockPos::new(1, 64, 0))]
++        );
++        world.level.shutdown().await;
++    }
++
+     /// Two cows in one chunk, one of them riding the other: what comes back after the chunk goes to
+     /// disk, with the hook turning the rider away while it is written, or while it is read.
+     async fn round(at_save: bool) -> Result<bool, Box<dyn std::error::Error>> {

@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 08:56:08 -0300
+Subject: [PATCH 060/142] perf(chunks): parallel region reads, concurrent chunk
+ load processing, and off-thread structure bounds warm-up
+
+---
+ .../src/chunk/io/file_manager.rs              | 12 +++---
+ .../src/chunk_system/schedule.rs              |  6 +--
+ .../src/chunk_system/worker_logic.rs          | 32 +++++++++------
+ crates/pumpkin-world/src/level.rs             | 39 +++++++++++++++----
+ 4 files changed, 60 insertions(+), 29 deletions(-)
+
+diff --git a/crates/pumpkin-world/src/chunk/io/file_manager.rs b/crates/pumpkin-world/src/chunk/io/file_manager.rs
+index 436b632c8..9789b4e36 100644
+--- a/crates/pumpkin-world/src/chunk/io/file_manager.rs
++++ b/crates/pumpkin-world/src/chunk/io/file_manager.rs
+@@ -50,7 +50,7 @@ struct RegionEntry<R, D> {
+     path: PathBuf,
+     region: Vector2<i32>,
+     pending: Mutex<FxHashMap<usize, Arc<D>>>,
+-    save_lock: tokio::sync::Mutex<()>,
++    save_lock: tokio::sync::RwLock<()>,
+     state: OnceCell<RwLock<RegionState<R>>>,
+     /// xxh64 of the NBT last read or staged for each chunk, 0 when unknown. Saving a chunk whose
+     /// NBT hashes the same is skipped, which catches chunks marked dirty without a real change.
+@@ -65,7 +65,7 @@ impl<R: RegionFile, D> RegionEntry<R, D> {
+             path,
+             region,
+             pending: Mutex::new(FxHashMap::default()),
+-            save_lock: tokio::sync::Mutex::new(()),
++            save_lock: tokio::sync::RwLock::new(()),
+             state: OnceCell::new(),
+             hashes: (0..CHUNK_COUNT).map(|_| AtomicU64::new(0)).collect(),
+             last_used: AtomicU64::new(now),
+@@ -188,7 +188,7 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> RegionEntry<R, D> {
+     }
+ 
+     async fn save_pending(self: &Arc<Self>, config: R::Config) -> Result<(), ChunkWritingError> {
+-        let _save = self.save_lock.lock().await;
++        let _save = self.save_lock.write().await;
+         if self
+             .pending
+             .lock()
+@@ -469,7 +469,7 @@ where
+             async move {
+                 let path = D::file_path(folder, &R::file_name(region));
+                 let entry = self.entry(region, path.clone());
+-                let save = entry.save_lock.lock().await;
++                let save = entry.save_lock.read().await;
+                 let mut disk_chunks = chunks;
+                 for loaded in entry.read_pending(&mut disk_chunks).await {
+                     if stream.send(loaded).await.is_err() {
+@@ -617,7 +617,7 @@ where
+             self.entry(region, path)
+         };
+ 
+-        let _save = entry.save_lock.lock().await;
++        let _save = entry.save_lock.read().await;
+         if entry
+             .pending
+             .lock()
+@@ -659,7 +659,7 @@ where
+             self.entry(region, path.clone())
+         };
+ 
+-        let _save = entry.save_lock.lock().await;
++        let _save = entry.save_lock.write().await;
+         let removed_pending = entry
+             .pending
+             .lock()
+diff --git a/crates/pumpkin-world/src/chunk_system/schedule.rs b/crates/pumpkin-world/src/chunk_system/schedule.rs
+index c8749f8aa..3f5147611 100644
+--- a/crates/pumpkin-world/src/chunk_system/schedule.rs
++++ b/crates/pumpkin-world/src/chunk_system/schedule.rs
+@@ -1675,7 +1675,7 @@ impl GenerationSchedule {
+ 
+                 // Cap total in-flight (CPU + IO) tasks so IO reads remain bounded while not
+                 // starving the CPU generation pool.
+-                if self.running_task_count >= self.max_in_flight + 64 {
++                if self.running_task_count >= self.max_in_flight + 128 {
+                     self.queue.push(task);
+                     break 'out2;
+                 }
+@@ -1757,7 +1757,7 @@ impl GenerationSchedule {
+                         holder.occupied = occupy;
+ 
+                         io_batch.push(node.pos);
+-                        if io_batch.len() >= 4
++                        if io_batch.len() >= 16
+                             && self
+                                 .io_read
+                                 .blocking_send(std::mem::take(&mut io_batch))
+@@ -1970,7 +1970,7 @@ impl GenerationSchedule {
+                 }
+                 self.sort_queue_if_due();
+             } else if self.running_gen_count >= self.max_in_flight
+-                || self.running_task_count >= self.max_in_flight + 64
++                || self.running_task_count >= self.max_in_flight + 128
+             {
+                 // Queue has tasks, but we are at maximum in-flight capacity.
+                 // Wait for an in-flight worker to finish instead of busy-spinning.
+diff --git a/crates/pumpkin-world/src/chunk_system/worker_logic.rs b/crates/pumpkin-world/src/chunk_system/worker_logic.rs
+index edaf26116..b34717710 100644
+--- a/crates/pumpkin-world/src/chunk_system/worker_logic.rs
++++ b/crates/pumpkin-world/src/chunk_system/worker_logic.rs
+@@ -114,6 +114,9 @@ fn process_loaded_chunk(chunk: Arc<crate::chunk::ChunkData>, level: &Level) -> C
+             Chunk::Proto(Box::new(proto))
+         } else {
+             refresh_heightmaps(&chunk);
++            if crate::level::eager_structure_bounds() {
++                level.populate_structure_spawn_bounds(&chunk);
++            }
+             Chunk::Level(chunk)
+         }
+     } else {
+@@ -167,6 +170,7 @@ pub async fn io_read_work(
+                 .await;
+         });
+ 
++        let mut pending_cpu = Vec::with_capacity(batch_len);
+         for _ in 0..batch_len {
+             let Some(data) = t_recv.recv().await else {
+                 break;
+@@ -176,18 +180,19 @@ pub async fn io_read_work(
+                 Loaded(chunk) => {
+                     let pos = ChunkPos::new(chunk.x, chunk.z);
+                     let level = level.clone();
+-                    let result = run_cpu(move || process_loaded_chunk(chunk, &level)).await;
+-                    let received = match result {
+-                        Ok(processed) => RecvChunk::IO(processed),
+-                        Err(err) => RecvChunk::GenerationFailure {
+-                            pos,
+-                            stage: StagedChunkEnum::Empty,
+-                            error: err.to_string(),
+-                        },
+-                    };
+-                    if send.send((pos, received)).is_err() {
+-                        break;
+-                    }
++                    let send = send.clone();
++                    pending_cpu.push(tokio::spawn(async move {
++                        let result = run_cpu(move || process_loaded_chunk(chunk, &level)).await;
++                        let received = match result {
++                            Ok(processed) => RecvChunk::IO(processed),
++                            Err(err) => RecvChunk::GenerationFailure {
++                                pos,
++                                stage: StagedChunkEnum::Empty,
++                                error: err.to_string(),
++                            },
++                        };
++                        let _ = send.send((pos, received));
++                    }));
+                 }
+                 LoadedData::Error((
+                     pos,
+@@ -231,6 +236,9 @@ pub async fn io_read_work(
+                 }
+             }
+         }
++        for task in pending_cpu {
++            let _ = task.await;
++        }
+         let _ = fetch_task.await;
+     }
+     debug!("io read thread stop");
+diff --git a/crates/pumpkin-world/src/level.rs b/crates/pumpkin-world/src/level.rs
+index b1d4b3af5..6d3ac985e 100644
+--- a/crates/pumpkin-world/src/level.rs
++++ b/crates/pumpkin-world/src/level.rs
+@@ -57,6 +57,20 @@ use tokio_util::task::TaskTracker;
+ /// Chunks one task samples for random ticks.
+ const RANDOM_TICK_CHUNKS_PER_TASK: usize = 128;
+ 
++/// When enabled, chunks loaded from disk compute their `structure_spawn_bounds`
++/// in parallel on the chunk IO CPU pool before being published, avoiding main-thread
++/// stalls on `ChunkSend`.
++static EAGER_STRUCTURE_BOUNDS: AtomicBool = AtomicBool::new(false);
++
++pub fn set_eager_structure_bounds(enabled: bool) {
++    EAGER_STRUCTURE_BOUNDS.store(enabled, Ordering::Release);
++}
++
++#[must_use]
++pub fn eager_structure_bounds() -> bool {
++    EAGER_STRUCTURE_BOUNDS.load(Ordering::Acquire)
++}
++
+ pub type SyncChunk = Arc<ChunkData>;
+ pub type SyncEntityChunk = Arc<ChunkEntityData>;
+ 
+@@ -1642,13 +1656,12 @@ impl Level {
+         self.try_get_biome(position).unwrap_or(&Biome::THE_VOID)
+     }
+ 
+-    pub fn with_structure_spawn_bounds<R>(
++    /// The structure boxes of `chunk`, worked out now if they are missing or came from another
++    /// generator.
++    pub fn populate_structure_spawn_bounds(
+         &self,
+-        position: &BlockPos,
+-        f: impl FnOnce(&[crate::chunk::ChunkStructureBounds]) -> R,
+-    ) -> Option<R> {
+-        let chunk_pos = position.chunk_position();
+-        let chunk = self.loaded_chunks.get(&chunk_pos)?.value().clone();
++        chunk: &ChunkData,
++    ) -> Arc<crate::chunk::StructureSpawnBounds> {
+         let world_gen = self.world_gen.load();
+         if let Some(cached) = chunk.structure_spawn_bounds.load().as_ref()
+             && cached
+@@ -1656,7 +1669,7 @@ impl Level {
+                 .as_ref()
+                 .is_none_or(|source| std::ptr::eq(source.as_ptr(), Arc::as_ptr(&world_gen)))
+         {
+-            return Some(f(&cached.bounds));
++            return cached.clone();
+         }
+         let mut failed = false;
+         let bounds = world_gen
+@@ -1685,7 +1698,17 @@ impl Level {
+         if !failed {
+             chunk.structure_spawn_bounds.store(Some(cached.clone()));
+         }
+-        Some(f(&cached.bounds))
++        cached
++    }
++
++    pub fn with_structure_spawn_bounds<R>(
++        &self,
++        position: &BlockPos,
++        f: impl FnOnce(&[crate::chunk::ChunkStructureBounds]) -> R,
++    ) -> Option<R> {
++        let chunk_pos = position.chunk_position();
++        let chunk = self.loaded_chunks.get(&chunk_pos)?.value().clone();
++        Some(f(&self.populate_structure_spawn_bounds(&chunk).bounds))
+     }
+ 
+     pub fn get_entity_chunk_sync(&self, pos: &Vector2<i32>) -> Option<SyncEntityChunk> {

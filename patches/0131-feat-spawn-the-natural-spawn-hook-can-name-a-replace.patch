@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:36:46 +0000
+Subject: [PATCH 131/142] feat(spawn): the natural spawn hook can name a
+ replacement, built once in place of the vanilla mob
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommUUqqttTqNNUSxPDAW
+---
+ crates/pumpkin-core/src/plugin/spawn_hook.rs  | 72 +++++++++++---
+ .../src/world/spawner/natural_spawner.rs      | 97 +++++++++++++------
+ 2 files changed, 127 insertions(+), 42 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/plugin/spawn_hook.rs b/crates/pumpkin-core/src/plugin/spawn_hook.rs
+index 55f07e380..85b24ba37 100644
+--- a/crates/pumpkin-core/src/plugin/spawn_hook.rs
++++ b/crates/pumpkin-core/src/plugin/spawn_hook.rs
+@@ -6,7 +6,9 @@ use std::sync::{Arc, OnceLock};
+ use pumpkin_data::entity::EntityType;
+ use pumpkin_util::math::position::BlockPos;
+ use pumpkin_util::math::vector3::Vector3;
++use uuid::Uuid;
+ 
++use crate::entity::EntityBase;
+ use crate::entity::mob::spawn::EntitySpawnReason;
+ use crate::entity::player::Player;
+ use crate::world::World;
+@@ -31,8 +33,37 @@ impl Default for PlayerSpawnRules {
+ 
+ type PlayerHook = Box<dyn Fn(&Arc<Player>) -> PlayerSpawnRules + Send + Sync>;
+ type PositionHook = Box<dyn Fn(&Arc<World>, BlockPos) -> bool + Send + Sync>;
+-type NaturalHook =
+-    Box<dyn Fn(&Arc<World>, &'static EntityType, Vector3<f64>, EntitySpawnReason) -> bool + Send + Sync>;
++type NaturalHook = Box<
++    dyn Fn(&Arc<World>, &'static EntityType, Vector3<f64>, EntitySpawnReason) -> NaturalSpawn
++        + Send
++        + Sync,
++>;
++
++/// Configures the replacement entity, after it passed the placement checks and before it is in the
++/// world. Runs on the thread that asked the hook.
++pub type PrepareSpawn = Box<dyn FnOnce(&Arc<dyn EntityBase>)>;
++
++/// The plugin's answer for one mob the server is about to create.
++pub enum NaturalSpawn {
++    /// The server's own mob.
++    Vanilla,
++    /// No mob here; it counts as handled, there is no retry.
++    Deny,
++    /// This entity instead: the server builds it (only it), places it like its own mobs and hands it
++    /// to `prepare` in place of the vanilla equipment and group setup.
++    Replace {
++        entity_type: &'static EntityType,
++        uuid: Uuid,
++        prepare: PrepareSpawn,
++    },
++}
++
++/// What the spawner builds for one mob: `prepare` is `None` for the server's own.
++pub(crate) struct PlannedSpawn {
++    pub entity_type: &'static EntityType,
++    pub uuid: Uuid,
++    pub prepare: Option<PrepareSpawn>,
++}
+ 
+ static PLAYER_HOOK: OnceLock<PlayerHook> = OnceLock::new();
+ static POSITION_HOOK: OnceLock<PositionHook> = OnceLock::new();
+@@ -55,12 +86,11 @@ pub fn set_monster_position_hook(
+ 
+ /// Installs the natural spawn check (first call wins). Asked for every mob that natural spawning
+ /// (`EntitySpawnReason::Natural`) or chunk generation (`EntitySpawnReason::ChunkGeneration`) is about
+-/// to create, before the entity is built: `false` makes the server drop that mob (it counts as
+-/// handled, no retry), so a plugin that wants to put a mob of its own there can do it by itself.
+-/// Asked from worker threads: answer fast and never spawn or touch the world from inside, schedule
+-/// it instead.
++/// to create, before the entity is built, so a replaced mob is only built once.
++/// Asked from worker threads: answer fast and never spawn or touch the world from inside (`prepare`
++/// only configures the entity it is given).
+ pub fn set_natural_spawn_hook(
+-    hook: impl Fn(&Arc<World>, &'static EntityType, Vector3<f64>, EntitySpawnReason) -> bool
++    hook: impl Fn(&Arc<World>, &'static EntityType, Vector3<f64>, EntitySpawnReason) -> NaturalSpawn
+     + Send
+     + Sync
+     + 'static,
+@@ -78,13 +108,31 @@ pub(crate) fn monster_allowed_at(world: &Arc<World>, pos: BlockPos) -> bool {
+     POSITION_HOOK.get().is_none_or(|hook| hook(world, pos))
+ }
+ 
+-pub(crate) fn natural_spawn_allowed(
++/// `None` when the plugin wants no mob here.
++pub(crate) fn plan_natural_spawn(
+     world: &Arc<World>,
+     entity_type: &'static EntityType,
+     pos: Vector3<f64>,
+     reason: EntitySpawnReason,
+-) -> bool {
+-    NATURAL_HOOK
+-        .get()
+-        .is_none_or(|hook| hook(world, entity_type, pos, reason))
++) -> Option<PlannedSpawn> {
++    let answer = NATURAL_HOOK.get().map_or(NaturalSpawn::Vanilla, |hook| {
++        hook(world, entity_type, pos, reason)
++    });
++    match answer {
++        NaturalSpawn::Vanilla => Some(PlannedSpawn {
++            entity_type,
++            uuid: Uuid::new_v4(),
++            prepare: None,
++        }),
++        NaturalSpawn::Deny => None,
++        NaturalSpawn::Replace {
++            entity_type,
++            uuid,
++            prepare,
++        } => Some(PlannedSpawn {
++            entity_type,
++            uuid,
++            prepare: Some(prepare),
++        }),
++    }
+ }
+diff --git a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+index 6994cdb23..e29a8c47a 100644
+--- a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
++++ b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+@@ -34,7 +34,6 @@ use rustc_hash::FxHashMap;
+ use std::fmt;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+-use uuid::Uuid;
+ 
+ use crate::plugin::spawn_hook;
+ use crate::world::mob_limits::{MobLimits, spawns_persistent_in};
+@@ -1045,25 +1044,38 @@ pub fn spawn_mobs_for_chunk_generation(
+                         continue;
+                     }
+ 
+-                    if !spawn_hook::natural_spawn_allowed(
+-                        world,
+-                        entity_type,
+-                        spawn_pos_f64,
+-                        reason,
+-                    ) {
+-                        // A plugin took this mob over: it counts as spawned, no retry.
++                    let Some(planned) =
++                        spawn_hook::plan_natural_spawn(world, entity_type, spawn_pos_f64, reason)
++                    else {
++                        // A plugin wants no mob here: it counts as spawned, no retry.
+                         success = true;
+                         continue;
+-                    }
++                    };
+ 
+-                    let entity = from_type(entity_type, spawn_pos_f64, world, Uuid::new_v4());
++                    let entity = from_type(planned.entity_type, spawn_pos_f64, world, planned.uuid);
+                     entity
+                         .get_entity()
+                         .set_rotation(rng.random::<f32>() * 360.0, 0.0);
+-                    if entity.get_mob().is_some_and(|mob| {
+-                        mob.check_spawn_rules(&region) && mob.check_spawn_obstruction(&region)
+-                    }) {
+-                        group_data = finalize_spawn(&entity, world, reason, group_data);
++                    let replaced = planned.prepare.is_some();
++                    // A replacement is not the type whose rules and box were checked above.
++                    let fits = !replaced
++                        || region.is_space_empty(planned.entity_type.get_spawn_bounding_box(
++                            fx,
++                            spawn_pos_f64.y,
++                            fz,
++                        ));
++                    // A vanilla spawn is always a mob; a replacement may be an armor stand.
++                    if fits
++                        && entity.get_mob().map_or(replaced, |mob| {
++                            (replaced || mob.check_spawn_rules(&region))
++                                && mob.check_spawn_obstruction(&region)
++                        })
++                    {
++                        if let Some(prepare) = planned.prepare {
++                            prepare(&entity);
++                        } else {
++                            group_data = finalize_spawn(&entity, world, reason, group_data);
++                        }
+                         entity.init_data_tracker();
+                         world.spawn_entity_non_save(entity);
+                         success = true;
+@@ -1247,7 +1259,7 @@ fn spawn_category_for_position(
+                 ) && spawn_state.can_spawn(entity_type, &check_pos, world)
+                     && (category.id != MobCategory::MONSTER.id
+                         || spawn_hook::monster_allowed_at(world, check_pos))
+-                    && spawn_hook::natural_spawn_allowed(
++                    && let Some(planned) = spawn_hook::plan_natural_spawn(
+                         world,
+                         entity_type,
+                         Vector3::new(xx, f64::from(y_start), zz),
+@@ -1255,27 +1267,46 @@ fn spawn_category_for_position(
+                     )
+                 {
+                     let spawn_pos_f64 = Vector3::new(xx, f64::from(y_start), zz);
+-                    let entity = from_type(entity_type, spawn_pos_f64, world, Uuid::new_v4());
++                    let entity = from_type(planned.entity_type, spawn_pos_f64, world, planned.uuid);
+                     entity
+                         .get_entity()
+                         .set_rotation(rng.random::<f32>() * 360.0, 0.0);
+-
+-                    let is_valid_for_mob = entity.get_mob().is_none_or(|mob| {
+-                        let despawn_dist = f64::from(entity_type.category.despawn_distance);
+-                        !(player_distance_sq > despawn_dist * despawn_dist
+-                            && mob.remove_when_far_away(player_distance_sq))
+-                            && mob.check_spawn_rules(world.as_ref())
+-                            && mob.check_spawn_obstruction(world.as_ref())
+-                    });
++                    let replaced = planned.prepare.is_some();
++                    // A replacement is not the type whose rules and box were checked above.
++                    let fits = !replaced
++                        || world.is_space_empty(planned.entity_type.get_spawn_bounding_box(
++                            xx,
++                            spawn_pos_f64.y,
++                            zz,
++                        ));
++
++                    let is_valid_for_mob = fits
++                        && entity.get_mob().is_none_or(|mob| {
++                            let despawn_dist =
++                                f64::from(planned.entity_type.category.despawn_distance);
++                            !(player_distance_sq > despawn_dist * despawn_dist
++                                && mob.remove_when_far_away(player_distance_sq))
++                                && (replaced || mob.check_spawn_rules(world.as_ref()))
++                                && mob.check_spawn_obstruction(world.as_ref())
++                        });
+ 
+                     if is_valid_for_mob {
+-                        group_data =
+-                            finalize_spawn(&entity, world, EntitySpawnReason::Natural, group_data);
++                        if let Some(prepare) = planned.prepare {
++                            prepare(&entity);
++                        } else {
++                            group_data = finalize_spawn(
++                                &entity,
++                                world,
++                                EntitySpawnReason::Natural,
++                                group_data,
++                            );
++                        }
+                         cluster_size += 1;
+                         group_size += 1;
+-                        let max_group_size_reached = entity
+-                            .get_mob()
+-                            .is_some_and(|mob| mob.is_max_group_size_reached(group_size));
++                        let max_group_size_reached = !replaced
++                            && entity
++                                .get_mob()
++                                .is_some_and(|mob| mob.is_max_group_size_reached(group_size));
+                         entity.init_data_tracker();
+                         world.spawn_entity_non_save(entity);
+                         if cluster_size >= entity_type.limit_per_chunk {
+@@ -1685,6 +1716,7 @@ fn is_burning_block(block: &Block, state: &BlockState) -> bool {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use uuid::Uuid;
+ 
+     #[test]
+     fn chunks_spawn_apart_only_when_they_share_no_player() {
+@@ -1707,7 +1739,12 @@ mod tests {
+ 
+         let mut rng = StdRng::seed_from_u64(7);
+         // Spread out and crowded, so that lists, fallbacks and the grid are all used.
+-        for (count, spread) in [(1usize, 100.0_f64), (20, 600.0), (200, 3000.0), (200, 150.0)] {
++        for (count, spread) in [
++            (1usize, 100.0_f64),
++            (20, 600.0),
++            (200, 3000.0),
++            (200, 150.0),
++        ] {
+             let players: Vec<ActiveSpawnPlayer> = (0..count)
+                 .map(|index| {
+                     let pos: Vector3<f64> = Vector3::new(

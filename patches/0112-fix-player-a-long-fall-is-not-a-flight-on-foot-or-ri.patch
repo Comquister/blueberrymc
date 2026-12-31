@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:22:39 -0300
+Subject: [PATCH 112/142] fix(player): a long fall is not a flight, on foot or
+ riding
+
+The floating check counted every tick away from the ground, so a fall of more
+than four seconds was kicked with "Flying is not enabled on this server". As in
+vanilla, a move only counts when it goes down by less than 0.03125 of a block.
+Staying in the air and rising still count.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../src/entity/player/client_move.rs          | 171 +++++++++++++++++-
+ .../src/net/java/play/move_vehicle.rs         |   7 +-
+ 2 files changed, 174 insertions(+), 4 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/entity/player/client_move.rs b/crates/pumpkin-core/src/entity/player/client_move.rs
+index 1144c1cf8..becd73731 100644
+--- a/crates/pumpkin-core/src/entity/player/client_move.rs
++++ b/crates/pumpkin-core/src/entity/player/client_move.rs
+@@ -32,6 +32,9 @@ use crate::world::chunker;
+ use super::Player;
+ use super::statistics::StatisticCategory;
+ 
++/// Vanilla's `yDist >= -0.03125`: who goes down faster than this in a move falls, and does not float.
++pub(crate) const MIN_FLOATING_DELTA_Y: f64 = -0.03125;
++
+ /// One client move this tick, from Java `ServerboundMovePlayerPacket` or Bedrock `PlayerAuthInput`.
+ #[derive(Clone, Copy)]
+ pub struct ClientMove {
+@@ -358,7 +361,8 @@ impl Player {
+                 .lock()
+                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                 .allow_flying;
+-            let floating = !self.is_spectator()
++            let floating = delta.y >= MIN_FLOATING_DELTA_Y
++                && !self.is_spectator()
+                 && !allow_flight
+                 && !may_fly
+                 && !self
+@@ -672,7 +676,170 @@ fn dismount_if_riding(entity: &crate::entity::Entity) {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::Turn;
++    use std::sync::Arc;
++
++    use pumpkin_data::{dimension::Dimension, entity::EntityType};
++    use pumpkin_protocol::java::server::play::SMoveVehicle;
++    use pumpkin_util::math::{vector2::Vector2, vector3::Vector3};
++    use pumpkin_world::chunk::ChunkData;
++
++    use super::{ClientMove, Player, Turn};
++    use crate::{
++        entity::{EntityBase, ai::test_support, r#type::from_type},
++        server::Server,
++        world::World,
++    };
++
++    /// How far a client goes in each tick of a five-second fall.
++    fn fall() -> impl Iterator<Item = f64> {
++        std::iter::successors(Some(-0.0784), |v| Some((v - 0.08) * 0.98)).take(100)
++    }
++
++    /// The same way every tick, for longer than the kick takes on foot or in a boat.
++    fn steady(step: f64) -> impl Iterator<Item = f64> {
++        std::iter::repeat_n(step, 200)
++    }
++
++    struct Airborne {
++        _folder: tempfile::TempDir,
++        _peer: tokio::io::DuplexStream,
++        server: Arc<Server>,
++        world: Arc<World>,
++        player: Arc<Player>,
++        pos: Vector3<f64>,
++    }
++
++    impl Airborne {
++        /// A survival player with nothing around them but air.
++        async fn new() -> Result<Self, Box<dyn std::error::Error>> {
++            let folder = tempfile::tempdir()?;
++            let server = test_support::server(&folder).await?;
++            let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++            for x in -1..=1 {
++                for z in -1..=1 {
++                    world
++                        .level
++                        .loaded_chunks
++                        .insert(Vector2::new(x, z), ChunkData::empty_sync(x, z));
++                }
++            }
++            let (player, peer) = test_support::java_sound_recipient(&server, &world, "Airborne")?;
++            let pos = Vector3::new(8.5, 300.0, 8.5);
++            player.get_entity().set_pos(pos);
++            player.set_client_loaded(true);
++            Ok(Self {
++                _folder: folder,
++                _peer: peer,
++                server,
++                world,
++                player,
++                pos,
++            })
++        }
++
++        /// The tick the player is kicked in, moving up by each of `steps` in turn.
++        fn kicked_at(&mut self, steps: impl Iterator<Item = f64>) -> Option<usize> {
++            let client = self.player.client.java()?;
++            for (tick, step) in (1..).zip(steps) {
++                self.pos.y += step;
++                self.player.apply_client_move(
++                    &self.server,
++                    ClientMove {
++                        position: Some(self.pos),
++                        yaw: None,
++                        pitch: None,
++                        head_yaw: None,
++                        on_ground: false,
++                        horizontal_collision: false,
++                    },
++                );
++                self.player.tick(&self.server);
++                if client.is_closed() {
++                    return Some(tick);
++                }
++            }
++            None
++        }
++
++        /// The same, at the oars of a boat.
++        fn kicked_in_a_boat_at(&mut self, steps: impl Iterator<Item = f64>) -> Option<usize> {
++            let client = self.player.client.java()?;
++            let boat = from_type(
++                &EntityType::OAK_BOAT,
++                self.pos,
++                &self.world,
++                uuid::Uuid::new_v4(),
++            );
++            boat.get_entity()
++                .add_passenger(boat.clone(), self.player.clone());
++            // The client confirms the seat it was put in.
++            *self.player.awaiting_teleport.lock().unwrap() = None;
++            // The boat is known as the player's from the tick after they board it.
++            self.player.tick(&self.server);
++            for (tick, step) in (1..).zip(steps) {
++                self.pos.y += step;
++                let packet = SMoveVehicle {
++                    x: self.pos.x,
++                    y: self.pos.y,
++                    z: self.pos.z,
++                    yaw: 0.0,
++                    pitch: 0.0,
++                    on_ground: false,
++                };
++                client.handle_move_vehicle(&self.player, &packet, &self.server);
++                assert_eq!(boat.get_entity().pos.load(), self.pos);
++                self.player.tick(&self.server);
++                if client.is_closed() {
++                    return Some(tick);
++                }
++            }
++            None
++        }
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn a_long_fall_is_not_a_flight() -> Result<(), Box<dyn std::error::Error>> {
++        let mut airborne = Airborne::new().await?;
++        assert_eq!(airborne.kicked_at(fall()), None);
++        assert!(airborne.pos.y < 100.0);
++        // Stopping in the air after it is one, counted from there.
++        assert_eq!(airborne.kicked_at(steady(0.0)), Some(81));
++        airborne.server.shutdown().await;
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn staying_or_rising_in_the_air_is_a_flight() -> Result<(), Box<dyn std::error::Error>> {
++        for step in [0.0, 0.1, -0.03] {
++            let mut airborne = Airborne::new().await?;
++            assert_eq!(airborne.kicked_at(steady(step)), Some(81));
++            airborne.server.shutdown().await;
++        }
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn a_flight_the_player_may_make_does_not_count() -> Result<(), Box<dyn std::error::Error>>
++    {
++        let mut airborne = Airborne::new().await?;
++        airborne.player.set_allow_flight(true);
++        assert_eq!(airborne.kicked_at(steady(0.0)), None);
++        airborne.server.shutdown().await;
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn a_boat_may_fall_but_not_hover() -> Result<(), Box<dyn std::error::Error>> {
++        let mut falling = Airborne::new().await?;
++        assert_eq!(falling.kicked_in_a_boat_at(steady(-0.5)), None);
++        falling.server.shutdown().await;
++
++        let mut hovering = Airborne::new().await?;
++        // Half the gravity of a player, so twice as long.
++        assert_eq!(hovering.kicked_in_a_boat_at(steady(0.0)), Some(161));
++        hovering.server.shutdown().await;
++        Ok(())
++    }
+ 
+     #[test]
+     fn java_watchers_are_only_told_whole_steps_of_a_turn() {
+diff --git a/crates/pumpkin-core/src/net/java/play/move_vehicle.rs b/crates/pumpkin-core/src/net/java/play/move_vehicle.rs
+index b220640b4..52cfbfb72 100644
+--- a/crates/pumpkin-core/src/net/java/play/move_vehicle.rs
++++ b/crates/pumpkin-core/src/net/java/play/move_vehicle.rs
+@@ -1,5 +1,6 @@
+ #[allow(clippy::wildcard_imports)]
+ use super::*;
++use crate::entity::player::client_move::MIN_FLOATING_DELTA_Y;
+ use pumpkin_protocol::java::client::play::CMoveVehicle;
+ 
+ /// Vanilla `handleMoveVehicle` rejects a move beyond this much squared distance over the expected one.
+@@ -88,7 +89,7 @@ impl JavaClient {
+         vehicle.check_fall_damage(vehicle.as_ref(), pos.y - old_y, packet.on_ground);
+ 
+         let world = player.world();
+-        self.update_vehicle_floating(server, &world, vehicle.as_ref());
++        self.update_vehicle_floating(server, &world, vehicle.as_ref(), pos.y - old_y);
+ 
+         let vehicle_pos = pos.to_block_pos();
+         let check_below = BlockPos::new(vehicle_pos.0.x, vehicle_pos.0.y - 1, vehicle_pos.0.z);
+@@ -152,6 +153,7 @@ impl JavaClient {
+         server: &Server,
+         world: &World,
+         vehicle: &dyn crate::entity::EntityBase,
++        delta_y: f64,
+     ) {
+         let allow_flight = server
+             .management_hub
+@@ -159,7 +161,8 @@ impl JavaClient {
+             .allow_flight
+             .load(Ordering::Relaxed);
+         let vehicle_entity = vehicle.get_entity();
+-        let floating = !allow_flight
++        let floating = delta_y >= MIN_FLOATING_DELTA_Y
++            && !allow_flight
+             && !vehicle.is_flying_vehicle()
+             && !vehicle_entity.has_no_gravity()
+             && world.no_blocks_around(vehicle, vehicle_entity.bounding_box.load());

@@ -1,0 +1,665 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:56:05 -0300
+Subject: [PATCH 089/142] fix(worldgen): strongholds of a layer in any
+ dimension, and starts that do not depend on order
+
+- The ring search runs wherever the stronghold set is enabled, not only in the overworld, so
+  `/locate` finds the strongholds a layer brings to another dimension.
+- With a layer, a start forgets the last biome the thread looked up: where two entries of a climate
+  table fit, the answer depended on what was asked before.
+- The height the surface rules count from in carvers is worked out once per generator.
+- `StructureStart::At` has to be in the chunk that was asked about (checked in debug builds).
+- `set_overworld_layer` and `overworld_layer` are gone: `set_dimension_layer` replaces them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../src/generation/carver/mod.rs              |  32 +--
+ .../src/generation/generator/mod.rs           |  21 +-
+ crates/pumpkin-world/src/generation/layer.rs  |  27 +-
+ .../src/generation/proto_chunk_test/layer.rs  | 259 +++++++++++++++---
+ .../src/generation/structure/extra.rs         |  12 +-
+ .../src/generation/structure/mod.rs           |   6 +
+ 6 files changed, 278 insertions(+), 79 deletions(-)
+
+diff --git a/crates/pumpkin-world/src/generation/carver/mod.rs b/crates/pumpkin-world/src/generation/carver/mod.rs
+index fa8272923..fd0bf37a9 100644
+--- a/crates/pumpkin-world/src/generation/carver/mod.rs
++++ b/crates/pumpkin-world/src/generation/carver/mod.rs
+@@ -326,7 +326,7 @@ pub fn carve(chunk: &mut ProtoChunk, generator: &VanillaGenerator) {
+ 
+         let mut context = CarvingContext {
+             min_y: generator.dimension.min_y as i8,
+-            height: rule_height(generator),
++            height: generator.carver_rule_height,
+             random_config: &generator.random_config,
+             surface_noise: &generator.terrain_cache.surface_noise,
+             secondary_noise: &generator.terrain_cache.secondary_noise,
+@@ -349,18 +349,6 @@ pub fn carve(chunk: &mut ProtoChunk, generator: &VanillaGenerator) {
+     }
+ }
+ 
+-/// The world height the surface rules count from: the generated height when the layer brings its own
+-/// noise settings, else the logical height of the dimension (in the End noise stops below it).
+-fn rule_height(generator: &VanillaGenerator) -> u16 {
+-    generator
+-        .layer
+-        .as_deref()
+-        .and_then(crate::generation::layer::WorldgenLayer::noise_settings)
+-        .map_or(generator.dimension.logical_height as u16, |settings| {
+-            settings.shape.height
+-        })
+-}
+-
+ fn apply_carving_mask(run: &mut CarveRun, mask: &mask::CarvingMask) {
+     let chunk_x = run.chunk.x;
+     let chunk_z = run.chunk.z;
+@@ -552,7 +540,7 @@ fn with_carve_run_options<F>(
+     });
+     let mut context = CarvingContext {
+         min_y: generator.dimension.min_y as i8,
+-        height: rule_height(generator),
++        height: generator.carver_rule_height,
+         random_config: &generator.random_config,
+         surface_noise: &generator.terrain_cache.surface_noise,
+         secondary_noise: &generator.terrain_cache.secondary_noise,
+@@ -605,6 +593,8 @@ mod tests {
+         sequence: &WATER_SENSITIVE_RULES,
+     });
+ 
++    /// Nothing reads the height without aquifers, so in the Nether and the End it only matters to a
++    /// layer that turns them on.
+     #[test]
+     fn the_rules_count_the_height_a_layer_generates() {
+         use crate::generation::generator::GeneratorInit;
+@@ -626,14 +616,20 @@ mod tests {
+             }
+         }
+ 
+-        let vanilla = |dimension| rule_height(&VanillaGenerator::new(Seed(42), dimension));
++        let vanilla = |dimension| VanillaGenerator::new(Seed(42), dimension).carver_rule_height;
+         let layered = |dimension, layer| {
+-            rule_height(&VanillaGenerator::new_with_layer(Seed(42), dimension, layer))
++            VanillaGenerator::new_with_layer(Seed(42), dimension, layer).carver_rule_height
+         };
+         assert_eq!(vanilla(Dimension::THE_NETHER), 128);
+         assert_eq!(vanilla(Dimension::THE_END), 256, "noise stops at 128 there");
+-        assert_eq!(layered(Dimension::THE_END, std::sync::Arc::new(NoopLayer)), 256);
+-        assert_eq!(layered(Dimension::THE_NETHER, std::sync::Arc::new(Tall)), 192);
++        assert_eq!(
++            layered(Dimension::THE_END, std::sync::Arc::new(NoopLayer)),
++            256
++        );
++        assert_eq!(
++            layered(Dimension::THE_NETHER, std::sync::Arc::new(Tall)),
++            192
++        );
+     }
+ 
+     #[test]
+diff --git a/crates/pumpkin-world/src/generation/generator/mod.rs b/crates/pumpkin-world/src/generation/generator/mod.rs
+index 868d76d8d..e41559f4e 100644
+--- a/crates/pumpkin-world/src/generation/generator/mod.rs
++++ b/crates/pumpkin-world/src/generation/generator/mod.rs
+@@ -1078,6 +1078,10 @@ pub struct VanillaGenerator {
+     pub terrain_cache: TerrainCache,
+ 
+     pub default_block: &'static BlockState,
++    /// The height the surface rules count from where carvers run them again: the generated one when
++    /// the layer brings its own noise settings, else the logical height of the dimension (in the End
++    /// noise stops below it).
++    pub(crate) carver_rule_height: u16,
+ 
+     pub global_structure_cache: crate::generation::structure::placement::GlobalStructureCache,
+     pub structure_calculator: StructurePlacementCalculator,
+@@ -1231,11 +1235,14 @@ impl VanillaGenerator {
+         climate: Option<crate::biome::ClimateBiomeSupplier>,
+         layer: Option<Arc<dyn crate::generation::layer::WorldgenLayer>>,
+     ) -> Self {
+-        let settings = layer
++        let layer_settings = layer
+             .as_deref()
+-            .and_then(crate::generation::layer::WorldgenLayer::noise_settings)
++            .and_then(crate::generation::layer::WorldgenLayer::noise_settings);
++        let settings = layer_settings
+             .or_else(|| settings_name.and_then(NoiseSettings::from_name))
+             .unwrap_or_else(|| NoiseSettings::from_dimension(&dimension));
++        let carver_rule_height =
++            layer_settings.map_or(dimension.logical_height as u16, |own| own.shape.height);
+         let surface_rule = layer
+             .as_deref()
+             .and_then(crate::generation::layer::WorldgenLayer::surface_rule)
+@@ -1307,7 +1314,7 @@ impl VanillaGenerator {
+             })
+         };
+         let mut configured_structure_sets = FxHashSet::default();
+-        let enabled_structure_sets = StructureSet::NAMES
++        let enabled_structure_sets: FxHashSet<usize> = StructureSet::NAMES
+             .iter()
+             .enumerate()
+             .filter_map(|(index, &name)| {
+@@ -1324,7 +1331,12 @@ impl VanillaGenerator {
+             })
+             .collect();
+ 
+-        let global_structure_cache = if dimension == Dimension::OVERWORLD {
++        // Generation and `/locate` have to work the rings out the same way wherever strongholds
++        // start: the biomes of a layer may bring them to any dimension.
++        let has_strongholds = dimension == Dimension::OVERWORLD
++            || structure_finder::structure_set_containing(StructureKeys::Stronghold)
++                .is_some_and(|index| enabled_structure_sets.contains(&index));
++        let global_structure_cache = if has_strongholds {
+             let pumpkin_data::structures::StructurePlacementType::ConcentricRings(rings) =
+                 &StructureSet::STRONGHOLDS.placement.placement_type
+             else {
+@@ -1349,6 +1361,7 @@ impl VanillaGenerator {
+             biome_mixer_seed,
+             terrain_cache,
+             default_block,
++            carver_rule_height,
+             global_structure_cache,
+             structure_calculator: StructurePlacementCalculator::new(seed.0 as i64),
+             structure_allowed_biomes,
+diff --git a/crates/pumpkin-world/src/generation/layer.rs b/crates/pumpkin-world/src/generation/layer.rs
+index da32d5c0a..c90322425 100644
+--- a/crates/pumpkin-world/src/generation/layer.rs
++++ b/crates/pumpkin-world/src/generation/layer.rs
+@@ -63,7 +63,8 @@ pub enum StructureStart {
+     /// Where the height rules of the structure put it.
+     Engine,
+     /// At this block, as it is: the heightmap is not looked at. The structure still has to fit the
+-    /// biome there.
++    /// biome there. The block has to be in the chunk that was asked about: chunks look for the
++    /// structures that reach them only up to 8 chunks around, counted from that chunk.
+     At(BlockPos),
+     /// Nowhere: the next structure of the set is tried.
+     Refuse,
+@@ -75,10 +76,11 @@ pub type DimensionLayerFactory = Arc<dyn Fn(u64) -> Option<Arc<dyn WorldgenLayer
+ /// One factory per dimension type, which is what comparing two [`Dimension`]s looks at.
+ static DIMENSION_LAYERS: Mutex<Vec<(Dimension, DimensionLayerFactory)>> = Mutex::new(Vec::new());
+ 
+-/// Puts `factory`'s layer on top of `dimension`, in place of the one set before: on the built-in
+-/// world and on the worlds of that type with a name of their own, unless they bring their own noise
+-/// settings or biome source. Must run before the first chunk is generated, and the same layer must
+-/// be installed for the whole life of the world.
++/// Puts `factory`'s layer on every world of the type of `dimension` that is built from now on
++/// without noise settings or a biome source of its own, in place of the layer set before. The
++/// built-in worlds are saved with both, and are built before plugins load: they only get the layer
++/// from whoever swaps their generator for one with [`dimension_layer`]. That has to happen before
++/// their first chunk is generated, and a world needs the same layer for its whole life.
+ pub fn set_dimension_layer(dimension: &Dimension, factory: DimensionLayerFactory) {
+     let mut layers = DIMENSION_LAYERS
+         .lock()
+@@ -99,17 +101,6 @@ pub fn dimension_layer(dimension: &Dimension, seed: u64) -> Option<Arc<dyn World
+     factory(seed)
+ }
+ 
+-/// [`set_dimension_layer`] for the overworld.
+-pub fn set_overworld_layer(factory: DimensionLayerFactory) {
+-    set_dimension_layer(&Dimension::OVERWORLD, factory);
+-}
+-
+-/// [`dimension_layer`] of the overworld.
+-#[must_use]
+-pub fn overworld_layer(seed: u64) -> Option<Arc<dyn WorldgenLayer>> {
+-    dimension_layer(&Dimension::OVERWORLD, seed)
+-}
+-
+ pub trait WorldgenLayer: Send + Sync {
+     /// A climate table that replaces the vanilla biome list of the dimension: per entry the biome
+     /// name and its `[temperature, humidity, continentalness, erosion, depth, weirdness, offset]`
+@@ -120,8 +111,8 @@ pub trait WorldgenLayer: Send + Sync {
+ 
+     /// Noise settings that replace the vanilla ones of the dimension: the generated height (within
+     /// the height of the dimension), the sea level, the blocks of the ground and of the sea. The
+-    /// [`noise_router`](Self::noise_router) has to fill the same height. Read when the generator is
+-    /// built. `None` (the default) keeps the vanilla settings.
++    /// [`noise_router`](Self::noise_router) has to fill the same height. Read once when the
++    /// generator is built. `None` (the default) keeps the vanilla settings.
+     fn noise_settings(&self) -> Option<&'static NoiseSettings> {
+         None
+     }
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs b/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
+index 46a7a63c9..e1825afce 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
+@@ -19,11 +19,13 @@ use pumpkin_data::structures::{
+     StructurePlacement, StructurePlacementType, StructureSet, TerrainAdaptation,
+     UniformHeightProvider,
+ };
++use pumpkin_util::math::block_box::BlockBox;
+ use pumpkin_util::math::position::BlockPos;
+ use pumpkin_util::world_seed::Seed;
+ use pumpkin_util::y_offset::{Absolute, YOffset};
+ 
+ use super::stage_parity::TestBlockRegistry;
++use crate::biome::{BiomeSupplier, reset_last_biome_leaf};
+ use crate::chunk_system::{Chunk, StagedChunkEnum, generate_single_chunk};
+ use crate::generation::generator::structure_finder::{
+     StructureSearch, find_nearest_structure, find_nearest_structure_start,
+@@ -32,10 +34,11 @@ use crate::generation::generator::{GeneratorInit, VanillaGenerator, WorldGenerat
+ use crate::generation::layer::{
+     NoopLayer, StructureStart, WorldgenLayer, dimension_layer, set_dimension_layer,
+ };
++use crate::generation::noise::router::multi_noise_sampler::MultiNoiseSampler;
+ use crate::generation::relief::copy_component;
+ use crate::generation::structure::extra::{
+     ExtraJigsawStructure, ExtraStructure, ExtraStructureEntry, ExtraStructureSet,
+-    locate_extra_structure,
++    extra_structures_in_chunk, locate_extra_structure,
+ };
+ use crate::generation::structure::placement::should_generate_structure;
+ use crate::generation::structure::structures::jigsaw_placement::{
+@@ -125,7 +128,7 @@ enum HeathPlace {
+     Around(i32, i32),
+ }
+ 
+-/// The overworld with the heath in it, where the structure `refused` may not start.
++/// A world with the heath in it, where the structure `refused` may not start.
+ struct Heath {
+     place: HeathPlace,
+     refused: Option<StructureKeys>,
+@@ -278,6 +281,41 @@ impl WorldgenLayer for OwnStructures {
+     }
+ }
+ 
++fn start_at_77(_index: usize, chunk_x: i32, chunk_z: i32) -> StructureStart {
++    StructureStart::At(BlockPos::new(chunk_x << 4, 77, chunk_z << 4))
++}
++
++/// Both [`ash`], which refuses the fortress, and the warped forest fit where the temperature is
++/// between -0.3 and 0.3.
++struct Overlapping(OwnStructures);
++
++impl WorldgenLayer for Overlapping {
++    fn climate_biomes(&self) -> Vec<(String, [(f32, f32); 7])> {
++        ash();
++        let fits = |name: &str, temperature| {
++            let mut ranges = [(-1.0, 1.0); 7];
++            ranges[0] = temperature;
++            (name.to_owned(), ranges)
++        };
++        vec![
++            fits("test:ash", (-1.0, 0.3)),
++            fits("minecraft:warped_forest", (-0.3, 1.0)),
++        ]
++    }
++
++    fn extra_structures(&self) -> &[ExtraStructure] {
++        self.0.extra_structures()
++    }
++
++    fn extra_structure_sets(&self) -> &[ExtraStructureSet] {
++        self.0.extra_structure_sets()
++    }
++
++    fn allows_vanilla_structure(&self, key: StructureKeys, _biome: u8) -> bool {
++        key != StructureKeys::Fortress
++    }
++}
++
+ /// The vanilla Nether with its roof at Y 192.
+ struct Tall192;
+ 
+@@ -361,15 +399,11 @@ fn starts_in(world_gen: &WorldGenerator, key: StructureKeys, x: i32, z: i32) ->
+     chunk.has_structure(key)
+ }
+ 
+-/// How many of the `n` x `n` chunks from 0,0 start the structure `key` of `set`.
+-fn starts(world_gen: &WorldGenerator, set: &StructureSet, key: StructureKeys, n: i32) -> usize {
+-    let WorldGenerator::Noise(generator) = world_gen else {
+-        unreachable!()
+-    };
++/// The chunks where `set` tries to start something, among the `n` x `n` from 0,0.
++fn tries_of(generator: &VanillaGenerator, set: &StructureSet, n: i32) -> Vec<(i32, i32)> {
+     let chunks = (0..n).flat_map(|x| (0..n).map(move |z| (x, z)));
+     chunks
+         .filter(|&(x, z)| {
+-            // Only what the set may pick, so that a few chunks are generated and not `n` x `n`.
+             should_generate_structure(
+                 &set.placement,
+                 &generator.structure_calculator,
+@@ -378,6 +412,17 @@ fn starts(world_gen: &WorldGenerator, set: &StructureSet, key: StructureKeys, n:
+                 &generator.global_structure_cache,
+             )
+         })
++        .collect()
++}
++
++/// How many of the `n` x `n` chunks from 0,0 start the structure `key` of `set`.
++fn starts(world_gen: &WorldGenerator, set: &StructureSet, key: StructureKeys, n: i32) -> usize {
++    let WorldGenerator::Noise(generator) = world_gen else {
++        unreachable!()
++    };
++    // Only what the set may pick, so that a few chunks are generated and not `n` x `n`.
++    tries_of(generator, set, n)
++        .into_iter()
+         .filter(|&(x, z)| starts_in(world_gen, key, x, z))
+         .count()
+ }
+@@ -387,18 +432,49 @@ fn fortress_starts(world_gen: &WorldGenerator, n: i32) -> usize {
+     starts(world_gen, set, StructureKeys::Fortress, n)
+ }
+ 
++/// A block column in each region near 0,0 where an [`OwnStructures`] layer tries one start.
++fn own_tries() -> impl Iterator<Item = (i32, i32)> {
++    let block = |region: i32| region * OwnStructures::SPACING * 16;
++    (0..6).flat_map(move |x| (0..6).map(move |z| (block(x), block(z))))
++}
++
+ /// The starts of the structure `id` of an [`OwnStructures`] layer, one per try near 0,0 at most.
+ fn extra_starts(world_gen: &WorldGenerator, id: &str) -> Vec<BlockPos> {
+     let WorldGenerator::Noise(generator) = world_gen else {
+         unreachable!()
+     };
+-    let tries = (0..6).flat_map(|x| (0..6).map(move |z| (x, z)));
+-    let block = |region: i32| region * OwnStructures::SPACING * 16;
+-    tries
+-        .filter_map(|(x, z)| locate_extra_structure(generator, id, block(x), block(z), 0))
++    own_tries()
++        .filter_map(|(x, z)| locate_extra_structure(generator, id, x, z, 0))
+         .collect()
+ }
+ 
++fn nearest_stronghold(world_gen: &WorldGenerator) -> Option<BlockPos> {
++    let rings = [&StructureSet::STRONGHOLDS.placement];
++    let cache = world_gen.global_structure_cache().expect("a noise world");
++    cache.get_stronghold_chunks();
++    match find_nearest_structure(BlockPos::ZERO, &rings, 100, world_gen) {
++        StructureSearch::Found(pos) => Some(pos),
++        StructureSearch::NotFound | StructureSearch::Pending => None,
++    }
++}
++
++/// The biome of the block column, looked up right after a lookup that gave `last`.
++fn biome_after(generator: &VanillaGenerator, last: u8, x: i32, z: i32) -> u8 {
++    look_up_last(generator, last);
++    let mut sampler = MultiNoiseSampler::generate(&generator.base_router.multi_noise);
++    let supplier = &generator.biome_supplier;
++    supplier.biome(x >> 2, 16, z >> 2, &mut sampler).id
++}
++
++/// Makes `biome` the last one this thread looked up.
++fn look_up_last(generator: &VanillaGenerator, biome: u8) {
++    reset_last_biome_leaf();
++    let mut sampler = MultiNoiseSampler::generate(&generator.base_router.multi_noise);
++    let supplier = &generator.biome_supplier;
++    let mut ids = (0..10_000).map(|x| supplier.biome(x * 4, 16, 0, &mut sampler).id);
++    assert!(ids.any(|id| id == biome), "biome {biome} is nowhere near");
++}
++
+ fn world_gen(layer: Option<Arc<dyn WorldgenLayer>>) -> WorldGenerator {
+     let mut world_gen = *get_world_gen(
+         Seed(SEED),
+@@ -472,26 +548,50 @@ fn noop_layer_leaves_biomes_identical() {
+     }
+ }
+ 
+-#[test]
+-fn noop_layer_leaves_the_nether_identical() {
+-    let plain = world_gen_of(Dimension::THE_NETHER, None);
+-    let noop = layered(Dimension::THE_NETHER, NoopLayer);
++fn assert_noop_layer_leaves_identical(dimension: Dimension) {
++    let plain = world_gen_of(dimension.clone(), None);
++    let noop = layered(dimension, NoopLayer);
+     for (x, z) in CHUNKS {
+         assert_eq!(
+             chunk_hash(&plain, x, z),
+             chunk_hash(&noop, x, z),
+-            "Nether chunk ({x}, {z}) differs with the no-op layer"
++            "chunk ({x}, {z}) differs with the no-op layer"
+         );
+     }
+ }
+ 
+-// The table of layers is global: tests may only put `NoopLayer` on a real dimension, which the
+-// others cannot tell from no layer, and never one on the Nether.
++#[test]
++fn noop_layer_leaves_the_nether_identical() {
++    assert_noop_layer_leaves_identical(Dimension::THE_NETHER);
++}
++
++#[test]
++fn noop_layer_leaves_the_end_identical() {
++    assert_noop_layer_leaves_identical(Dimension::THE_END);
++}
++
++/// A dimension type of one test. The table of layers is global: a layer on a real dimension would
++/// reach the other tests.
++fn private_type(id: u8) -> Dimension {
++    Dimension {
++        id,
++        ..Dimension::THE_END
++    }
++}
++
+ #[test]
+ fn a_layer_registered_for_one_dimension_stays_there() {
+-    set_dimension_layer(&Dimension::THE_END, Arc::new(|_| Some(Arc::new(NoopLayer))));
+-    assert!(dimension_layer(&Dimension::THE_END, 1).is_some());
+-    assert!(dimension_layer(&Dimension::THE_NETHER, 1).is_none());
++    let layered = private_type(201);
++    set_dimension_layer(&layered, Arc::new(|_| Some(Arc::new(NoopLayer))));
++    assert!(dimension_layer(&layered, 1).is_some());
++    for other in [
++        private_type(202),
++        Dimension::OVERWORLD,
++        Dimension::THE_NETHER,
++        Dimension::THE_END,
++    ] {
++        assert!(dimension_layer(&other, 1).is_none());
++    }
+ }
+ 
+ #[test]
+@@ -510,10 +610,7 @@ fn a_registered_layer_reaches_the_generator_of_every_world_of_that_type() {
+         };
+         generator.layer.is_some()
+     };
+-    let test_type = Dimension {
+-        id: 200,
+-        ..Dimension::THE_END
+-    };
++    let test_type = private_type(200);
+     assert!(!build(test_type.clone(), None));
+ 
+     set_dimension_layer(&test_type, Arc::new(|_| Some(Arc::new(NoopLayer))));
+@@ -641,15 +738,64 @@ fn locate_skips_a_start_the_layer_refused() {
+ 
+ #[test]
+ fn locate_skips_a_stronghold_the_layer_refused() {
+-    assert_locate_skips_a_refused_start(StructureKeys::Stronghold, |world_gen| {
+-        let rings = [&StructureSet::STRONGHOLDS.placement];
+-        let cache = world_gen.global_structure_cache().expect("a noise world");
+-        cache.get_stronghold_chunks();
+-        match find_nearest_structure(BlockPos::ZERO, &rings, 100, world_gen) {
+-            StructureSearch::Found(pos) => Some(pos),
+-            StructureSearch::NotFound | StructureSearch::Pending => None,
+-        }
+-    });
++    assert_locate_skips_a_refused_start(StructureKeys::Stronghold, nearest_stronghold);
++}
++
++#[test]
++fn locate_finds_the_strongholds_a_layer_brings_to_the_nether() {
++    let heath = || {
++        let place = HeathPlace::Climate;
++        let refused = None;
++        layered(Dimension::THE_NETHER, Heath { place, refused })
++    };
++    let found = nearest_stronghold(&heath()).expect("the heath takes strongholds as the plains do");
++    let chunk = found.chunk_position();
++    assert!(starts_in(
++        &heath(),
++        StructureKeys::Stronghold,
++        chunk.x,
++        chunk.y
++    ));
++}
++
++#[test]
++fn starts_do_not_depend_on_the_biome_looked_up_before() {
++    // Everything is worked out right after a lookup that gave `last`.
++    let after = |last: u8| {
++        let own = OwnStructures::new(ash(), |_, _, _| StructureStart::Engine);
++        let world_gen = layered(Dimension::THE_NETHER, Overlapping(own));
++        let WorldGenerator::Noise(generator) = &world_gen else {
++            unreachable!()
++        };
++        let tries = tries_of(generator, &StructureSet::NETHER_COMPLEXES, 128);
++        let biomes: Vec<u8> = tries
++            .iter()
++            .map(|(x, z)| biome_after(generator, last, x << 4, z << 4))
++            .collect();
++        let fortresses: Vec<bool> = tries
++            .iter()
++            .map(|&(x, z)| {
++                let mut chunk = ProtoChunk::new(x, z, &world_gen);
++                chunk.step_to_biomes(generator);
++                look_up_last(generator, last);
++                chunk.set_structure_starts(generator);
++                chunk.has_structure(StructureKeys::Fortress)
++            })
++            .collect();
++        let own: Vec<_> = own_tries()
++            .map(|(x, z)| {
++                look_up_last(generator, last);
++                locate_extra_structure(generator, OWN[0], x, z, 0)
++            })
++            .collect();
++        (biomes, fortresses, own)
++    };
++    let (biomes, fortresses, own) = after(ash());
++    let (other_biomes, other_fortresses, other_own) = after(Biome::WARPED_FOREST.id);
++    assert_ne!(biomes, other_biomes, "no try is where both biomes fit");
++    assert!(fortresses.contains(&true) && own.iter().any(Option::is_some));
++    assert_eq!(fortresses, other_fortresses);
++    assert_eq!(own, other_own);
+ }
+ 
+ #[test]
+@@ -658,7 +804,6 @@ fn a_layer_chooses_or_refuses_where_its_structure_starts() {
+         let world_gen = layered(Dimension::THE_NETHER, OwnStructures::new(ash(), start));
+         OWN.map(|id| extra_starts(&world_gen, id))
+     };
+-    let at_77 = |_: usize, x: i32, z: i32| StructureStart::At(BlockPos::new(x << 4, 77, z << 4));
+ 
+     let engine = starts(|_, _, _| StructureStart::Engine);
+     assert!(engine.iter().all(|found| !found.is_empty()));
+@@ -667,7 +812,7 @@ fn a_layer_chooses_or_refuses_where_its_structure_starts() {
+         "77 has to differ from what the heightmap gives"
+     );
+ 
+-    let at = starts(at_77);
++    let at = starts(start_at_77);
+     assert!(at.iter().flatten().all(|start| start.0.y == 77));
+     assert_eq!(at.each_ref().map(Vec::len), engine.each_ref().map(Vec::len));
+ 
+@@ -685,7 +830,7 @@ fn a_layer_chooses_or_refuses_where_its_structure_starts() {
+     assert!(first.is_empty());
+     assert_eq!(second.len(), engine[0].len() + engine[1].len());
+ 
+-    let elsewhere = OwnStructures::new(Biome::WARPED_FOREST.id, at_77);
++    let elsewhere = OwnStructures::new(Biome::WARPED_FOREST.id, start_at_77);
+     let elsewhere = layered(Dimension::THE_NETHER, elsewhere);
+     assert!(
+         OWN.iter().all(|id| extra_starts(&elsewhere, id).is_empty()),
+@@ -693,6 +838,44 @@ fn a_layer_chooses_or_refuses_where_its_structure_starts() {
+     );
+ }
+ 
++#[test]
++fn every_chunk_a_chosen_start_reaches_gets_the_same_pieces() {
++    let new_world = || {
++        let own = OwnStructures::new(ash(), start_at_77);
++        layered(Dimension::THE_NETHER, own)
++    };
++    let pieces = |world_gen: &WorldGenerator, (x, z)| -> Vec<(usize, Vec<BlockBox>)> {
++        let WorldGenerator::Noise(generator) = world_gen else {
++            unreachable!()
++        };
++        let shape = &generator.settings.shape;
++        extra_structures_in_chunk(generator, x, z, i32::from(shape.min_y), shape.height)
++            .iter()
++            .map(|found| {
++                let collector = found.collector.lock().expect("no panic while it was held");
++                let boxes = collector.pieces.iter().map(|piece| piece.bounding_box());
++                (found.index, boxes.collect())
++            })
++            .collect()
++    };
++
++    let world_gen = new_world();
++    let start = extra_starts(&world_gen, OWN[0])[0].chunk_position();
++    // Other starts are at least 5 chunks away and do not get this near.
++    let around = (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (start.x + dx, start.y + dz)));
++    let reached: Vec<_> = around
++        .filter(|&chunk| !pieces(&world_gen, chunk).is_empty())
++        .collect();
++    assert!(reached.len() > 1, "the start has to reach another chunk");
++    let (a, b) = (reached[0], reached[reached.len() - 1]);
++
++    let (one, other) = (new_world(), new_world());
++    let from_a = pieces(&one, a);
++    assert_eq!(from_a, pieces(&one, b));
++    assert_eq!(from_a, pieces(&other, b));
++    assert_eq!(from_a, pieces(&other, a));
++}
++
+ #[test]
+ fn layer_hook_replaces_biomes() {
+     let to = Biome::FOREST.id;
+diff --git a/crates/pumpkin-world/src/generation/structure/extra.rs b/crates/pumpkin-world/src/generation/structure/extra.rs
+index ebee5be69..cf8f1fdf6 100644
+--- a/crates/pumpkin-world/src/generation/structure/extra.rs
++++ b/crates/pumpkin-world/src/generation/structure/extra.rs
+@@ -197,6 +197,8 @@ pub fn generate_extra_jigsaw_position(
+     multi_noise_sampler: &mut MultiNoiseSampler,
+     at: Option<BlockPos>,
+ ) -> Option<StructurePosition> {
++    // Where two biomes of a climate table fit, the lookup keeps the one it gave last.
++    crate::biome::reset_last_biome_leaf();
+     let structure = &extra.jigsaw;
+     let start_pos = at.unwrap_or_else(|| {
+         let start_y =
+@@ -318,7 +320,15 @@ impl<'a> StartFinder<'a> {
+                 let index = entry.structure_index;
+                 let at = match self.layer.structure_start(index, chunk_x, chunk_z) {
+                     StructureStart::Refuse => return None,
+-                    StructureStart::At(pos) => Some(pos),
++                    StructureStart::At(pos) => {
++                        debug_assert_eq!(
++                            (pos.0.x >> 4, pos.0.z >> 4),
++                            (chunk_x, chunk_z),
++                            "{} has to start in the chunk that was asked about",
++                            structure.jigsaw.id
++                        );
++                        Some(pos)
++                    }
+                     StructureStart::Engine => None,
+                 };
+                 let height_sampler = self
+diff --git a/crates/pumpkin-world/src/generation/structure/mod.rs b/crates/pumpkin-world/src/generation/structure/mod.rs
+index 72e1f0b4a..fa502ab69 100644
+--- a/crates/pumpkin-world/src/generation/structure/mod.rs
++++ b/crates/pumpkin-world/src/generation/structure/mod.rs
+@@ -185,6 +185,8 @@ fn generate_structure_position_checked(
+     }
+ }
+ 
++/// The start of a vanilla structure in `chunk`, if it fits the biome the chunk has there. Does not
++/// ask the layer of the world: [`lazily_generate_structure`] does.
+ #[must_use]
+ pub fn try_generate_structure(
+     key: &StructureKeys,
+@@ -243,6 +245,10 @@ pub fn lazily_generate_structure(
+     multi_noise_sampler: &mut MultiNoiseSampler,
+     layer: Option<&dyn WorldgenLayer>,
+ ) -> Option<StructurePosition> {
++    if layer.is_some() {
++        // Where two biomes of a climate table fit, the lookup keeps the one it gave last.
++        crate::biome::reset_last_biome_leaf();
++    }
+     let biomes = get_tag_ids(
+         RegistryKey::WorldgenBiome,
+         structure

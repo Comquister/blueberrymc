@@ -1,0 +1,525 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:07:31 -0300
+Subject: [PATCH 034/142] perf(entity): plan islands by column when the world
+ is crowded
+
+With thousands of entities the exact planner spends its budget and gives up, and
+a single entity that can act anywhere keeps all of them on one thread. Crowded
+worlds are now split by the 32 block columns each entity reaches, which costs a
+few milliseconds, and the entities that reach everywhere tick afterwards.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../src/world/entities/entity_islands.rs      | 280 ++++++++++++++++--
+ crates/pumpkin-core/src/world/mod.rs          |  95 +++---
+ crates/pumpkin-core/src/world/tests/mod.rs    |   3 +-
+ 3 files changed, 321 insertions(+), 57 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/world/entities/entity_islands.rs b/crates/pumpkin-core/src/world/entities/entity_islands.rs
+index 6232014a4..d1971dbef 100644
+--- a/crates/pumpkin-core/src/world/entities/entity_islands.rs
++++ b/crates/pumpkin-core/src/world/entities/entity_islands.rs
+@@ -94,6 +94,16 @@ impl PlanningBudget {
+ }
+ 
+ const MIN_PARALLEL_ENTITIES: usize = 16;
++
++/// From this many entities or players the precise planner runs out of budget, so the tick is split
++/// by columns instead.
++pub const CROWDED_ENTITIES: usize = 1024;
++pub const CROWDED_PLAYERS: usize = 64;
++const COLUMN_SIZE: f64 = 32.0;
++/// An entity reaching more columns than this ticks alone rather than joining everything under it.
++const MAX_COLUMNS_PER_REACH: usize = 1024;
++/// Neighbours assumed to push an audited entity at once, vanilla's `maxEntityCramming`.
++const CROWD_PUSHERS: f64 = 24.0;
+ const SERIAL_PROBE_INTERVAL: u8 = 20;
+ const PARALLEL_SHARE_DIVISOR: usize = 4;
+ 
+@@ -165,6 +175,13 @@ pub struct PassiveBlockWrites {
+     pub notification_radius: f64,
+ }
+ 
++/// Islands of a crowded tick, and the entities that tick one by one after them.
++pub struct Columns {
++    pub islands: Islands,
++    /// Node indices in list order.
++    pub alone: Vec<usize>,
++}
++
+ /// What one entity can read or change next tick.
+ #[derive(Clone, Debug)]
+ pub struct TickReach {
+@@ -401,6 +418,124 @@ impl EntityReach {
+     }
+ }
+ 
++impl EntityReach {
++    /// Its reach without looking at its neighbours: a crowd's worth of pushes and a knockback.
++    #[must_use]
++    pub fn widest(self, config: &EntityIslandsConfig) -> TickReach {
++        match self {
++            Self::Conservative(reach) => reach,
++            Self::Audited(audited) => finish(
++                audited,
++                PUSH_SPEED * CROWD_PUSHERS + config.knockback_reach.max(PUSH_SLACK),
++            ),
++        }
++    }
++}
++
++/// The columns under `area`, unless it has no bounds or covers too many.
++fn columns(area: &BoundingBox) -> Option<[std::ops::RangeInclusive<i32>; 2]> {
++    let x = cells_of(area.min.x, area.max.x, COLUMN_SIZE)?;
++    let z = cells_of(area.min.z, area.max.z, COLUMN_SIZE)?;
++    (cell_count(&x)?.checked_mul(cell_count(&z)?)? <= MAX_COLUMNS_PER_REACH).then_some([x, z])
++}
++
++/// Which slot first claimed each column.
++#[derive(Default)]
++struct Claims {
++    columns: FxHashMap<(i32, i32), usize>,
++    /// Crowded entities cover the same ranges, which then join in one step.
++    ranges: FxHashMap<[i32; 4], usize>,
++}
++
++impl Claims {
++    fn claim(&mut self, sets: &mut DisjointSets, slot: usize, area: &BoundingBox) -> bool {
++        let Some([xs, zs]) = columns(area) else {
++            return false;
++        };
++        match self
++            .ranges
++            .entry([*xs.start(), *xs.end(), *zs.start(), *zs.end()])
++        {
++            std::collections::hash_map::Entry::Occupied(owner) => sets.union(slot, *owner.get()),
++            std::collections::hash_map::Entry::Vacant(range) => {
++                range.insert(slot);
++                for x in xs {
++                    for z in zs.clone() {
++                        let owner = *self.columns.entry((x, z)).or_insert(slot);
++                        sets.union(slot, owner);
++                    }
++                }
++            }
++        }
++        true
++    }
++}
++
++/// Like [`partition`], for crowds: entities whose reaches touch the same column share an island.
++///
++/// Coarser, and its work grows with the number of entities instead of with how they overlap, so
++/// it has no budget to exhaust. Returns `None` when a passive write covers too many columns.
++#[must_use]
++pub fn partition_by_columns(
++    nodes: &[(i32, TickReach)],
++    idle_entities: &[(i32, BoundingBox)],
++    players: &[(i32, BoundingBox)],
++    passive_writes: &[(i32, PassiveBlockWrites)],
++) -> Option<Columns> {
++    let bystanders = || idle_entities.iter().chain(players);
++    let mut sets = DisjointSets::new(nodes.len() + idle_entities.len() + players.len());
++    let mut slots: FxHashMap<i32, usize> = FxHashMap::default();
++    let ids = nodes
++        .iter()
++        .map(|(id, _)| *id)
++        .chain(bystanders().map(|(id, _)| *id));
++    for (slot, id) in ids.enumerate() {
++        slots.insert(id, slot);
++    }
++
++    let mut claims = Claims::default();
++    let mut alone = Vec::new();
++    for (slot, (_, reach)) in nodes.iter().enumerate() {
++        let mut extent = union(&reach.body, &reach.entities);
++        extent = union(&extent, &reach.players);
++        extent = union(&extent, &reach.block_reads);
++        if let Some(writes) = &reach.block_writes {
++            extent = union(&extent, writes);
++        }
++        if reach.global || !claims.claim(&mut sets, slot, &extent) {
++            alone.push(slot);
++            // Others reaching it still join each other through its body.
++            claims.claim(&mut sets, slot, &reach.body);
++            continue;
++        }
++        for link in &reach.links {
++            let other = *slots.entry(*link).or_insert_with(|| sets.push());
++            sets.union(slot, other);
++        }
++    }
++    for (offset, (_, body)) in bystanders().enumerate() {
++        claims.claim(&mut sets, nodes.len() + offset, body);
++    }
++    // Anyone who can hit the owner is already joined to its slot, even for an idle owner.
++    for (id, writes) in passive_writes {
++        let slot = *slots.get(id)?;
++        let body = nodes.get(slot).map_or_else(
++            || bystanders().nth(slot - nodes.len()).map(|(_, body)| *body),
++            |(_, reach)| Some(reach.body),
++        )?;
++        let extent = union(&writes.blocks, &body.expand_all(writes.notification_radius));
++        if !claims.claim(&mut sets, slot, &extent) {
++            return None;
++        }
++    }
++
++    let ticking = (0..nodes.len()).filter(|slot| alone.binary_search(slot).is_err());
++    Some(Columns {
++        islands: Islands::gather(&mut sets, slots, ticking),
++        alone,
++    })
++}
++
+ /// Vehicle, passengers, leash holder, owner, target and recent attackers.
+ #[must_use]
+ pub fn links_of(entity: &dyn EntityBase) -> Vec<i32> {
+@@ -870,30 +1005,43 @@ pub(crate) fn partition_with_passive_writes(
+         }
+     }
+ 
+-    let mut island_of_root: FxHashMap<usize, usize> = FxHashMap::default();
+-    let mut islands: Vec<Vec<usize>> = Vec::new();
+-    for slot in 0..nodes.len() {
+-        let root = sets.find(slot);
+-        let island = *island_of_root.entry(root).or_insert_with(|| {
+-            islands.push(Vec::new());
+-            islands.len() - 1
+-        });
+-        islands[island].push(slot);
+-    }
+-    #[cfg(debug_assertions)]
+-    let island_of = slots
+-        .into_iter()
+-        .filter_map(|(id, slot)| {
+-            island_of_root
+-                .get(&sets.find(slot))
+-                .map(|island| (id, *island))
+-        })
+-        .collect();
+-    Some(Islands {
+-        islands,
++    Some(Islands::gather(&mut sets, slots, 0..nodes.len()))
++}
++
++impl Islands {
++    /// Groups the `ticking` slots by set, in order. `slots` maps entity ids to slots.
++    fn gather(
++        sets: &mut DisjointSets,
++        slots: FxHashMap<i32, usize>,
++        ticking: impl Iterator<Item = usize>,
++    ) -> Self {
++        let mut island_of_root: FxHashMap<usize, usize> = FxHashMap::default();
++        let mut islands: Vec<Vec<usize>> = Vec::new();
++        for slot in ticking {
++            let root = sets.find(slot);
++            let island = *island_of_root.entry(root).or_insert_with(|| {
++                islands.push(Vec::new());
++                islands.len() - 1
++            });
++            islands[island].push(slot);
++        }
+         #[cfg(debug_assertions)]
+-        island_of: Arc::new(island_of),
+-    })
++        let island_of = slots
++            .into_iter()
++            .filter_map(|(id, slot)| {
++                island_of_root
++                    .get(&sets.find(slot))
++                    .map(|island| (id, *island))
++            })
++            .collect();
++        #[cfg(not(debug_assertions))]
++        drop(slots);
++        Self {
++            islands,
++            #[cfg(debug_assertions)]
++            island_of: Arc::new(island_of),
++        }
++    }
+ }
+ 
+ #[cfg(debug_assertions)]
+@@ -1744,6 +1892,92 @@ mod tests {
+         assert_eq!(islands(&nodes, &[], &[]), [vec![0, 1]]);
+     }
+ 
++    #[test]
++    fn columns_keep_far_apart_crowds_in_their_own_islands() {
++        // A hundred players far apart, each with eighty mobs that look 35 blocks around.
++        let nodes: Vec<_> = (0..8000)
++            .map(|id| node(id, f64::from(id / 80) * 1000.0 + f64::from(id % 80), 35.0))
++            .collect();
++        let players: Vec<_> = (0..100)
++            .map(|id| (10_000 + id, cube(f64::from(id) * 1000.0, 1.0)))
++            .collect();
++        let planned = partition_by_columns(&nodes, &[], &players, &[]).unwrap();
++        assert!(planned.alone.is_empty());
++        assert_eq!(planned.islands.islands.len(), 100);
++    }
++
++    #[test]
++    fn columns_join_everything_that_can_touch() {
++        use rand::{RngExt, SeedableRng, rngs::StdRng};
++
++        let mut random = StdRng::seed_from_u64(7);
++        let nodes: Vec<_> = (0..300)
++            .map(|id| {
++                let x = f64::from(random.random_range(-2000..2000));
++                node(id, x, f64::from(random.random_range(0..40)))
++            })
++            .collect();
++        let islands = partition_by_columns(&nodes, &[], &[], &[])
++            .unwrap()
++            .islands
++            .islands;
++        assert!(islands.len() > 1);
++        let island_of = |slot: usize| islands.iter().position(|island| island.contains(&slot));
++        for (a, (_, reach)) in nodes.iter().enumerate() {
++            for (b, (_, other)) in nodes.iter().enumerate() {
++                if overlaps(&reach.entities, &other.body) {
++                    assert_eq!(island_of(a), island_of(b), "{a} reaches {b}");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn columns_follow_links_and_bystanders_and_set_global_entities_apart() {
++        let mut nodes = [
++            node(10, 0.0, 1.0),
++            node(11, 500.0, 1.0),
++            node(12, 1000.0, 1.0),
++        ];
++        let split = |nodes: &[(i32, TickReach)]| partition_by_columns(nodes, &[], &[], &[]).unwrap();
++        assert_eq!(split(&nodes).islands.islands, [vec![0], vec![1], vec![2]]);
++        nodes[0].1.links.push(11);
++        assert_eq!(split(&nodes).islands.islands, [vec![0, 1], vec![2]]);
++        nodes[0].1.links.clear();
++        nodes[1].1.global = true;
++        let planned = split(&nodes);
++        assert_eq!(planned.alone, [1]);
++        assert_eq!(planned.islands.islands, [vec![0], vec![2]]);
++        nodes[1].1.global = false;
++        nodes[1].1.entities = nodes[1].1.body.expand(1.0e6, 0.0, 1.0e6);
++        assert_eq!(split(&nodes).alone, [1]);
++        // Two entities reaching one that does not tick can both change it.
++        let nodes = [node(10, 0.0, 40.0), node(11, 80.0, 40.0)];
++        assert_eq!(split(&nodes).islands.islands, [vec![0, 1]]);
++    }
++
++    #[test]
++    fn columns_join_passive_block_writes_to_what_they_reach() {
++        let nodes = [
++            node(10, 0.0, 1.0),
++            node(11, 500.0, 1.0),
++            node(12, 1000.0, 1.0),
++        ];
++        let idle = [(20, cube(0.0, 1.0))];
++        let writes = |radius| {
++            [(
++                20,
++                PassiveBlockWrites {
++                    blocks: cube(500.0, radius),
++                    notification_radius: 0.0,
++                },
++            )]
++        };
++        let planned = partition_by_columns(&nodes, &idle, &[], &writes(2.0)).unwrap();
++        assert_eq!(planned.islands.islands, [vec![0, 1], vec![2]]);
++        assert!(partition_by_columns(&nodes, &idle, &[], &writes(1.0e6)).is_none());
++    }
++
+     #[test]
+     fn a_global_entity_serializes_the_tick() {
+         let mut nodes = [node(10, 0.0, 0.0), node(11, 300.0, 0.0)];
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index e30670288..f80c10ffa 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -2969,7 +2969,7 @@ impl World {
+         // Discarding a mob can dismount riders and release a leash at a saved position.
+         // Entities that can affect each other tick in list order; separate islands run in
+         // parallel.
+-        let islands = if needs_ordered_entity_ticks {
++        let plan = if needs_ordered_entity_ticks {
+             None
+         } else {
+             self.plan_entity_islands(
+@@ -3002,7 +3002,7 @@ impl World {
+             despawns_in_peaceful(tickable[index].as_ref())
+                 && self.level_info.load().difficulty == Difficulty::Peaceful
+         };
+-        if let Some(islands) = islands {
++        if let Some((islands, alone)) = plan {
+             // A late switch to Peaceful can require removals with unbounded effects.
+             // Skip the mob's turn. Other entities can still find, damage, or kill it
+             // before the serial discard runs.
+@@ -3031,6 +3031,18 @@ impl World {
+                     deferred
+                 })
+                 .collect();
++            // Those that can act anywhere, with nothing else ticking.
++            for index in alone {
++                if tickable[index].get_entity().is_removed() {
++                    continue;
++                }
++                if should_discard(index) {
++                    deferred.push(index);
++                } else {
++                    set_turn_order(index);
++                    tick_entity(tickable[index].as_ref(), server);
++                }
++            }
+             deferred.sort_unstable();
+             for index in deferred {
+                 discard_peaceful_mob(index);
+@@ -3080,8 +3092,8 @@ impl World {
+                     tick_passengers(entity.as_ref(), ticking, server);
+                 }
+             }
+-            order::set_entity_order(None);
+         }
++        order::set_entity_order(None);
+         primed_tnt.par_iter().for_each(|entity| {
+             if entity.get_entity().is_removed() {
+                 return;
+@@ -3183,7 +3195,7 @@ impl World {
+         entities_to_tick: &[Arc<dyn EntityBase>],
+         tickable: &[&Arc<dyn EntityBase>],
+         players: &[Arc<Player>],
+-    ) -> Option<entity_islands::Islands> {
++    ) -> Option<(entity_islands::Islands, Vec<usize>)> {
+         let plan_islands = !entity_islands::plugins_observe_entity_ticks(plugins)
+             && !tickable.iter().any(|entity| {
+                 entity
+@@ -3196,7 +3208,7 @@ impl World {
+                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                 .should_plan(tickable.len());
+         if plan_islands {
+-            let islands = (|| {
++            let plan = (|| {
+                 let mut passive_writes = Vec::new();
+                 let observes_block_writes =
+                     entity_islands::plugins_observe_passive_block_writes(plugins);
+@@ -3214,24 +3226,8 @@ impl World {
+                     .par_iter()
+                     .map(|entity| entity_islands::EntityReach::of(entity.as_ref(), islands_config))
+                     .collect();
+-                let block_write_checks: Vec<_> = reports
+-                    .iter()
+-                    .zip(tickable)
+-                    .map(|(report, entity)| report.block_write_check(entity.as_ref()))
+-                    .collect();
+-                let mut reaches = entity_islands::resolve(reports, islands_config)?;
+-                entity_islands::prune_block_writes(
+-                    self,
+-                    &mut reaches,
+-                    &block_write_checks,
+-                    &passive_writes,
+-                )?;
+-                let nodes: Vec<_> = tickable
+-                    .iter()
+-                    .map(|entity| entity.get_entity().entity_id)
+-                    .zip(reaches)
+-                    .collect();
+-                let ticking: FxHashSet<i32> = nodes.iter().map(|(id, _)| *id).collect();
++                let ids = tickable.iter().map(|entity| entity.get_entity().entity_id);
++                let ticking: FxHashSet<i32> = ids.clone().collect();
+                 let idle_entities: Vec<_> = entities_to_tick
+                     .iter()
+                     .map(|entity| entity.get_entity())
+@@ -3243,26 +3239,59 @@ impl World {
+                     .iter()
+                     .map(|player| (player.get_entity().entity_id, pickup_body(player).0))
+                     .collect();
+-                let mut islands = entity_islands::partition_with_passive_writes(
+-                    &nodes,
+-                    &idle_entities,
+-                    &player_bodies,
+-                    &passive_writes,
+-                )?;
++                let (mut islands, alone) = if tickable.len() >= entity_islands::CROWDED_ENTITIES
++                    || player_bodies.len() >= entity_islands::CROWDED_PLAYERS
++                {
++                    let nodes: Vec<_> = ids
++                        .zip(
++                            reports
++                                .into_iter()
++                                .map(|report| report.widest(islands_config)),
++                        )
++                        .collect();
++                    let planned = entity_islands::partition_by_columns(
++                        &nodes,
++                        &idle_entities,
++                        &player_bodies,
++                        &passive_writes,
++                    )?;
++                    (planned.islands, planned.alone)
++                } else {
++                    let block_write_checks: Vec<_> = reports
++                        .iter()
++                        .zip(tickable)
++                        .map(|(report, entity)| report.block_write_check(entity.as_ref()))
++                        .collect();
++                    let mut reaches = entity_islands::resolve(reports, islands_config)?;
++                    entity_islands::prune_block_writes(
++                        self,
++                        &mut reaches,
++                        &block_write_checks,
++                        &passive_writes,
++                    )?;
++                    let nodes: Vec<_> = ids.zip(reaches).collect();
++                    let islands = entity_islands::partition_with_passive_writes(
++                        &nodes,
++                        &idle_entities,
++                        &player_bodies,
++                        &passive_writes,
++                    )?;
++                    (islands, Vec::new())
++                };
+                 // Start the largest islands first.
+                 islands
+                     .islands
+                     .sort_by_key(|island| std::cmp::Reverse(island.len()));
+-                Some(islands)
++                Some((islands, alone))
+             })();
+             let parallel = self
+                 .island_schedule
+                 .lock()
+                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+-                .record_plan(islands.as_ref().map_or(tickable.len(), |islands| {
+-                    islands.islands.first().map_or(0, Vec::len)
++                .record_plan(plan.as_ref().map_or(tickable.len(), |(islands, alone)| {
++                    islands.islands.first().map_or(0, Vec::len) + alone.len()
+                 }));
+-            islands.filter(|_| parallel)
++            plan.filter(|_| parallel)
+         } else {
+             None
+         }
+diff --git a/crates/pumpkin-core/src/world/tests/mod.rs b/crates/pumpkin-core/src/world/tests/mod.rs
+index 800374dad..383c804bb 100644
+--- a/crates/pumpkin-core/src/world/tests/mod.rs
++++ b/crates/pumpkin-core/src/world/tests/mod.rs
+@@ -692,7 +692,7 @@ async fn free_creaking_damage_listener_changes_the_island_plan()
+     let plan = world
+         .plan_entity_islands(&unrelated, &config, &entities, &tickable, &[])
+         .ok_or("separated free Creaking fixture must plan in parallel")?;
+-    assert!(plan.islands.len() > 1);
++    assert!(plan.0.islands.len() > 1);
+     let relevant = PluginManager::new(Vec::new());
+     relevant.register_blocking::<EntityDamageEvent, _>(
+         Arc::new(Listener),
+@@ -749,6 +749,7 @@ async fn idle_linked_creaking_connects_attackers_to_remote_heart_readers()
+             .plan_entity_islands(&plugins, &config, &entities, &tickable, &[])
+             .ok_or("fixture should have parallel islands")?;
+         Ok(plan
++            .0
+             .islands
+             .iter()
+             .any(|island| island.contains(&0) && island.contains(&1)))

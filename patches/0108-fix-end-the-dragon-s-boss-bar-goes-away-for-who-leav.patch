@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:51:04 -0300
+Subject: [PATCH 108/142] fix(end): the dragon's boss bar goes away for who
+ leaves the End
+
+The bar was only taken from players still in the world, so whoever left through the portal, a
+command or a death kept it on screen until they reconnected. The fight now remembers the players
+themselves, as the wither does.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../src/world/end/dragon_fight.rs             | 94 ++++++++++++++-----
+ 1 file changed, 73 insertions(+), 21 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/world/end/dragon_fight.rs b/crates/pumpkin-core/src/world/end/dragon_fight.rs
+index 50784ccbf..5b17cd5d7 100644
+--- a/crates/pumpkin-core/src/world/end/dragon_fight.rs
++++ b/crates/pumpkin-core/src/world/end/dragon_fight.rs
+@@ -21,7 +21,7 @@ use pumpkin_world::{
+     level::Level,
+     world_info::{WorldInfoError, data_files::read_saved_data},
+ };
+-use std::sync::{Arc, Mutex};
++use std::sync::{Arc, Mutex, Weak};
+ use tracing::{debug, info};
+ use uuid::Uuid;
+ 
+@@ -34,7 +34,7 @@ use pumpkin_world::world::BlockFlags;
+ 
+ use crate::entity::{
+     Entity, EntityBase, boss::ender_dragon::EnderDragonEntity,
+-    decoration::end_crystal::EndCrystalEntity,
++    decoration::end_crystal::EndCrystalEntity, player::Player,
+ };
+ use crate::world::{
+     World,
+@@ -104,7 +104,9 @@ pub struct DragonFight {
+     bar_title: TextComponent,
+     visible: bool,
+     spikes: [EndSpike; 10],
+-    bossbar_players: Vec<Uuid>,
++    /// Who has the bar on screen. Whoever leaves the world keeps it there until told otherwise, so
++    /// they stay on the list until the next scan.
++    bossbar_players: Vec<Weak<Player>>,
+ }
+ 
+ // A callback may save the server or destroy another crystal. Track nested changes
+@@ -362,14 +364,18 @@ impl DragonFight {
+                 }
+                 loading.send_change();
+             }
+-            for player in world.players.load().iter() {
+-                let before = was_visible && previous.contains(&player.gameprofile.id);
+-                let after = visible && current.contains(&player.gameprofile.id);
+-                if before && !after {
+-                    player.remove_bossbar(bar.uuid);
++            if was_visible {
++                for player in previous.iter().filter_map(Weak::upgrade) {
++                    if !visible || !is_listed(&current, &player) {
++                        player.remove_bossbar(bar.uuid);
++                    }
+                 }
+-                if !before && after {
+-                    player.send_bossbar(&bar);
++            }
++            if visible {
++                for player in current.iter().filter_map(Weak::upgrade) {
++                    if !was_visible || !is_listed(&previous, &player) {
++                        player.send_bossbar(&bar);
++                    }
+                 }
+             }
+             fight = fight_mutex
+@@ -776,12 +782,7 @@ impl DragonFight {
+         });
+         drop(fight);
+         if visible {
+-            for player in world
+-                .players
+-                .load()
+-                .iter()
+-                .filter(|p| players.contains(&p.gameprofile.id))
+-            {
++            for player in players.iter().filter_map(Weak::upgrade) {
+                 if changed {
+                     player.update_bossbar_health(&id, fraction);
+                 }
+@@ -994,7 +995,7 @@ impl DragonFight {
+             .players
+             .load()
+             .iter()
+-            .filter(|p| players.contains(&p.gameprofile.id))
++            .filter(|p| is_listed(&players, p))
+         {
+             player.trigger_advancement(AdvancementTrigger::SummonedEntity {
+                 entity_type: format!("minecraft:{}", EntityType::ENDER_DRAGON.resource_name),
+@@ -1520,7 +1521,7 @@ impl DragonFight {
+         let origin_x = self.origin.0.x as f64;
+         let origin_z = self.origin.0.z as f64;
+ 
+-        let current: Vec<Uuid> = players
++        self.bossbar_players = players
+             .iter()
+             .filter(|p| {
+                 let pos = p.living_entity.entity.pos.load();
+@@ -1530,10 +1531,8 @@ impl DragonFight {
+                 p.living_entity.is_alive()
+                     && dx * dx + dy * dy + dz * dz <= ARENA_RADIUS * ARENA_RADIUS
+             })
+-            .map(|p| p.gameprofile.id)
++            .map(Arc::downgrade)
+             .collect();
+-
+-        self.bossbar_players = current;
+     }
+ 
+     // ── Public queries ────────────────────────────────────────────────────────
+@@ -1559,11 +1558,64 @@ impl DragonFight {
+     }
+ }
+ 
++fn is_listed(players: &[Weak<Player>], player: &Arc<Player>) -> bool {
++    players
++        .iter()
++        .any(|listed| listed.as_ptr() == Arc::as_ptr(player))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+     use pumpkin_world::world_info::data_files::write_saved_data;
+ 
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn leaving_the_world_removes_the_dragon_bar() -> Result<(), Box<dyn std::error::Error>> {
++        use crate::entity::ai::test_support;
++        use pumpkin_data::packet::{CURRENT_MC_VERSION, clientbound::play::BOSS_EVENT};
++        use pumpkin_protocol::java::{client::play::CKeepAlive, packet_decoder::TCPNetworkDecoder};
++
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let (player, peer) = test_support::java_sound_recipient(&server, &world, "DragonViewer")?;
++        let client = player.client.java().ok_or("Missing Java client")?;
++        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer));
++        let fight = Mutex::new(DragonFight::new());
++        let bar = fight.lock().unwrap().bossbar_uuid;
++        let scan = || {
++            fight.lock().unwrap().ticks_since_last_player_scan = TIME_BETWEEN_PLAYER_SCANS;
++            DragonFight::tick(&fight, &world);
++        };
++
++        scan();
++        world
++            .remove_player(&player, false)
++            .await
++            .ok_or("Missing viewer")?;
++        scan();
++        scan();
++
++        assert!(client.try_send_packet(&CKeepAlive::new(1)));
++        let packets =
++            test_support::read_java_packets_through_marker(&mut decoder, CURRENT_MC_VERSION, 1)
++                .await?;
++        let actions: Vec<_> = packets
++            .iter()
++            .filter(|packet| packet.id == BOSS_EVENT.0)
++            .filter_map(|packet| {
++                let payload = packet.payload.as_ref();
++                payload
++                    .strip_prefix(bar.as_bytes().as_slice())?
++                    .first()
++                    .copied()
++            })
++            .collect();
++        assert_eq!(actions, [0, 1], "expected one Add followed by one Remove");
++        server.shutdown().await;
++        Ok(())
++    }
++
+     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+     async fn dragon_fight_veto_restores_portal_without_consuming_crystals()
+     -> Result<(), Box<dyn std::error::Error>> {

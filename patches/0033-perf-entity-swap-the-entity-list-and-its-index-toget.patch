@@ -1,0 +1,696 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 16:07:21 -0300
+Subject: [PATCH 033/142] perf(entity): swap the entity list and its index
+ together
+
+Queries brought a list loaded earlier, and two changes could reach the index
+out of order, so with a hundred players the index was rebuilt from thousands of
+entities over and over while every other thread waited for its lock. Queries
+now read the list under the index lock, and every change, including chunk
+unloads and the reordering of tick spawns, swaps and follows it in one step.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ crates/pumpkin-core/src/entity/mob/mod.rs     |   3 +-
+ .../src/world/entities/entity_index.rs        | 280 ++++++++++++------
+ .../pumpkin-core/src/world/game_event/mod.rs  |   2 +-
+ crates/pumpkin-core/src/world/mod.rs          | 116 +++-----
+ 4 files changed, 237 insertions(+), 164 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/entity/mob/mod.rs b/crates/pumpkin-core/src/entity/mob/mod.rs
+index 3279a4b4b..0c200fd8a 100644
+--- a/crates/pumpkin-core/src/entity/mob/mod.rs
++++ b/crates/pumpkin-core/src/entity/mob/mod.rs
+@@ -1781,7 +1781,8 @@ pub(crate) fn game_event_listener_links(
+     links.extend(
+         world
+             .entity_index
+-            .listeners(world.entities.load_full(), area)
++            .listeners(&world.entities, area)
++            .into_iter()
+             .map(|other| other.get_entity().entity_id),
+     );
+ }
+diff --git a/crates/pumpkin-core/src/world/entities/entity_index.rs b/crates/pumpkin-core/src/world/entities/entity_index.rs
+index 732e53ab8..e7bb33eaa 100644
+--- a/crates/pumpkin-core/src/world/entities/entity_index.rs
++++ b/crates/pumpkin-core/src/world/entities/entity_index.rs
+@@ -1,5 +1,6 @@
+ use std::sync::{Arc, Mutex, RwLock, Weak};
+ 
++use arc_swap::ArcSwap;
+ use pumpkin_data::entity::EntityType;
+ use pumpkin_util::math::boundingbox::BoundingBox;
+ use rustc_hash::{FxHashMap, FxHashSet};
+@@ -120,6 +121,32 @@ impl Index {
+         self.registry = Arc::downgrade(registry);
+     }
+ 
++    /// Follows the registry from `previous` to `next`, which is `previous` without the entities at
++    /// the ascending `removed` slots and with `pushed` entities appended.
++    fn follow(
++        &mut self,
++        previous: &Arc<Registry>,
++        next: &Arc<Registry>,
++        removed: &[usize],
++        pushed: usize,
++    ) {
++        if !self.matches(previous) || previous.len() - removed.len() + pushed != next.len() {
++            return;
++        }
++        // Removing a slot shifts all later ones, so a UUID shared with a kept entity would lose it.
++        if self.duplicate_uuids && !removed.is_empty() {
++            self.rebuild(next);
++            return;
++        }
++        for &slot in removed.iter().rev() {
++            self.remove(slot, previous[slot].as_ref());
++        }
++        for entity in &next[next.len() - pushed..] {
++            self.push(entity);
++        }
++        self.registry = Arc::downgrade(next);
++    }
++
+     fn slot(&self, key: u32) -> Option<usize> {
+         self.order.binary_search(&key).ok()
+     }
+@@ -284,7 +311,7 @@ impl Index {
+         let probes = range.count().min(self.cells.len() as u64);
+         let mut of_type = 0u64;
+         for (entity_type, members) in self.types.values() {
+-            if matches(*entity_type) {
++            if matches(entity_type) {
+                 of_type += members.len() as u64;
+             }
+         }
+@@ -292,7 +319,7 @@ impl Index {
+             let mut keys: Vec<u32> = self
+                 .types
+                 .values()
+-                .filter(|(entity_type, _)| matches(*entity_type))
++                .filter(|(entity_type, _)| matches(entity_type))
+                 .flat_map(|(_, members)| members.iter().copied())
+                 .filter(|&key| self.intersects(key, area))
+                 .collect();
+@@ -444,6 +471,8 @@ pub struct EntityIndex {
+     inner: RwLock<Index>,
+     players: RwLock<PlayerIndex>,
+     pending_uuids: Mutex<FxHashSet<Uuid>>,
++    /// One list change at a time, so the list is copied once per change.
++    writers: Mutex<()>,
+ }
+ 
+ impl EntityIndex {
+@@ -467,23 +496,34 @@ impl EntityIndex {
+             uuid,
+         })
+     }
+-    fn with_index<T>(&self, registry: &Arc<Registry>, query: impl FnOnce(&Index) -> T) -> T {
+-        let index = self
+-            .inner
+-            .read()
+-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+-        if index.matches(registry) {
+-            return query(&index);
++
++    /// Answers `query` from an index of the list as it is now. The list is read under the index
++    /// lock and [`Self::edit`] swaps it under the write lock, so the two agree and no query can
++    /// drag the index back to a list that has since been replaced.
++    fn with_index<T>(
++        &self,
++        entities: &ArcSwap<Registry>,
++        query: impl FnOnce(&Index, &Arc<Registry>) -> T,
++    ) -> T {
++        {
++            let index = self
++                .inner
++                .read()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            let registry = entities.load();
++            if index.matches(&registry) {
++                return query(&index, &registry);
++            }
+         }
+-        drop(index);
+         let mut index = self
+             .inner
+             .write()
+             .unwrap_or_else(std::sync::PoisonError::into_inner);
+-        if !index.matches(registry) {
+-            index.rebuild(registry);
++        let registry = entities.load();
++        if !index.matches(&registry) {
++            index.rebuild(&registry);
+         }
+-        query(&index)
++        query(&index, &registry)
+     }
+ 
+     fn with_players<T>(
+@@ -509,82 +549,107 @@ impl EntityIndex {
+         query(&index)
+     }
+ 
+-    /// Follows the registry from `previous` to `next`, which is `previous` without the entities at
+-    /// the ascending `removed` slots and with `pushed` entities appended, so the next query needn't
+-    /// rebuild the whole index.
+-    pub fn changed(
++    /// Replaces the entity list by itself without the entities at the ascending slots `change`
++    /// returns and with the entities it returns appended, and moves the index along so the next
++    /// query needn't rebuild it. Every change to the list goes through here; `change` runs again
++    /// if the list was replaced some other way meanwhile.
++    pub fn edit(
+         &self,
+-        previous: &Arc<Registry>,
+-        next: &Arc<Registry>,
+-        removed: &[usize],
+-        pushed: usize,
++        entities: &ArcSwap<Registry>,
++        mut change: impl FnMut(&Arc<Registry>) -> (Vec<usize>, Vec<Arc<dyn EntityBase>>),
+     ) {
+-        let mut index = self
+-            .inner
+-            .write()
++        let _writer = self
++            .writers
++            .lock()
+             .unwrap_or_else(std::sync::PoisonError::into_inner);
+-        if !index.matches(previous) || previous.len() - removed.len() + pushed != next.len() {
+-            return;
+-        }
+-        // Removing a slot shifts all later ones, so a UUID shared with a kept entity would lose it.
+-        if index.duplicate_uuids && !removed.is_empty() {
+-            index.rebuild(next);
+-            return;
+-        }
+-        for &slot in removed.iter().rev() {
+-            index.remove(slot, previous[slot].as_ref());
+-        }
+-        for entity in &next[next.len() - pushed..] {
+-            index.push(entity);
++        loop {
++            let current = entities.load_full();
++            let (removed, pushed) = change(&current);
++            if removed.is_empty() && pushed.is_empty() {
++                return;
++            }
++            let pushed_count = pushed.len();
++            let mut next = Vec::with_capacity(current.len() - removed.len() + pushed_count);
++            let mut skip = removed.iter().peekable();
++            for (slot, entity) in current.iter().enumerate() {
++                if skip.peek() == Some(&&slot) {
++                    skip.next();
++                } else {
++                    next.push(entity.clone());
++                }
++            }
++            next.extend(pushed);
++            let next = Arc::new(next);
++            // Taken after the copy, so queries only wait for the swap.
++            let mut index = self
++                .inner
++                .write()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            let previous = entities.compare_and_swap(&current, next.clone());
++            if Arc::ptr_eq(&previous, &current) {
++                index.follow(&current, &next, &removed, pushed_count);
++                return;
++            }
+         }
+-        index.registry = Arc::downgrade(next);
+     }
+ 
+-    /// Slots of every entity with `uuid`, ascending.
+-    pub fn slots_of_uuid(&self, registry: &Arc<Registry>, uuid: Uuid) -> Vec<usize> {
+-        let found = self.with_index(registry, |index| {
+-            (!index.duplicate_uuids).then(|| index.slot_of_uuid(uuid))
+-        });
+-        found.map_or_else(
+-            || {
+-                registry
++    /// Slots in `registry` of every entity with one of `uuids`, ascending.
++    pub fn slots_of_uuids(&self, registry: &Arc<Registry>, uuids: &[Uuid]) -> Vec<usize> {
++        if uuids.is_empty() {
++            return Vec::new();
++        }
++        {
++            let index = self
++                .inner
++                .read()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            if index.matches(registry) && !index.duplicate_uuids {
++                let mut slots: Vec<usize> = uuids
+                     .iter()
+-                    .enumerate()
+-                    .filter(|(_, entity)| entity.get_entity().entity_uuid == uuid)
+-                    .map(|(slot, _)| slot)
+-                    .collect()
+-            },
+-            |slot| slot.into_iter().collect(),
+-        )
++                    .filter_map(|uuid| index.slot_of_uuid(*uuid))
++                    .collect();
++                slots.sort_unstable();
++                slots.dedup();
++                return slots;
++            }
++        }
++        let wanted: FxHashSet<Uuid> = uuids.iter().copied().collect();
++        registry
++            .iter()
++            .enumerate()
++            .filter(|(_, entity)| wanted.contains(&entity.get_entity().entity_uuid))
++            .map(|(slot, _)| slot)
++            .collect()
+     }
+ 
+     pub fn query(
+         &self,
+-        registry: Arc<Registry>,
++        entities: &ArcSwap<Registry>,
+         area: BoundingBox,
+     ) -> impl Iterator<Item = Arc<dyn EntityBase>> + use<> {
+-        let (slots, parts) = self.with_index(&registry, |index| {
+-            let slots = index.query(&area, |_| true);
++        let (entities, parts) = self.with_index(entities, |index, registry| {
++            let entities: Vec<_> = index
++                .query(&area, |_| true)
++                .into_iter()
++                .map(|slot| registry[slot].clone())
++                .collect();
+             let parts: Vec<_> = index
+                 .parts
+                 .iter()
+                 .filter_map(|(_, part)| part.upgrade())
+                 .filter(|part| part.get_entity().bounding_box.load().intersects(&area))
+                 .collect();
+-            (slots, parts)
++            (entities, parts)
+         });
+-        slots
+-            .into_iter()
+-            .map(move |slot| registry[slot].clone())
+-            .chain(parts)
++        entities.into_iter().chain(parts)
+     }
+ 
+     pub(in crate::world) fn part_by_id(
+         &self,
+-        registry: &Arc<Registry>,
++        entities: &ArcSwap<Registry>,
+         id: i32,
+     ) -> Option<Arc<dyn EntityBase>> {
+-        self.with_index(registry, |index| {
++        self.with_index(entities, |index, _| {
+             index
+                 .parts
+                 .iter()
+@@ -596,11 +661,13 @@ impl EntityIndex {
+     /// Like [`Self::query`], limited to entity types that pass `matches`.
+     pub fn query_types<F: Fn(&'static EntityType) -> bool>(
+         &self,
+-        registry: Arc<Registry>,
++        entities: &ArcSwap<Registry>,
+         area: BoundingBox,
+         matches: F,
+     ) -> impl Iterator<Item = Arc<dyn EntityBase>> + use<F> {
+-        let slots = self.with_index(&registry, |index| index.query(&area, matches));
++        let (slots, registry) = self.with_index(entities, |index, registry| {
++            (index.query(&area, matches), registry.clone())
++        });
+         slots.into_iter().map(move |slot| registry[slot].clone())
+     }
+ 
+@@ -618,47 +685,46 @@ impl EntityIndex {
+     }
+ 
+     /// Every mob, in list order. Block changes only concern mobs, so they skip the other entities.
+-    pub fn mobs(&self, registry: &Arc<Registry>) -> Vec<Arc<dyn EntityBase>> {
+-        let slots: Vec<usize> = self.with_index(registry, |index| {
++    pub fn mobs(&self, entities: &ArcSwap<Registry>) -> Vec<Arc<dyn EntityBase>> {
++        self.with_index(entities, |index, registry| {
+             index
+                 .mobs
+                 .iter()
+                 .filter_map(|&key| index.slot(key))
++                .map(|slot| registry[slot].clone())
+                 .collect()
+-        });
+-        slots
+-            .into_iter()
+-            .map(|slot| registry[slot].clone())
+-            .collect()
++        })
+     }
+ 
+     /// Mobs with game event listeners whose body overlaps `area`, in list order.
+     pub fn listeners(
+         &self,
+-        registry: Arc<Registry>,
++        entities: &ArcSwap<Registry>,
+         area: BoundingBox,
+-    ) -> impl Iterator<Item = Arc<dyn EntityBase>> + use<> {
+-        let slots: Vec<usize> = self.with_index(&registry, |index| {
++    ) -> Vec<Arc<dyn EntityBase>> {
++        self.with_index(entities, |index, registry| {
+             index
+                 .listeners
+                 .iter()
+                 .copied()
+                 .filter(|&key| index.intersects(key, &area))
+                 .filter_map(|key| index.slot(key))
++                .map(|slot| registry[slot].clone())
+                 .collect()
+-        });
+-        slots.into_iter().map(move |slot| registry[slot].clone())
++        })
+     }
+ 
+-    pub fn by_id(&self, registry: &Arc<Registry>, id: i32) -> Option<Arc<dyn EntityBase>> {
+-        let slot = self.with_index(registry, |index| index.slot_of_id(id))?;
+-        Some(registry[slot].clone())
++    pub fn by_id(&self, entities: &ArcSwap<Registry>, id: i32) -> Option<Arc<dyn EntityBase>> {
++        self.with_index(entities, |index, registry| {
++            index.slot_of_id(id).map(|slot| registry[slot].clone())
++        })
+     }
+ 
+     /// The first entity with `uuid` in registry order, without a scan.
+-    pub fn by_uuid(&self, registry: &Arc<Registry>, uuid: Uuid) -> Option<Arc<dyn EntityBase>> {
+-        let slot = self.with_index(registry, |index| index.slot_of_uuid(uuid))?;
+-        Some(registry[slot].clone())
++    pub fn by_uuid(&self, entities: &ArcSwap<Registry>, uuid: Uuid) -> Option<Arc<dyn EntityBase>> {
++        self.with_index(entities, |index, registry| {
++            index.slot_of_uuid(uuid).map(|slot| registry[slot].clone())
++        })
+     }
+ 
+     pub fn player_by_id(&self, registry: &Arc<PlayerRegistry>, id: i32) -> Option<Arc<Player>> {
+@@ -952,6 +1018,52 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[tokio::test]
++    async fn index_follows_changes_made_from_several_threads_at_once()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let world = world(&folder);
++        let area = BoundingBox::new(Vector3::new(-1.0, 63.0, -1.0), Vector3::new(1.0, 66.0, 1.0));
++        // Built once, so the changes below are followed instead of waiting for a first query.
++        world.entities.store(Arc::new(Vec::new()));
++        assert!(ids(&world, &area).is_empty());
++        let start = std::sync::Barrier::new(8);
++        std::thread::scope(|scope| {
++            for _ in 0..8 {
++                scope.spawn(|| {
++                    let bodies: Vec<Arc<dyn EntityBase>> = (0..400)
++                        .map(|_| -> Arc<dyn EntityBase> {
++                            InteractionEntity::new(Entity::new(
++                                world.clone(),
++                                Vector3::new(0.0, 64.0, 0.0),
++                                &EntityType::INTERACTION,
++                            ))
++                        })
++                        .collect();
++                    start.wait();
++                    // Only additions: a removal looks its entity up, which would repair the
++                    // index and hide that it fell behind.
++                    for body in &bodies {
++                        world.apply_entity_changes(&[], std::slice::from_ref(body));
++                    }
++                });
++            }
++        });
++        let list = world.entities.load_full();
++        assert_eq!(list.len(), 3200);
++        // A list the index didn't follow costs a whole rebuild at the next query.
++        assert!(
++            world
++                .entity_index
++                .inner
++                .read()
++                .is_ok_and(|index| index.matches(&list))
++        );
++        assert_eq!(ids(&world, &area).len(), 3200);
++        world.level.shutdown().await;
++        Ok(())
++    }
++
+     #[tokio::test]
+     async fn mob_index_follows_pushes_and_removals() -> Result<(), Box<dyn std::error::Error>> {
+         use crate::entity::tnt::TNTEntity;
+@@ -970,7 +1082,7 @@ mod tests {
+         let mob_ids = |world: &super::super::World| -> Vec<i32> {
+             world
+                 .entity_index
+-                .mobs(&world.entities.load_full())
++                .mobs(&world.entities)
+                 .iter()
+                 .map(|entity| entity.get_entity().entity_id)
+                 .collect()
+diff --git a/crates/pumpkin-core/src/world/game_event/mod.rs b/crates/pumpkin-core/src/world/game_event/mod.rs
+index 2a679f398..1bc208da4 100644
+--- a/crates/pumpkin-core/src/world/game_event/mod.rs
++++ b/crates/pumpkin-core/src/world/game_event/mod.rs
+@@ -177,7 +177,7 @@ impl World {
+                 }
+             }
+         }
+-        for entity in self.entity_index.listeners(self.entities.load_full(), area) {
++        for entity in self.entity_index.listeners(&self.entities, area) {
+             let Some(mob) = entity.get_mob() else {
+                 continue;
+             };
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 5354f55bd..e30670288 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -407,8 +407,6 @@ pub struct World {
+     pub entities: ArcSwap<Vec<Arc<dyn EntityBase>>>,
+     pub(crate) entity_index: Arc<EntityIndex>,
+     island_schedule: std::sync::Mutex<entity_islands::Schedule>,
+-    /// Taken while chunk unloads take entities out of `entities`.
+-    entity_unload: std::sync::Mutex<()>,
+     pub(crate) random: std::sync::Mutex<LegacyRand>,
+     /// The server's scoreboard. Every world shares it, as vanilla's `ServerLevel.getScoreboard`
+     /// returns the server's.
+@@ -658,7 +656,6 @@ impl World {
+             entities: ArcSwap::new(Arc::new(Vec::new())),
+             entity_index: Arc::default(),
+             island_schedule: std::sync::Mutex::default(),
+-            entity_unload: std::sync::Mutex::default(),
+             random: std::sync::Mutex::new(LegacyRand::from_seed(get_seed())),
+             scoreboard,
+             worldborder: std::sync::Mutex::new(Worldborder::new(
+@@ -3296,7 +3293,7 @@ impl World {
+             .navigation_change_sequence
+             .fetch_add(1, Ordering::AcqRel)
+             + 1;
+-        for entity in self.entity_index.mobs(&self.entities.load_full()) {
++        for entity in self.entity_index.mobs(&self.entities) {
+             if let Some(mob) = entity.get_mob() {
+                 mob.get_mob_entity()
+                     .on_navigation_block_changed(*position, self.uuid, sequence);
+@@ -4582,7 +4579,7 @@ impl World {
+         let subject_id = subject.get_entity().entity_id;
+         for other in self
+             .entity_index
+-            .query(self.entities.load_full(), support_box)
++            .query(&self.entities, support_box)
+         {
+             if other.get_entity().entity_id != subject_id && other.is_collidable(Some(subject)) {
+                 let other_bb = other.get_entity().bounding_box.load();
+@@ -6409,12 +6406,12 @@ impl World {
+ 
+     pub(crate) fn get_entity_or_part(&self, id: i32) -> Option<Arc<dyn EntityBase>> {
+         self.get_entity_by_id(id)
+-            .or_else(|| self.entity_index.part_by_id(&self.entities.load_full(), id))
++            .or_else(|| self.entity_index.part_by_id(&self.entities, id))
+     }
+ 
+     /// Gets an entity by an entity id
+     pub fn get_entity_by_id(&self, id: i32) -> Option<Arc<dyn EntityBase>> {
+-        if let Some(entity) = self.entity_index.by_id(&self.entities.load_full(), id) {
++        if let Some(entity) = self.entity_index.by_id(&self.entities, id) {
+             entity_islands::check_reached(id);
+             return Some(entity);
+         }
+@@ -6441,7 +6438,7 @@ impl World {
+     // Gets all entities at a Box
+     pub fn get_all_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<dyn EntityBase>> {
+         self.entity_index
+-            .query(self.entities.load_full(), *aabb)
++            .query(&self.entities, *aabb)
+             .chain(
+                 self.entity_index
+                     .query_players(self.players.load_full(), *aabb)
+@@ -6454,7 +6451,7 @@ impl World {
+     // Gets all non Player entities at a Box
+     pub fn get_entities_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<dyn EntityBase>> {
+         self.entity_index
+-            .query(self.entities.load_full(), *aabb)
++            .query(&self.entities, *aabb)
+             .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
+             .collect()
+     }
+@@ -6466,7 +6463,7 @@ impl World {
+         matches: impl Fn(&'static EntityType) -> bool,
+     ) -> Vec<Arc<dyn EntityBase>> {
+         self.entity_index
+-            .query_types(self.entities.load_full(), *aabb, matches)
++            .query_types(&self.entities, *aabb, matches)
+             .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
+             .collect()
+     }
+@@ -6511,7 +6508,7 @@ impl World {
+     /// An `Option<Arc<dyn EntityBase>>` containing the player if found, or `None` if not.
+     pub fn get_entity_by_uuid(&self, id: uuid::Uuid) -> Option<Arc<dyn EntityBase>> {
+         self.entity_index
+-            .by_uuid(&self.entities.load_full(), id)
++            .by_uuid(&self.entities, id)
+             .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
+             .or_else(|| {
+                 self.get_player_by_uuid(id)
+@@ -6686,10 +6683,7 @@ impl World {
+                 }
+             }
+         }
+-        for entity in self
+-            .entity_index
+-            .query(self.entities.load_full(), bounding_box)
+-        {
++        for entity in self.entity_index.query(&self.entities, bounding_box) {
+             if predicate(entity.as_ref()) {
+                 entity_islands::check_reached(entity.get_entity().entity_id);
+                 list.push(entity);
+@@ -7249,33 +7243,12 @@ impl World {
+         if removed.is_empty() && pushed.is_empty() {
+             return;
+         }
+-        let mut current = self.entities.load_full();
+-        loop {
+-            let mut slots: Vec<usize> = removed
+-                .iter()
+-                .flat_map(|uuid| self.entity_index.slots_of_uuid(&current, *uuid))
+-                .collect();
+-            slots.sort_unstable();
+-            slots.dedup();
+-            let mut next = Vec::with_capacity(current.len() - slots.len() + pushed.len());
+-            let mut skip = slots.iter().peekable();
+-            for (slot, entity) in current.iter().enumerate() {
+-                if skip.peek() == Some(&&slot) {
+-                    skip.next();
+-                } else {
+-                    next.push(entity.clone());
+-                }
+-            }
+-            next.extend(pushed.iter().cloned());
+-            let next = Arc::new(next);
+-            let previous = self.entities.compare_and_swap(&current, next.clone());
+-            if Arc::ptr_eq(&previous, &current) {
+-                self.entity_index
+-                    .changed(&current, &next, &slots, pushed.len());
+-                return;
+-            }
+-            current = arc_swap::Guard::into_inner(previous);
+-        }
++        self.entity_index.edit(&self.entities, |current| {
++            (
++                self.entity_index.slots_of_uuids(current, removed),
++                pushed.to_vec(),
++            )
++        });
+     }
+ 
+     /// Queues the explosion of a primed TNT that reached its fuse. It runs in
+@@ -7359,14 +7332,15 @@ impl World {
+             .enumerate()
+             .map(|(rank, (_, entity_id))| (*entity_id, rank))
+             .collect();
+-        self.entities.rcu(|current_entities| {
+-            let (mut spawned, mut kept): (Vec<_>, Vec<_>) = current_entities
++        self.entity_index.edit(&self.entities, |current| {
++            let (slots, mut spawned): (Vec<_>, Vec<_>) = current
+                 .iter()
+-                .cloned()
+-                .partition(|entity| rank.contains_key(&entity.get_entity().entity_id));
++                .enumerate()
++                .filter(|(_, entity)| rank.contains_key(&entity.get_entity().entity_id))
++                .map(|(slot, entity)| (slot, entity.clone()))
++                .unzip();
+             spawned.sort_by_key(|entity| rank[&entity.get_entity().entity_id]);
+-            kept.append(&mut spawned);
+-            kept
++            (slots, spawned)
+         });
+     }
+ 
+@@ -7486,7 +7460,7 @@ impl World {
+             self.entity_index
+                 .try_claim_entity_uuid(base_entity.entity_uuid, || {
+                     self.entity_index
+-                        .by_uuid(&self.entities.load_full(), base_entity.entity_uuid)
++                        .by_uuid(&self.entities, base_entity.entity_uuid)
+                         .is_some()
+                         || self
+                             .players
+@@ -7617,34 +7591,20 @@ impl World {
+         }
+         let mut entities_to_remove = Vec::new();
+ 
+-        {
+-            // Unloads run on many tasks at once. One at a time, or each lost race copies the
+-            // whole list again.
+-            let _unload = self
+-                .entity_unload
+-                .lock()
+-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+-            let any_leaving = self
+-                .entities
+-                .load()
+-                .iter()
+-                .any(|entity| chunks_set.contains(&saved_chunk_pos(entity.as_ref())));
+-            if any_leaving {
+-                self.entities.rcu(|current_entities| {
+-                    entities_to_remove.clear();
+-                    let mut new_entities = (**current_entities).clone();
+-                    new_entities.retain(|entity| {
+-                        let pos = saved_chunk_pos(entity.as_ref());
+-                        if chunks_set.contains(&pos) {
+-                            entities_to_remove.push(entity.clone());
+-                            false
+-                        } else {
+-                            true
+-                        }
+-                    });
+-                    new_entities
+-                });
+-            }
++        let leaving =
++            |entity: &Arc<dyn EntityBase>| chunks_set.contains(&saved_chunk_pos(entity.as_ref()));
++        // Most unloads take no entity with them, and need not wait for the list.
++        if self.entities.load().iter().any(leaving) {
++            self.entity_index.edit(&self.entities, |current| {
++                let (slots, found): (Vec<_>, Vec<_>) = current
++                    .iter()
++                    .enumerate()
++                    .filter(|(_, entity)| leaving(entity))
++                    .map(|(slot, entity)| (slot, entity.clone()))
++                    .unzip();
++                entities_to_remove = found;
++                (slots, Vec::new())
++            });
+         }
+ 
+         self.save_entities_by_chunk(&entities_to_remove, chunks_set.iter().copied(), true)
+@@ -10309,7 +10269,7 @@ impl World {
+ 
+         let mut hits = Vec::new();
+ 
+-        for entity in self.entity_index.query(self.entities.load_full(), ray_box) {
++        for entity in self.entity_index.query(&self.entities, ray_box) {
+             let bb = entity.get_entity().bounding_box.load();
+             if let Some((t, _, hit_pos)) =
+                 Self::intersects_aabb_with_hit(start, end, bb.min, bb.max)

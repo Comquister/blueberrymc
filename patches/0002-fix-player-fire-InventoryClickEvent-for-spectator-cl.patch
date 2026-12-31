@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 22:19:54 -0300
+Subject: [PATCH 002/142] fix(player): fire InventoryClickEvent for spectator
+ clicks without applying them
+
+---
+ crates/pumpkin-core/src/entity/player.rs | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index 2a3d76b2a..48f412025 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -8641,6 +8641,24 @@ impl Player {
+         }
+ 
+         if self.gamemode.load() == GameMode::Spectator {
++            // Vanilla ignores spectator clicks. Still tell plugins so their menus can navigate,
++            // but the click itself is never applied, whatever a handler decides.
++            let mut event = InventoryClickEvent::new(
++                self,
++                window_type,
++                click_type,
++                slot,
++                raw_slot,
++                clicked_item,
++                cursor_item,
++                i32::from(hotbar_button),
++            );
++            {
++                use crate::plugin::Cancellable;
++                event.set_cancelled(true);
++            }
++            let _ = server.plugin_manager.fire_blocking(server, event);
++
+             let screen_handler_arc = self
+                 .current_screen_handler
+                 .lock()

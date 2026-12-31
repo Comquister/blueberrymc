@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:52:55 +0000
+Subject: [PATCH 137/142] feat(hooks): a plugin puts its data into a chunk as
+ it is saved, and can have chunks written now
+
+A CHUNK_SAVING hook told before a chunk is written or unloaded, and
+Level::write_chunks_through, which saves chunks and has them in their region
+files before returning. For data that must be saved with its blocks and in
+order with other stores (industry's machines).
+---
+ crates/pumpkin-core/src/hooks.rs              |  8 +++-
+ crates/pumpkin-core/src/world/mod.rs          |  1 +
+ .../src/chunk/io/file_manager.rs              | 37 +++++++++++++++++++
+ crates/pumpkin-world/src/chunk/io/mod.rs      |  8 ++++
+ crates/pumpkin-world/src/level.rs             | 10 +++++
+ 5 files changed, 63 insertions(+), 1 deletion(-)
+
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index 634351e90..f66f02c25 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -61,6 +61,11 @@ pub type DeathWords = dyn Fn(&TextComponent) -> Option<ReaderWords> + Send + Syn
+ /// A message as one player reads it.
+ pub type ReaderWords = Box<dyn Fn(&Player) -> TextComponent>;
+ 
++/// Told just before a chunk is written to disk or unloaded (`unloading`), on whatever thread is
++/// doing it: whoever keeps data about the chunk in memory puts it into the chunk here, so both
++/// are saved together. It must be quick and must not wait for a chunk.
++pub type ChunkSaving = dyn Fn(&World, &ChunkData, bool) + Send + Sync;
++
+ /// What a use of an item was aimed at.
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ pub enum ClickedOn {
+@@ -161,7 +166,7 @@ impl<T: ?Sized> Slot<T> {
+ 
+     /// Calls `ask` with the hook, `None` while none is installed. Unlike [`Self::get`] it writes to
+     /// nothing the other threads asking the same hook share.
+-    fn with<R>(&self, ask: impl FnOnce(&T) -> R) -> Option<R> {
++    pub(crate) fn with<R>(&self, ask: impl FnOnce(&T) -> R) -> Option<R> {
+         if !self.is_set() {
+             return None;
+         }
+@@ -271,6 +276,7 @@ pub static BLOCK_CHANGED: Slot<BlockChanged> = Slot::new();
+ pub static GROUND: Slot<GroundClaim> = Slot::new();
+ pub static ADVANCEMENTS_EVERYTHING: Slot<AdvancementsEverything> = Slot::new();
+ pub static SAVED_ENTITY: Slot<SavedEntity> = Slot::new();
++pub static CHUNK_SAVING: Slot<ChunkSaving> = Slot::new();
+ pub static REDSTONE: Slot<RedstoneGate> = Slot::new();
+ 
+ /// `true` while no gate is installed.
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 29be398c9..619c4b2ec 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -12228,6 +12228,7 @@ impl NaturalSpawnChunkCache {
+ 
+ impl ChunkSaveHook for World {
+     fn before_chunk_save(&self, chunk: &ChunkData, unloading: bool) {
++        crate::hooks::CHUNK_SAVING.with(|hook| hook(self, chunk, unloading));
+         self.sync_block_entities_to_chunk(chunk, unloading);
+         if unloading {
+             self.invalidate_encoded_chunk(Vector2::new(chunk.x, chunk.z));
+diff --git a/crates/pumpkin-world/src/chunk/io/file_manager.rs b/crates/pumpkin-world/src/chunk/io/file_manager.rs
+index 303c9f74c..264698183 100644
+--- a/crates/pumpkin-world/src/chunk/io/file_manager.rs
++++ b/crates/pumpkin-world/src/chunk/io/file_manager.rs
+@@ -609,6 +609,31 @@ where
+         results.into_iter().find(Result::is_err).unwrap_or(Ok(()))
+     }
+ 
++    async fn write_through<'a>(
++        &'a self,
++        folder: &'a LevelFolder,
++        coords: &'a [Vector2<i32>],
++    ) -> Result<(), ChunkWritingError> {
++        let regions: rustc_hash::FxHashSet<_> = coords.iter().map(|pos| region_of(*pos)).collect();
++        let entries: Vec<_> = regions
++            .into_iter()
++            .map(|region| self.entry(region, D::file_path(folder, &R::file_name(region))))
++            .collect();
++        for result in self.save_entries(entries.iter()).await {
++            result?;
++        }
++        run_io(move || {
++            entries
++                .iter()
++                .try_for_each(|entry| entry.flush(false, false))
++                .map_err(ChunkWritingError::IoError)
++        })
++        .await
++        .unwrap_or_else(|_| {
++            Err(ChunkWritingError::IoError(std::io::Error::other("region flush task failed")))
++        })
++    }
++
+     async fn flush_due(&self) {
+         let mut unwritten = self.entries();
+         unwritten.retain(|entry| entry.has_pending_writes(false));
+@@ -796,6 +821,18 @@ where
+         }
+     }
+ 
++    async fn write_through<'a>(
++        &'a self,
++        folder: &'a LevelFolder,
++        coords: &'a [Vector2<i32>],
++    ) -> Result<(), ChunkWritingError> {
++        match self {
++            Self::Linear(io) => io.write_through(folder, coords).await,
++            Self::Anvil(io) => io.write_through(folder, coords).await,
++            Self::Pump(io) => io.write_through(folder, coords).await,
++        }
++    }
++
+     async fn flush_due(&self) {
+         match self {
+             Self::Linear(io) => io.flush_due().await,
+diff --git a/crates/pumpkin-world/src/chunk/io/mod.rs b/crates/pumpkin-world/src/chunk/io/mod.rs
+index fb6073311..d33f37f32 100644
+--- a/crates/pumpkin-world/src/chunk/io/mod.rs
++++ b/crates/pumpkin-world/src/chunk/io/mod.rs
+@@ -70,6 +70,14 @@ where
+         chunks_data: Vec<(Vector2<i32>, Self::Data)>,
+     ) -> impl Future<Output = Result<(), ChunkWritingError>> + Send + 'a;
+ 
++    /// Writes to their region files, now, what is pending for the regions of `coords` (without
++    /// forcing it to the platter), so that a saved chunk survives the process.
++    fn write_through<'a>(
++        &'a self,
++        folder: &'a LevelFolder,
++        coords: &'a [Vector2<i32>],
++    ) -> impl Future<Output = Result<(), ChunkWritingError>> + Send + 'a;
++
+     /// Writes regions whose staged chunks have waited long enough and drops idle regions
+     /// from the cache.
+     fn flush_due(&self) -> impl Future<Output = ()> + Send + '_;
+diff --git a/crates/pumpkin-world/src/level.rs b/crates/pumpkin-world/src/level.rs
+index c120f55bc..a25ab7d10 100644
+--- a/crates/pumpkin-world/src/level.rs
++++ b/crates/pumpkin-world/src/level.rs
+@@ -1639,6 +1639,16 @@ impl Level {
+         }
+     }
+ 
++    /// Saves `chunks` and has them in their region files before returning.
++    pub async fn write_chunks_through(
++        &self,
++        chunks: Vec<(Vector2<i32>, SyncChunk)>,
++    ) -> Result<(), crate::chunk::ChunkWritingError> {
++        let coords: Vec<_> = chunks.iter().map(|(pos, _)| *pos).collect();
++        self.chunk_saver.save_chunks(&self.level_folder, chunks).await?;
++        self.chunk_saver.write_through(&self.level_folder, &coords).await
++    }
++
+     pub async fn write_entity_chunks(&self, chunks_to_write: Vec<(Vector2<i32>, SyncEntityChunk)>) {
+         if chunks_to_write.is_empty() {
+             return;

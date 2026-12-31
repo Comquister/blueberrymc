@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:16:46 +0000
+Subject: [PATCH 135/142] feat(hooks): a plugin can have the ticks of the
+ entities it watches, on their island's thread
+
+---
+ crates/pumpkin-core/src/entity/mod.rs | 3 +++
+ crates/pumpkin-core/src/hooks.rs      | 7 +++++++
+ crates/pumpkin-core/src/world/mod.rs  | 5 +++++
+ 3 files changed, 15 insertions(+)
+
+diff --git a/crates/pumpkin-core/src/entity/mod.rs b/crates/pumpkin-core/src/entity/mod.rs
+index 572823bfe..02a40a3a9 100644
+--- a/crates/pumpkin-core/src/entity/mod.rs
++++ b/crates/pumpkin-core/src/entity/mod.rs
+@@ -2009,6 +2009,8 @@ pub struct Entity {
+     pub age: AtomicI32,
+     /// Vanilla `tickCount`: ticks since the entity was created.
+     pub tick_count: AtomicI32,
++    /// Whether `hooks::TICKED` is told of its ticks. Set by whoever listens.
++    pub tick_watched: AtomicBool,
+ 
+     pub current_biome: AtomicCell<&'static Biome>,
+     pub last_biome_update_pos: SeqCell<BlockPos>,
+@@ -2387,6 +2389,7 @@ impl Entity {
+             last_crystal_sound_play_tick: AtomicI32::new(0),
+             age: AtomicI32::new(0),
+             tick_count: AtomicI32::new(0),
++            tick_watched: AtomicBool::new(false),
+             current_biome: AtomicCell::new(current_biome),
+             last_biome_update_pos: SeqCell::new(BlockPos::new(floor_x, floor_y, floor_z)),
+             portal_cooldown: AtomicU32::new(0),
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index 09ce1afaf..582208a1b 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -119,6 +119,12 @@ impl Making<'_> {
+ /// is spent, so a no costs the player nothing.
+ pub type MayMake = dyn Fn(&Making<'_>) -> bool + Send + Sync;
+ 
++/// Told after each tick of an entity that asked for it (`Entity::tick_watched`), on the thread that
++/// ticked it: with entity islands, the island's. What one entity costs a plugin then spreads over
++/// the tick threads like the entity itself, in the same order. Entities that idle, or sit in chunks
++/// that do not tick, are not told of.
++pub type EntityTicked = dyn Fn(&Entity) + Send + Sync;
++
+ pub struct Slot<T: ?Sized> {
+     on: AtomicBool,
+     /// Two `Arc`s: the swap needs a thin pointer and a `dyn` hook has a fat one.
+@@ -239,6 +245,7 @@ pub fn may_rebuild_own(player: &Player) -> bool {
+ 
+ pub static TRACK: Slot<EntityTracked> = Slot::new();
+ pub static EQUIPMENT: Slot<EquipmentChanged> = Slot::new();
++pub static TICKED: Slot<EntityTicked> = Slot::new();
+ 
+ /// Tells the equipment hook, if one is installed, of a change.
+ pub fn equipment_changed(entity: &Entity, slot: &EquipmentSlot, old: &ItemStack, new: &ItemStack) {
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 8e3289b6c..29be398c9 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -255,6 +255,11 @@ fn tick_entity(entity: &dyn EntityBase, server: &Server) {
+     } else {
+         entity.tick(entity, server);
+     }
++    if base.tick_watched.load(Relaxed)
++        && let Some(hook) = crate::hooks::TICKED.get()
++    {
++        hook(base);
++    }
+ }
+ 
+ fn tick_passengers(vehicle: &dyn EntityBase, ticking: &mut FxHashSet<i32>, server: &Server) {

@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 04:49:42 -0300
+Subject: [PATCH 120/142] feat(hooks): the Wither and the dragon ask, as a
+ blast does, before breaking blocks
+
+The bodies of the two bosses break what they touch. The Wither only fired a
+BlockBreakEvent with no player, and the dragon nothing: a plugin could not
+keep them off a place, nor save what a custom block held.
+
+Both now fire EntityExplodeEvent with the blocks they are about to break, as
+Bukkit does for the dragon. The yield is 1 for the Wither, whose blocks all
+drop, and 0 for the dragon, whose blocks never do. Like a blast, the Wither
+does not roll the vanilla loot of a reserved state.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../src/entity/boss/ender_dragon.rs           | 28 ++++++++++++++---
+ crates/pumpkin-core/src/entity/boss/wither.rs | 23 ++++++++++++--
+ .../api/events/entity/entity_explode.rs       | 31 +++++++++++++++++++
+ 3 files changed, 74 insertions(+), 8 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/entity/boss/ender_dragon.rs b/crates/pumpkin-core/src/entity/boss/ender_dragon.rs
+index 8632f9c6a..d74e1bcd6 100644
+--- a/crates/pumpkin-core/src/entity/boss/ender_dragon.rs
++++ b/crates/pumpkin-core/src/entity/boss/ender_dragon.rs
+@@ -1,3 +1,4 @@
++use crate::plugin::api::events::entity::entity_explode::EntityExplodeEvent;
+ use crate::world::dragon_fight::DragonFight;
+ use crate::{
+     enchantment::EnchantmentHelper,
+@@ -260,6 +261,7 @@ impl EnderDragonEntity {
+         let max = bb.max_block_pos().0;
+         let mut hit = false;
+         let mut destroyed = false;
++        let mut blocks = Vec::new();
+         for x in min.x..=max.x {
+             for y in min.y..=max.y {
+                 for z in min.z..=max.z {
+@@ -275,17 +277,33 @@ impl EnderDragonEntity {
+                         if replacement == state {
+                             continue;
+                         }
+-                        destroyed |= world
+-                            .set_block_state_if(&pos, replacement, BlockFlags::NOTIFY_ALL, |old| {
+-                                old == state
+-                            })
+-                            .is_some();
++                        blocks.push(pos);
+                     } else {
+                         hit = true;
+                     }
+                 }
+             }
+         }
++        let touched = blocks.len();
++        // As in vanilla, nothing it breaks drops.
++        let blocks = EntityExplodeEvent::blocks_left_to(
++            &world,
++            self.get_entity().entity_id,
++            bb.get_center(),
++            0.0,
++            blocks,
++        );
++        // A block a plugin keeps holds it back like an immune one.
++        hit |= blocks.len() < touched;
++        for pos in blocks {
++            let state = world.get_block_state_id(&pos);
++            let replacement = Fluid::fluid_state_of(state).1.block_state_id;
++            destroyed |= world
++                .set_block_state_if(&pos, replacement, BlockFlags::NOTIFY_ALL, |old| {
++                    old == state
++                })
++                .is_some();
++        }
+         if destroyed {
+             let mut rng = self.get_random();
+             let pos = BlockPos::new(
+diff --git a/crates/pumpkin-core/src/entity/boss/wither.rs b/crates/pumpkin-core/src/entity/boss/wither.rs
+index bac6cbe6d..ed1b1634e 100644
+--- a/crates/pumpkin-core/src/entity/boss/wither.rs
++++ b/crates/pumpkin-core/src/entity/boss/wither.rs
+@@ -28,6 +28,7 @@ use pumpkin_util::{
+ use pumpkin_world::world::BlockFlags;
+ 
+ use crate::{
++    block::reserved_states::explosion_drops_vanilla_loot,
+     entity::{
+         Entity, EntityBase,
+         ai::behavior::hunting::{self, Hunt},
+@@ -45,6 +46,7 @@ use crate::{
+         player::Player,
+         projectile::wither_skull::WitherSkullEntity,
+     },
++    plugin::api::events::entity::entity_explode::EntityExplodeEvent,
+     world::{
+         ExplosionInteraction,
+         bossbar::{Bossbar, BossbarColor, BossbarDivisions, BossbarFlags},
+@@ -382,18 +384,33 @@ impl WitherEntity {
+         let height = entity.height().floor() as i32;
+         let pos = entity.block_pos.load().0;
+         let mut destroyed = false;
+-        for bpos in BlockPos::between_closed_coords(
++        let blocks = BlockPos::between_closed_coords(
+             pos.x - width,
+             pos.y,
+             pos.z - width,
+             pos.x + width,
+             pos.y + height,
+             pos.z + width,
+-        ) {
++        )
++        .filter(|bpos| Self::can_destroy(world.get_block(bpos)))
++        .collect();
++        // Every block it breaks drops.
++        let blocks = EntityExplodeEvent::blocks_left_to(
++            &world,
++            entity.entity_id,
++            entity.pos.load(),
++            1.0,
++            blocks,
++        );
++        for bpos in blocks {
+             let (block, state) = world.get_block_and_state(&bpos);
++            let mut flags = BlockFlags::NOTIFY_ALL;
++            if !explosion_drops_vanilla_loot(state.id.as_u16()) {
++                flags |= BlockFlags::SKIP_DROPS;
++            }
+             if Self::can_destroy(block)
+                 && world
+-                    .break_block_if_state(&bpos, state.id, BlockFlags::NOTIFY_ALL, Some(self))
++                    .break_block_if_state(&bpos, state.id, flags, Some(self))
+                     .is_some()
+             {
+                 world.emit_game_event_with_context(
+diff --git a/crates/pumpkin-core/src/plugin/api/events/entity/entity_explode.rs b/crates/pumpkin-core/src/plugin/api/events/entity/entity_explode.rs
+index 85661f440..ea881b9b5 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/entity/entity_explode.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/entity/entity_explode.rs
+@@ -42,4 +42,35 @@ impl EntityExplodeEvent {
+             cancelled: false,
+         }
+     }
++
++    /// Which of `blocks` a creature may break with its body (the Wither, the ender dragon). It is
++    /// asked as for a blast, so what keeps a blast off a place keeps the creature off it too.
++    #[must_use]
++    pub fn blocks_left_to(
++        world: &Arc<World>,
++        entity_id: i32,
++        position: Vector3<f64>,
++        yield_rate: f32,
++        blocks: Vec<BlockPos>,
++    ) -> Vec<BlockPos> {
++        if blocks.is_empty() {
++            return blocks;
++        }
++        let Some(server) = world
++            .server
++            .upgrade()
++            .filter(|server| server.plugin_manager.has_handlers::<Self>())
++        else {
++            return blocks;
++        };
++        let event = server.plugin_manager.fire_blocking(
++            &server,
++            Self::new(world.clone(), entity_id, position, yield_rate, blocks),
++        );
++        if event.cancelled {
++            Vec::new()
++        } else {
++            event.affected_blocks
++        }
++    }
+ }

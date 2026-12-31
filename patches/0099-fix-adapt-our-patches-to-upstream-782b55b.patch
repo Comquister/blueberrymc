@@ -1,0 +1,552 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:15:24 -0300
+Subject: [PATCH 099/142] fix: adapt our patches to upstream 782b55b
+
+---
+ .../src/block/entities/creaking_heart.rs      |  24 ++--
+ crates/pumpkin-core/src/net/chunk_sender.rs   |   5 +-
+ .../src/world/entities/entity_index.rs        |   2 +-
+ crates/pumpkin-core/src/world/entities/mod.rs |   1 +
+ crates/pumpkin-core/src/world/loot/tests.rs   |   2 +-
+ crates/pumpkin-core/src/world/mod.rs          |  88 +++++-------
+ crates/pumpkin-core/src/world/tests/mod.rs    |  21 +--
+ .../src/chunk_system/schedule.rs              |   9 --
+ crates/pumpkin-world/src/level.rs             | 125 ++----------------
+ 9 files changed, 82 insertions(+), 195 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/block/entities/creaking_heart.rs b/crates/pumpkin-core/src/block/entities/creaking_heart.rs
+index 5f9451374..a808aea43 100644
+--- a/crates/pumpkin-core/src/block/entities/creaking_heart.rs
++++ b/crates/pumpkin-core/src/block/entities/creaking_heart.rs
+@@ -987,12 +987,6 @@ mod tests {
+         Ok(())
+     }
+ 
+-    /// Runs the scheduled ticks of `chunk` without the rest of what an active chunk does.
+-    fn activate_beside(world: &World, chunk: pumpkin_util::math::vector2::Vector2<i32>) {
+-        let mut active = world.active_chunks.write().unwrap();
+-        Arc::make_mut(&mut active).insert(chunk.add_raw(-1, 0));
+-    }
+-
+     #[tokio::test]
+     async fn heart_neighbor_tick_dirties_the_home_chunk_on_queue_and_consumption()
+     -> Result<(), Box<dyn std::error::Error>> {
+@@ -1011,7 +1005,14 @@ mod tests {
+             .level
+             .loaded_chunks
+             .insert(east, ChunkData::empty_sync(1, 0));
+-        activate_beside(&world, pos.chunk_position());
++        // Scheduled ticks only run in ticking chunks.
++        world
++            .forced_chunks
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .insert(pos.chunk_position());
++        world.update_active_chunks();
++        load_entities(&world, pos.chunk_position());
+         let state = CreakingHeartLikeProperties {
+             axis: Axis::X,
+             creaking_heart_state: CreakingHeartState::Uprooted,
+@@ -1086,7 +1087,14 @@ mod tests {
+             .level
+             .loaded_chunks
+             .insert(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
+-        activate_beside(&world, chunk);
++        // Scheduled ticks only run in ticking chunks.
++        world
++            .forced_chunks
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .insert(chunk);
++        world.update_active_chunks();
++        load_entities(&world, chunk);
+         let mut props =
+             CreakingHeartLikeProperties::from_state_id(Block::CREAKING_HEART.default_state.id);
+         props.axis = Axis::X;
+diff --git a/crates/pumpkin-core/src/net/chunk_sender.rs b/crates/pumpkin-core/src/net/chunk_sender.rs
+index bbd70ceac..4845ea5f5 100644
+--- a/crates/pumpkin-core/src/net/chunk_sender.rs
++++ b/crates/pumpkin-core/src/net/chunk_sender.rs
+@@ -373,10 +373,7 @@ fn encode_payload(
+ ) -> Option<Bytes> {
+     PACKET_SCRATCH.with_borrow_mut(|buf| {
+         buf.clear();
+-        buf.write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
+-            .ok()?;
+-        CChunkData::new(chunk, biomes, has_skylight)
+-            .write_packet_data(&mut *buf, &CURRENT_MC_VERSION)
++        JavaClient::write_packet(&CChunkData::new(chunk, biomes, has_skylight), &mut *buf)
+             .ok()?;
+         Some(Bytes::copy_from_slice(buf))
+     })
+diff --git a/crates/pumpkin-core/src/world/entities/entity_index.rs b/crates/pumpkin-core/src/world/entities/entity_index.rs
+index c0fe46e20..da1d0b4ef 100644
+--- a/crates/pumpkin-core/src/world/entities/entity_index.rs
++++ b/crates/pumpkin-core/src/world/entities/entity_index.rs
+@@ -862,7 +862,7 @@ pub struct EntityList {
+ }
+ 
+ impl EntityList {
+-    pub(super) fn new(index: Arc<EntityIndex>) -> Self {
++    pub(in crate::world) fn new(index: Arc<EntityIndex>) -> Self {
+         Self {
+             listed: ArcSwap::default(),
+             index,
+diff --git a/crates/pumpkin-core/src/world/entities/mod.rs b/crates/pumpkin-core/src/world/entities/mod.rs
+index e826a6ce4..a362a692d 100644
+--- a/crates/pumpkin-core/src/world/entities/mod.rs
++++ b/crates/pumpkin-core/src/world/entities/mod.rs
+@@ -1,4 +1,5 @@
+ mod entity_index;
+ pub(crate) use entity_index::EntityIndex;
++pub use entity_index::EntityList;
+ pub mod entity_islands;
+ pub mod entity_tracker;
+diff --git a/crates/pumpkin-core/src/world/loot/tests.rs b/crates/pumpkin-core/src/world/loot/tests.rs
+index e473950ef..e36ffbc05 100644
+--- a/crates/pumpkin-core/src/world/loot/tests.rs
++++ b/crates/pumpkin-core/src/world/loot/tests.rs
+@@ -559,7 +559,7 @@ async fn enchanted_count_uses_the_attackers_allowed_equipment_and_float_rounding
+         (1150..1600).contains(&bins[1]) && (1150..1600).contains(&bins[2]),
+         "{bins:?}"
+     );
+-    for (base, count, limit, expected) in [(0, 0.5, 0, 2), (0, 0.5, 1, 1), (-2, 1.0, 0, 3)] {
++    for (base, count, limit, expected) in [(0, 0.5, 0, 2), (0, 0.5, 1, 1), (-2i32, 1.0, 0, 3)] {
+         let json = format!(
+             r#"{{"pools":[{{"entries":[{{"type":"minecraft:item","name":"minecraft:diamond","modifier":[{{"type":"minecraft:set_count","count":{base}}},{{"type":"minecraft:enchanted_count_increase","enchantment":"minecraft:looting","count":{count},"limit":{limit}}}]}}]}}]}}"#
+         );
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 3540573f9..3076aee55 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -30,7 +30,7 @@ use std::sync::{Arc, RwLock, Weak};
+ use std::{collections::HashMap, sync::atomic::Ordering};
+ use tracing::{debug, error, info, trace, warn};
+ 
+-mod active_chunks;
++pub(crate) mod block_reader;
+ pub mod chunks;
+ pub use chunks::{chunker, generation_cache};
+ pub mod entities;
+@@ -44,7 +44,6 @@ pub mod game_event;
+ pub(crate) use game_event::vibration;
+ pub mod loot;
+ pub mod map;
+-mod player_spots;
+ pub mod poi;
+ pub use poi::poi_scan;
+ mod player_grid;
+@@ -3170,6 +3169,39 @@ impl World {
+             .reduce(EntityTurns::default, EntityTurns::merge)
+     }
+ 
++    /// The block entities with something to do this tick, moving pistons of the ring included.
++    fn block_entities_to_tick(
++        self: &Arc<Self>,
++        active_chunks: &FxHashSet<Vector2<i32>>,
++    ) -> BlockEntityTurns {
++        let mut turns = self.block_entity_turns(active_chunks);
++        // Upstream: moving pistons in the ring around the active chunks keep moving.
++        let in_ring = |chunk| {
++            !active_chunks.contains(&chunk) && Level::in_block_ticking_range(chunk, active_chunks)
++        };
++        turns.others.extend(
++            self.moving_blocks
++                .in_chunks(in_ring)
++                .iter()
++                .filter_map(|pos| self.get_live_block_entity(pos)),
++        );
++        // Moving pistons must see saved entities before their first collision pass.
++        if !self.moving_blocks.is_empty() {
++            turns.others.retain(|entity| {
++                if !MovingBlocks::is_moving_block(entity.as_ref()) {
++                    return true;
++                }
++                let chunk = entity.get_position().chunk_position();
++                if self.level.are_entities_loaded(chunk) {
++                    return true;
++                }
++                self.request_entity_chunk(chunk);
++                false
++            });
++        }
++        turns
++    }
++
+     #[expect(clippy::too_many_lines)]
+     pub fn tick(self: &Arc<Self>, server: &Arc<Server>) {
+         let start = std::time::Instant::now();
+@@ -3618,34 +3650,9 @@ impl World {
+         laps.end(tick_parts::TRACKER);
+ 
+         let BlockEntityTurns {
+-            others,
++            others: block_entities,
+             listeners,
+-        } = self.block_entity_turns(&active_chunks);
+-        let mut block_entities = others;
+-        // Upstream: moving pistons in the ring around the active chunks keep moving.
+-        let in_ring = |chunk| {
+-            !active_chunks.contains(&chunk) && Level::in_block_ticking_range(chunk, &active_chunks)
+-        };
+-        block_entities.extend(
+-            self.moving_blocks
+-                .in_chunks(in_ring)
+-                .iter()
+-                .filter_map(|pos| self.get_live_block_entity(pos)),
+-        );
+-        // Moving pistons must see saved entities before their first collision pass.
+-        if !self.moving_blocks.is_empty() {
+-            block_entities.retain(|entity| {
+-                if !MovingBlocks::is_moving_block(entity.as_ref()) {
+-                    return true;
+-                }
+-                let chunk = entity.get_position().chunk_position();
+-                if self.level.are_entities_loaded(chunk) {
+-                    return true;
+-                }
+-                self.request_entity_chunk(chunk);
+-                false
+-            });
+-        }
++        } = self.block_entities_to_tick(&active_chunks);
+         let block_entity_count = block_entities.len() + listeners.len();
+ 
+         let t_be = std::time::Instant::now();
+@@ -10255,29 +10262,6 @@ impl World {
+         }
+     }
+ 
+-    pub fn update_from_neighbor_shapes(
+-        self: &Arc<Self>,
+-        state_id: BlockStateId,
+-        pos: &BlockPos,
+-    ) -> BlockStateId {
+-        let mut current_state_id = state_id;
+-        for direction in BlockDirection::all() {
+-            let block = Block::from_state_id(current_state_id);
+-            let neighbor_pos = pos.offset(direction.to_offset());
+-            let neighbor_state_id = self.get_block_state_id(&neighbor_pos);
+-            current_state_id = self.block_registry.get_state_for_neighbor_update(
+-                self,
+-                block,
+-                current_state_id,
+-                pos,
+-                direction,
+-                &neighbor_pos,
+-                neighbor_state_id,
+-            );
+-        }
+-        current_state_id
+-    }
+-
+     /// Mirrors `ServerLevel.updateNeighboursOnBlockSet(pos, oldState)`.
+     pub fn update_neighbours_on_block_set(
+         self: &Arc<Self>,
+diff --git a/crates/pumpkin-core/src/world/tests/mod.rs b/crates/pumpkin-core/src/world/tests/mod.rs
+index d21e3b72c..9ebd9ca1f 100644
+--- a/crates/pumpkin-core/src/world/tests/mod.rs
++++ b/crates/pumpkin-core/src/world/tests/mod.rs
+@@ -830,7 +830,12 @@ async fn comparator_callback_updates_and_saves_a_second_chest_in_the_same_flush(
+         None,
+     );
+     first.mark_dirty();
+-    world.flush_block_entities(vec![first, second.clone()]);
++    let second_entity: Arc<dyn crate::block::entities::BlockEntity> = second.clone();
++    let first_entity: Arc<dyn crate::block::entities::BlockEntity> = first;
++    let changed = [&first_entity, &second_entity];
++    world.flush_comparator_updates(&changed);
++    world.mark_changed_chunks_unsaved(&changed);
++    world.refresh_block_entities(&chunk);
+ 
+     assert_eq!(second.get_stack(0).item_count, 5);
+     let saved = chunk
+@@ -1743,9 +1748,9 @@ async fn pistons_finish_in_the_block_ticking_ring() -> Result<(), Box<dyn std::e
+ 
+     let head = ring.offset(facing.to_offset());
+     assert_eq!(world.get_block(&head), &Block::MOVING_PISTON);
+-    assert!(world.block_entities_to_tick(&active).is_empty());
++    assert!(world.block_entities_to_tick(&active).others.is_empty());
+     wait_for_entities(&world, head.chunk_position()).await?;
+-    assert!(world.block_entities_to_tick(&active).is_empty());
++    assert!(world.block_entities_to_tick(&active).others.is_empty());
+     world
+         .level
+         .get_tick_data(
+@@ -1756,7 +1761,7 @@ async fn pistons_finish_in_the_block_ticking_ring() -> Result<(), Box<dyn std::e
+             super::RandomTickTurns::EVERY_TICK,
+         );
+     for _ in 0..3 {
+-        let ticking = world.block_entities_to_tick(&active);
++        let ticking = world.block_entities_to_tick(&active).others;
+         world.moving_blocks.tick(&world, ticking.iter().collect());
+     }
+     assert_eq!(world.get_block(&head), &Block::PISTON_HEAD);
+@@ -1804,9 +1809,9 @@ async fn saved_moving_blocks_resume_in_the_block_ticking_ring()
+         .map_err(|_| "active chunks")?
+         .clone();
+     assert!(!active.contains(&pos.chunk_position()));
+-    assert!(world.block_entities_to_tick(&active).is_empty());
++    assert!(world.block_entities_to_tick(&active).others.is_empty());
+     wait_for_entities(&world, pos.chunk_position()).await?;
+-    assert!(world.block_entities_to_tick(&active).is_empty());
++    assert!(world.block_entities_to_tick(&active).others.is_empty());
+     world
+         .level
+         .get_tick_data(
+@@ -1816,11 +1821,11 @@ async fn saved_moving_blocks_resume_in_the_block_ticking_ring()
+             0,
+             super::RandomTickTurns::EVERY_TICK,
+         );
+-    let ticking = world.block_entities_to_tick(&active);
++    let ticking = world.block_entities_to_tick(&active).others;
+     assert_eq!(ticking.len(), 1);
+     assert_eq!(ticking[0].get_position(), pos);
+     for _ in 0..3 {
+-        let ticking = world.block_entities_to_tick(&active);
++        let ticking = world.block_entities_to_tick(&active).others;
+         world.moving_blocks.tick(&world, ticking.iter().collect());
+     }
+     assert_ne!(world.get_block(&pos), &Block::MOVING_PISTON);
+diff --git a/crates/pumpkin-world/src/chunk_system/schedule.rs b/crates/pumpkin-world/src/chunk_system/schedule.rs
+index 0ce555fe9..161043634 100644
+--- a/crates/pumpkin-world/src/chunk_system/schedule.rs
++++ b/crates/pumpkin-world/src/chunk_system/schedule.rs
+@@ -206,7 +206,6 @@ pub struct GenerationSchedule {
+ 
+     public_chunk_map: Arc<DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>>,
+     loaded_chunk_changes: Arc<crossbeam::queue::SegQueue<LoadedChunkChange>>,
+-    chunks_with_scheduled_ticks: Arc<dashmap::DashSet<Vector2<i32>>>,
+     chunk_map: HashMapType<ChunkPos, ChunkHolder>,
+     unload_chunks: HashSetType<ChunkPos>,
+     /// Superset of chunk positions with `target_stage != None && current_stage < target_stage`.
+@@ -252,17 +251,11 @@ pub struct GenerationSchedule {
+ 
+ impl GenerationSchedule {
+     fn publish_chunk(&self, pos: ChunkPos, chunk: SyncChunk) -> Option<SyncChunk> {
+-        let has_ticks = chunk.has_scheduled_ticks();
+         let previous = self.public_chunk_map.insert(pos, chunk);
+         if previous.is_none() {
+             self.loaded_chunk_changes
+                 .push(LoadedChunkChange::Loaded(pos));
+         }
+-        // Ticks saved with the chunk were never scheduled in this session, and nothing else
+-        // registers them. After the insert: the tick thread drops positions it finds unloaded.
+-        if has_ticks {
+-            self.chunks_with_scheduled_ticks.insert(pos);
+-        }
+         previous
+     }
+ 
+@@ -271,7 +264,6 @@ impl GenerationSchedule {
+         if removed.is_some() {
+             self.loaded_chunk_changes
+                 .push(LoadedChunkChange::Unloaded(pos));
+-            self.chunks_with_scheduled_ticks.remove(&pos);
+         }
+         removed
+     }
+@@ -323,7 +315,6 @@ impl GenerationSchedule {
+                     send_level: level_channel,
+                     public_chunk_map: level_sched.loaded_chunks.clone(),
+                     loaded_chunk_changes: level_sched.loaded_chunk_changes.clone(),
+-                    chunks_with_scheduled_ticks: level_sched.chunks_with_scheduled_ticks.clone(),
+                     unload_chunks: HashSetType::default(),
+                     incomplete_targets: HashSetType::default(),
+                     gc_candidates: HashSetType::default(),
+diff --git a/crates/pumpkin-world/src/level.rs b/crates/pumpkin-world/src/level.rs
+index 1c0f9187f..c120f55bc 100644
+--- a/crates/pumpkin-world/src/level.rs
++++ b/crates/pumpkin-world/src/level.rs
+@@ -86,15 +86,6 @@ impl RandomTickTurns {
+ 
+ /// Chunks one task samples for random ticks.
+ const RANDOM_TICK_CHUNKS_PER_TASK: usize = 128;
+-/// Chunks with scheduled ticks one task checks for being simulated.
+-const SCHEDULED_CHUNKS_PER_TASK: usize = 1024;
+-
+-/// Scheduled ticks run one chunk past the active ones, where entities tick (vanilla
+-/// `BLOCK_TICKING` around `ENTITY_TICKING`). Farther chunks keep theirs queued.
+-fn takes_scheduled_ticks(active_chunks: &FxHashSet<Vector2<i32>>, pos: Vector2<i32>) -> bool {
+-    active_chunks.contains(&pos)
+-        || (-1..=1).any(|x| (-1..=1).any(|z| active_chunks.contains(&pos.add_raw(x, z))))
+-}
+ 
+ /// When enabled, chunks loaded from disk compute their `structure_spawn_bounds`
+ /// in parallel on the chunk IO CPU pool before being published, avoiding main-thread
+@@ -2212,10 +2203,15 @@ mod tests {
+ 
+     /// One level tick as `World::tick_chunks` drives it.
+     fn tick_level(level: &Level, ticks: &mut TickData, active: &FxHashSet<Vector2<i32>>) {
+-        level.get_tick_data(ticks, active, 0);
++        tick_blocks(level, ticks, active);
+         level.collect_fluid_ticks(ticks, active);
+     }
+ 
++    fn tick_blocks(level: &Level, ticks: &mut TickData, active: &FxHashSet<Vector2<i32>>) {
++        let list: Vec<_> = active.iter().copied().collect();
++        level.get_tick_data(ticks, active, &list, 0, super::RandomTickTurns::EVERY_TICK);
++    }
++
+     fn tick_test_level(folder: &TempDir, chunks: &[Vector2<i32>]) -> Arc<Level> {
+         let level = Level::from_root_folder(
+             &LevelConfig::default(),
+@@ -2390,7 +2386,7 @@ mod tests {
+         level.schedule_fluid_tick(&Fluid::WATER, due, 1, TickPriority::Normal);
+ 
+         let mut ticks = TickData::default();
+-        level.get_tick_data(&mut ticks, &active, 0);
++        tick_blocks(&level, &mut ticks, &active);
+         // While the block ticks run, the due water tick still counts as scheduled, so a
+         // neighbor update can't queue a second one.
+         assert!(level.is_fluid_tick_scheduled(&due, &Fluid::WATER));
+@@ -2422,7 +2418,7 @@ mod tests {
+         );
+ 
+         let mut ticks = TickData::default();
+-        level.get_tick_data(&mut ticks, &active, 0);
++        tick_blocks(&level, &mut ticks, &active);
+         // A save while the block ticks run.
+         let saved = level
+             .read_chunk_sync(&pos, |chunk| chunk.fluid_ticks.to_vec())
+@@ -2455,7 +2451,7 @@ mod tests {
+         );
+ 
+         let mut ticks = TickData::default();
+-        level.get_tick_data(&mut ticks, &active, 0);
++        tick_blocks(&level, &mut ticks, &active);
+         assert!(ticks.block_ticks.is_empty());
+         // The async activation finishes between the block and the fluid phase.
+         set_entities_live(&level, pos, true);
+@@ -2510,7 +2506,7 @@ mod tests {
+         let water = BlockPos::new(2, 64, 1);
+         let mut ticks = TickData::default();
+         level.schedule_fluid_tick(&Fluid::WATER, water, 1, TickPriority::Normal);
+-        level.get_tick_data(&mut ticks, &active, 0);
++        tick_blocks(&level, &mut ticks, &active);
+         // A cleanup task evicts the chunk between the block and the fluid phase.
+         set_entities_live(&level, pos, false);
+         level.loaded_entity_chunks.remove(&pos);
+@@ -2626,46 +2622,6 @@ mod tests {
+         level.shutdown().await;
+     }
+ 
+-    #[test]
+-    fn scheduled_ticks_reach_one_chunk_past_the_active_ones() {
+-        let active = FxHashSet::from_iter([Vector2::new(0, 0)]);
+-        for near in [Vector2::new(0, 0), Vector2::new(1, 0), Vector2::new(-1, 1)] {
+-            assert!(super::takes_scheduled_ticks(&active, near));
+-        }
+-        for far in [Vector2::new(2, 0), Vector2::new(0, -2)] {
+-            assert!(!super::takes_scheduled_ticks(&active, far));
+-        }
+-    }
+-
+-    #[tokio::test]
+-    async fn scheduled_ticks_wait_while_their_chunk_is_not_simulated() {
+-        let folder = TempDir::new().unwrap();
+-        let level = Level::from_root_folder(
+-            &LevelConfig::default(),
+-            folder.path().to_path_buf(),
+-            0,
+-            Dimension::OVERWORLD,
+-        )
+-        .unwrap();
+-        let position = BlockPos::new(1, 64, 1);
+-        let chunk = position.chunk_position();
+-        level
+-            .loaded_chunks
+-            .insert(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
+-        level.schedule_block_tick(&Block::REPEATER, position, 1, TickPriority::Normal);
+-
+-        let nobody = FxHashSet::default();
+-        let due = level.get_tick_data(&nobody, &[], 0, super::RandomTickTurns::EVERY_TICK);
+-        assert!(due.block_ticks.is_empty());
+-        assert!(level.is_block_tick_scheduled(&position, &Block::REPEATER));
+-
+-        let active = FxHashSet::from_iter([chunk]);
+-        let due = level.get_tick_data(&active, &[chunk], 0, super::RandomTickTurns::EVERY_TICK);
+-        assert_eq!(due.block_ticks.len(), 1);
+-        assert!(!level.chunks_with_scheduled_ticks.contains(&chunk));
+-        level.shutdown().await;
+-    }
+-
+     #[tokio::test]
+     async fn random_ticks_reach_every_block_of_the_chunks_whose_turn_it_is() {
+         const SPEED: i64 = 20_000;
+@@ -2696,9 +2652,9 @@ mod tests {
+                 interval: 4,
+                 game_time,
+             };
+-            let ticks = level
+-                .get_tick_data(&active, &list, SPEED, turns)
+-                .random_ticks;
++            let mut data = TickData::default();
++            level.get_tick_data(&mut data, &active, &list, SPEED, turns);
++            let ticks = data.random_ticks;
+             // Lava everywhere: every sample is a tick.
+             assert_eq!(ticks.len(), SPEED as usize * 4);
+             let mut seen = [[0u32; 16]; 3];
+@@ -2717,61 +2673,6 @@ mod tests {
+         level.shutdown().await;
+     }
+ 
+-    #[tokio::test]
+-    async fn ticks_saved_with_a_chunk_are_registered_while_it_is_loaded() {
+-        let folder = TempDir::new().unwrap();
+-        let level = Level::from_root_folder(
+-            &LevelConfig::default(),
+-            folder.path().to_path_buf(),
+-            0,
+-            Dimension::OVERWORLD,
+-        )
+-        .unwrap();
+-        let pos = Vector2::new(0, 0);
+-        let saved = ChunkData::empty_sync(0, 0);
+-        saved.light_populated.store(true, Ordering::Relaxed);
+-        saved.block_ticks.schedule_tick(
+-            &ScheduledTick {
+-                delay: 4,
+-                position: BlockPos::new(1, 64, 1),
+-                priority: TickPriority::Normal,
+-                value: &Block::REPEATER,
+-            },
+-            0,
+-        );
+-        saved.mark_dirty(true);
+-        level.write_chunks(vec![(pos, saved)]).await;
+-        level.chunk_saver.flush_all().await;
+-
+-        // Keeps the chunk loaded after the fetch gives up its own ticket.
+-        {
+-            let mut loading = level.chunk_loading.lock().unwrap();
+-            loading.add_force_ticket(pos);
+-            loading.send_change();
+-        }
+-        tokio::time::timeout(
+-            Duration::from_secs(5),
+-            level.get_or_fetch_chunk(pos, Arc::clone),
+-        )
+-        .await
+-        .expect("the saved chunk loads");
+-        assert!(level.chunks_with_scheduled_ticks.contains(&pos));
+-
+-        {
+-            let mut loading = level.chunk_loading.lock().unwrap();
+-            loading.remove_force_ticket(pos);
+-            loading.send_change();
+-        }
+-        tokio::time::timeout(Duration::from_secs(10), async {
+-            while level.chunks_with_scheduled_ticks.contains(&pos) {
+-                tokio::time::sleep(Duration::from_millis(20)).await;
+-            }
+-        })
+-        .await
+-        .expect("an unloaded chunk leaves the scheduled ticks");
+-        level.shutdown().await;
+-    }
+-
+     #[tokio::test]
+     async fn dimension_paths_26_2() {
+         let temp_dir = TempDir::new().unwrap();

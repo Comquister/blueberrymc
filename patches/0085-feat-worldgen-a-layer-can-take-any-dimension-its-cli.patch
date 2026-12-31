@@ -1,0 +1,515 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:20:57 -0300
+Subject: [PATCH 085/142] feat(worldgen): a layer can take any dimension, its
+ climate and its height
+
+A plugin's worldgen layer only reached the overworld. Now the engine asks per dimension type
+(`set_dimension_layer`, `dimension_layer`) and:
+
+- the climate table of the layer is read in every dimension, not only the overworld;
+- the layer may bring its own noise settings (`noise_settings`), so a Nether can be generated
+  taller than its 128 blocks. The bedrock roof follows, and so do the height rules of the
+  carvers. The dimension type the client gets does not change.
+
+Without a layer, or with one that keeps the defaults, every chunk is the vanilla one.
+`set_overworld_layer` and `overworld_layer` stay as shims until their callers have moved.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ .../src/generation/carver/mod.rs              |  47 ++++-
+ .../src/generation/generator/mod.rs           |  34 ++--
+ crates/pumpkin-world/src/generation/layer.rs  |  63 ++++--
+ crates/pumpkin-world/src/generation/mod.rs    |   8 +-
+ .../src/generation/proto_chunk_test/layer.rs  | 190 +++++++++++++++++-
+ crates/pumpkin-world/src/generation/relief.rs |   2 +-
+ 6 files changed, 300 insertions(+), 44 deletions(-)
+
+diff --git a/crates/pumpkin-world/src/generation/carver/mod.rs b/crates/pumpkin-world/src/generation/carver/mod.rs
+index 774bc2ec3..fa8272923 100644
+--- a/crates/pumpkin-world/src/generation/carver/mod.rs
++++ b/crates/pumpkin-world/src/generation/carver/mod.rs
+@@ -326,7 +326,7 @@ pub fn carve(chunk: &mut ProtoChunk, generator: &VanillaGenerator) {
+ 
+         let mut context = CarvingContext {
+             min_y: generator.dimension.min_y as i8,
+-            height: generator.dimension.logical_height as u16,
++            height: rule_height(generator),
+             random_config: &generator.random_config,
+             surface_noise: &generator.terrain_cache.surface_noise,
+             secondary_noise: &generator.terrain_cache.secondary_noise,
+@@ -349,6 +349,18 @@ pub fn carve(chunk: &mut ProtoChunk, generator: &VanillaGenerator) {
+     }
+ }
+ 
++/// The world height the surface rules count from: the generated height when the layer brings its own
++/// noise settings, else the logical height of the dimension (in the End noise stops below it).
++fn rule_height(generator: &VanillaGenerator) -> u16 {
++    generator
++        .layer
++        .as_deref()
++        .and_then(crate::generation::layer::WorldgenLayer::noise_settings)
++        .map_or(generator.dimension.logical_height as u16, |settings| {
++            settings.shape.height
++        })
++}
++
+ fn apply_carving_mask(run: &mut CarveRun, mask: &mask::CarvingMask) {
+     let chunk_x = run.chunk.x;
+     let chunk_z = run.chunk.z;
+@@ -540,7 +552,7 @@ fn with_carve_run_options<F>(
+     });
+     let mut context = CarvingContext {
+         min_y: generator.dimension.min_y as i8,
+-        height: generator.dimension.logical_height as u16,
++        height: rule_height(generator),
+         random_config: &generator.random_config,
+         surface_noise: &generator.terrain_cache.surface_noise,
+         secondary_noise: &generator.terrain_cache.secondary_noise,
+@@ -593,6 +605,37 @@ mod tests {
+         sequence: &WATER_SENSITIVE_RULES,
+     });
+ 
++    #[test]
++    fn the_rules_count_the_height_a_layer_generates() {
++        use crate::generation::generator::GeneratorInit;
++        use crate::generation::layer::{NoopLayer, WorldgenLayer};
++        use pumpkin_data::noise_settings::{GenerationShapeConfig, NoiseSettings};
++        use pumpkin_util::world_seed::Seed;
++
++        struct Tall;
++        impl WorldgenLayer for Tall {
++            fn noise_settings(&self) -> Option<&'static NoiseSettings> {
++                static TALL: NoiseSettings = NoiseSettings {
++                    shape: GenerationShapeConfig {
++                        height: 192,
++                        ..NoiseSettings::NETHER.shape
++                    },
++                    ..NoiseSettings::NETHER
++                };
++                Some(&TALL)
++            }
++        }
++
++        let vanilla = |dimension| rule_height(&VanillaGenerator::new(Seed(42), dimension));
++        let layered = |dimension, layer| {
++            rule_height(&VanillaGenerator::new_with_layer(Seed(42), dimension, layer))
++        };
++        assert_eq!(vanilla(Dimension::THE_NETHER), 128);
++        assert_eq!(vanilla(Dimension::THE_END), 256, "noise stops at 128 there");
++        assert_eq!(layered(Dimension::THE_END, std::sync::Arc::new(NoopLayer)), 256);
++        assert_eq!(layered(Dimension::THE_NETHER, std::sync::Arc::new(Tall)), 192);
++    }
++
+     #[test]
+     fn overworld_has_aquifer() {
+         with_carve_run(Dimension::OVERWORLD, |run| {
+diff --git a/crates/pumpkin-world/src/generation/generator/mod.rs b/crates/pumpkin-world/src/generation/generator/mod.rs
+index f8cc685c0..d5ae575e0 100644
+--- a/crates/pumpkin-world/src/generation/generator/mod.rs
++++ b/crates/pumpkin-world/src/generation/generator/mod.rs
+@@ -1188,6 +1188,8 @@ impl VanillaGenerator {
+     }
+ 
+     /// The generator of a layered world: the vanilla generator with `layer` on top. The layer's
++    /// [`climate_biomes`](crate::generation::layer::WorldgenLayer::climate_biomes),
++    /// [`noise_settings`](crate::generation::layer::WorldgenLayer::noise_settings),
+     /// [`noise_router`](crate::generation::layer::WorldgenLayer::noise_router),
+     /// [`surface_rule`](crate::generation::layer::WorldgenLayer::surface_rule), carvers and
+     /// [`terrain_shape`](crate::generation::layer::WorldgenLayer::terrain_shape) are read here, so
+@@ -1199,21 +1201,17 @@ impl VanillaGenerator {
+         dimension: Dimension,
+         layer: Arc<dyn crate::generation::layer::WorldgenLayer>,
+     ) -> Self {
+-        let climate = if dimension == Dimension::OVERWORLD {
+-            let entries: Vec<_> = layer
+-                .climate_biomes()
+-                .into_iter()
+-                .filter_map(|(name, p)| {
+-                    let name = name.strip_prefix("minecraft:").unwrap_or(&name).to_owned();
+-                    let biome = pumpkin_data::biome_extra::by_name(&name)
+-                        .or_else(|| pumpkin_data::chunk::Biome::from_name(&name))?;
+-                    Some((biome, p))
+-                })
+-                .collect();
+-            crate::biome::ClimateBiomeSupplier::new(&entries)
+-        } else {
+-            None
+-        };
++        let entries: Vec<_> = layer
++            .climate_biomes()
++            .into_iter()
++            .filter_map(|(name, p)| {
++                let name = name.strip_prefix("minecraft:").unwrap_or(&name).to_owned();
++                let biome = pumpkin_data::biome_extra::by_name(&name)
++                    .or_else(|| pumpkin_data::chunk::Biome::from_name(&name))?;
++                Some((biome, p))
++            })
++            .collect();
++        let climate = crate::biome::ClimateBiomeSupplier::new(&entries);
+         Self::build(seed, dimension, None, None, None, climate, Some(layer))
+     }
+ 
+@@ -1226,8 +1224,10 @@ impl VanillaGenerator {
+         climate: Option<crate::biome::ClimateBiomeSupplier>,
+         layer: Option<Arc<dyn crate::generation::layer::WorldgenLayer>>,
+     ) -> Self {
+-        let settings = settings_name
+-            .and_then(NoiseSettings::from_name)
++        let settings = layer
++            .as_deref()
++            .and_then(crate::generation::layer::WorldgenLayer::noise_settings)
++            .or_else(|| settings_name.and_then(NoiseSettings::from_name))
+             .unwrap_or_else(|| NoiseSettings::from_dimension(&dimension));
+         let surface_rule = layer
+             .as_deref()
+diff --git a/crates/pumpkin-world/src/generation/layer.rs b/crates/pumpkin-world/src/generation/layer.rs
+index 2f21f673f..c8c0dbb2d 100644
+--- a/crates/pumpkin-world/src/generation/layer.rs
++++ b/crates/pumpkin-world/src/generation/layer.rs
+@@ -7,9 +7,11 @@
+ //! Layers run on the generation threads and must be pure functions of the chunk position and the
+ //! world seed: the same chunk has to come out the same whatever the generation order.
+ 
++use std::sync::{Arc, Mutex, PoisonError};
++
+ use pumpkin_data::{
+-    BlockState, BlockStateId, carver::CarverConfig, material_rule::MaterialRule,
+-    noise_router::BaseNoiseRouters,
++    BlockState, BlockStateId, carver::CarverConfig, dimension::Dimension,
++    material_rule::MaterialRule, noise_router::BaseNoiseRouters, noise_settings::NoiseSettings,
+ };
+ 
+ use super::proto_chunk::ProtoChunk;
+@@ -53,34 +55,63 @@ pub struct ExtraFeature {
+     pub feature: PlacedFeatureWrapper,
+ }
+ 
+-type OverworldLayerFactory = std::sync::Arc<dyn Fn(u64) -> Option<std::sync::Arc<dyn WorldgenLayer>> + Send + Sync>;
++/// Builds the layer of a world from its seed; `None` leaves that world vanilla.
++pub type DimensionLayerFactory = Arc<dyn Fn(u64) -> Option<Arc<dyn WorldgenLayer>> + Send + Sync>;
+ 
+-static OVERWORLD_LAYER: std::sync::Mutex<Option<OverworldLayerFactory>> = std::sync::Mutex::new(None);
++/// One factory per dimension type, which is what comparing two [`Dimension`]s looks at.
++static DIMENSION_LAYERS: Mutex<Vec<(Dimension, DimensionLayerFactory)>> = Mutex::new(Vec::new());
+ 
+-/// Puts `factory`'s layer on top of the built-in `minecraft:overworld` (the factory gets the world
+-/// seed). Must run before the first chunk of the overworld is generated, and the same layer must
++/// Puts `factory`'s layer on top of `dimension`, in place of the one set before: on the built-in
++/// world and on the worlds of that type with a name of their own, unless they bring their own noise
++/// settings or biome source. Must run before the first chunk is generated, and the same layer must
+ /// be installed for the whole life of the world.
+-pub fn set_overworld_layer(factory: OverworldLayerFactory) {
+-    *OVERWORLD_LAYER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(factory);
++pub fn set_dimension_layer(dimension: &Dimension, factory: DimensionLayerFactory) {
++    let mut layers = DIMENSION_LAYERS
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner);
++    layers.retain(|(layered, _)| layered != dimension);
++    layers.push((dimension.clone(), factory));
+ }
+ 
+-/// The layer set with [`set_overworld_layer`] for a world with this `seed`, if any.
++/// The layer set with [`set_dimension_layer`] for a world of `dimension` with this `seed`, if any.
+ #[must_use]
+-pub fn overworld_layer(seed: u64) -> Option<std::sync::Arc<dyn WorldgenLayer>> {
+-    OVERWORLD_LAYER
++pub fn dimension_layer(dimension: &Dimension, seed: u64) -> Option<Arc<dyn WorldgenLayer>> {
++    let factory = DIMENSION_LAYERS
+         .lock()
+-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+-        .as_ref()
+-        .and_then(|factory| factory(seed))
++        .unwrap_or_else(PoisonError::into_inner)
++        .iter()
++        .find(|(layered, _)| layered == dimension)
++        .map(|(_, factory)| Arc::clone(factory))?;
++    factory(seed)
++}
++
++/// [`set_dimension_layer`] for the overworld.
++pub fn set_overworld_layer(factory: DimensionLayerFactory) {
++    set_dimension_layer(&Dimension::OVERWORLD, factory);
++}
++
++/// [`dimension_layer`] of the overworld.
++#[must_use]
++pub fn overworld_layer(seed: u64) -> Option<Arc<dyn WorldgenLayer>> {
++    dimension_layer(&Dimension::OVERWORLD, seed)
+ }
+ 
+ pub trait WorldgenLayer: Send + Sync {
+-    /// A climate table that replaces the vanilla overworld biome list: per entry the biome name
+-    /// and its `[temperature, humidity, continentalness, erosion, depth, weirdness, offset]`
++    /// A climate table that replaces the vanilla biome list of the dimension: per entry the biome
++    /// name and its `[temperature, humidity, continentalness, erosion, depth, weirdness, offset]`
+     /// ranges. Read once when the generator is built. Empty (the default) keeps the vanilla list.
+     fn climate_biomes(&self) -> Vec<(String, [(f32, f32); 7])> {
+         Vec::new()
+     }
++
++    /// Noise settings that replace the vanilla ones of the dimension: the generated height (within
++    /// the height of the dimension), the sea level, the blocks of the ground and of the sea. The
++    /// [`noise_router`](Self::noise_router) has to fill the same height. Read when the generator is
++    /// built. `None` (the default) keeps the vanilla settings.
++    fn noise_settings(&self) -> Option<&'static NoiseSettings> {
++        None
++    }
++
+     /// Full noise router replacement for the dimension (terrain density, caves, aquifers,
+     /// preliminary surface, multi-noise climate). Read once when the generator is built.
+     /// When `Some`, replaces the vanilla router directly and skips [`terrain_shape`](Self::terrain_shape).
+diff --git a/crates/pumpkin-world/src/generation/mod.rs b/crates/pumpkin-world/src/generation/mod.rs
+index 726cb2b09..9324c6589 100644
+--- a/crates/pumpkin-world/src/generation/mod.rs
++++ b/crates/pumpkin-world/src/generation/mod.rs
+@@ -75,11 +75,9 @@ pub fn get_world_gen_with_all_settings(
+         Box::new(generator::WorldGenerator::Flat(Box::new(
+             generator::flat::FlatGenerator::new(seed, dimension, flat_layers, flat_biome),
+         )))
+-    } else if let Some(layer) = (dimension == Dimension::OVERWORLD
+-        && generator_settings.is_none()
+-        && biome_source.is_none())
+-    .then(|| layer::overworld_layer(seed.0))
+-    .flatten()
++    } else if let Some(layer) = (generator_settings.is_none() && biome_source.is_none())
++        .then(|| layer::dimension_layer(&dimension, seed.0))
++        .flatten()
+     {
+         Box::new(generator::WorldGenerator::Noise(std::sync::Arc::new(
+             VanillaGenerator::new_with_layer(seed, dimension, layer),
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs b/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
+index bd8babbbb..9ac53d839 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
+@@ -3,16 +3,24 @@
+ //! The worldgen layer hook must leave vanilla generation untouched when absent or empty, and
+ //! must be able to rewrite biomes when it is not.
+ 
+-use std::sync::Arc;
++use std::sync::{Arc, LazyLock};
+ 
++use pumpkin_data::Block;
+ use pumpkin_data::chunk::Biome;
+ use pumpkin_data::dimension::Dimension;
++use pumpkin_data::noise_router::{
++    BaseNoiseFunctionComponent, BaseNoiseRouter, BaseNoiseRouters, GradientData,
++    NETHER_BASE_NOISE_ROUTER,
++};
++use pumpkin_data::noise_settings::{GenerationShapeConfig, NoiseSettings};
+ use pumpkin_util::world_seed::Seed;
+ 
+ use super::stage_parity::TestBlockRegistry;
+ use crate::chunk_system::{Chunk, StagedChunkEnum, generate_single_chunk};
+-use crate::generation::layer::{NoopLayer, WorldgenLayer};
+-use crate::generation::{generator::WorldGenerator, get_world_gen, proto_chunk::ProtoChunk};
++use crate::generation::generator::{GeneratorInit, VanillaGenerator, WorldGenerator};
++use crate::generation::layer::{NoopLayer, WorldgenLayer, dimension_layer, set_dimension_layer};
++use crate::generation::relief::copy_component;
++use crate::generation::{get_world_gen, get_world_gen_with_settings, proto_chunk::ProtoChunk};
+ 
+ const SEED: u64 = 0;
+ const CHUNKS: [(i32, i32); 6] = [(0, 0), (5, -3), (-12, 40), (3, -7), (100, 100), (-64, -64)];
+@@ -41,6 +49,87 @@ impl WorldgenLayer for FillWith {
+     }
+ }
+ 
++/// Answers every climate with the warped forest.
++struct OnlyWarped;
++
++impl WorldgenLayer for OnlyWarped {
++    fn climate_biomes(&self) -> Vec<(String, [(f32, f32); 7])> {
++        vec![("minecraft:warped_forest".to_owned(), [(-1.0, 1.0); 7])]
++    }
++}
++
++/// The vanilla Nether with its roof at Y 192.
++struct Tall192;
++
++impl WorldgenLayer for Tall192 {
++    fn noise_settings(&self) -> Option<&'static NoiseSettings> {
++        static TALL: NoiseSettings = NoiseSettings {
++            shape: GenerationShapeConfig {
++                height: 192,
++                ..NoiseSettings::NETHER.shape
++            },
++            ..NoiseSettings::NETHER
++        };
++        Some(&TALL)
++    }
++
++    /// The vanilla router closes the roof between Y 104 and Y 128: this copy does it 64 higher.
++    fn noise_router(&self) -> Option<&'static BaseNoiseRouters> {
++        static TALL: LazyLock<BaseNoiseRouters> = LazyLock::new(|| {
++            let vanilla = NETHER_BASE_NOISE_ROUTER;
++            let stack = vanilla.noise.full_component_stack.iter();
++            let raised = stack.map(|component| match component {
++                BaseNoiseFunctionComponent::Gradient { data } if data.from_coordinate == 104 => {
++                    BaseNoiseFunctionComponent::Gradient {
++                        data: Box::leak(Box::new(GradientData {
++                            axis: data.axis,
++                            tiling: data.tiling,
++                            from_coordinate: 168,
++                            to_coordinate: 192,
++                            from_value: data.from_value,
++                            to_value: data.to_value,
++                        })),
++                    }
++                }
++                other => copy_component(other),
++            });
++            BaseNoiseRouters {
++                noise: BaseNoiseRouter {
++                    full_component_stack: Vec::leak(raised.collect()),
++                    ..vanilla.noise
++                },
++                ..vanilla
++            }
++        });
++        Some(&TALL)
++    }
++}
++
++/// The generator a world of `dimension` gets: the vanilla one, with `layer` on top if given.
++fn world_gen_of(dimension: Dimension, layer: Option<Arc<dyn WorldgenLayer>>) -> WorldGenerator {
++    WorldGenerator::Noise(Arc::new(match layer {
++        Some(layer) => VanillaGenerator::new_with_layer(Seed(SEED), dimension, layer),
++        None => VanillaGenerator::new(Seed(SEED), dimension),
++    }))
++}
++
++fn layered(dimension: Dimension, layer: impl WorldgenLayer + 'static) -> WorldGenerator {
++    world_gen_of(dimension, Some(Arc::new(layer)))
++}
++
++fn surface_chunk(world_gen: &WorldGenerator, x: i32, z: i32) -> Box<ProtoChunk> {
++    let stage = StagedChunkEnum::Surface;
++    let Chunk::Proto(chunk) = generate_single_chunk(world_gen, &TestBlockRegistry, x, z, stage)
++    else {
++        panic!("surface stage returns a proto chunk");
++    };
++    chunk
++}
++
++fn block_at(chunk: &ProtoChunk, x: i32, y: i32, z: i32) -> &'static Block {
++    chunk.get_block_state_raw(x, y, z).to_block()
++}
++
+ fn world_gen(layer: Option<Arc<dyn WorldgenLayer>>) -> WorldGenerator {
+     let mut world_gen = *get_world_gen(
+         Seed(SEED),
+@@ -114,6 +203,101 @@ fn noop_layer_leaves_biomes_identical() {
+     }
+ }
+ 
++#[test]
++fn noop_layer_leaves_the_nether_identical() {
++    let plain = world_gen_of(Dimension::THE_NETHER, None);
++    let noop = layered(Dimension::THE_NETHER, NoopLayer);
++    for (x, z) in CHUNKS {
++        assert_eq!(
++            chunk_hash(&plain, x, z),
++            chunk_hash(&noop, x, z),
++            "Nether chunk ({x}, {z}) differs with the no-op layer"
++        );
++    }
++}
++
++// The table of layers is global: tests may only put `NoopLayer` on a real dimension, which the
++// others cannot tell from no layer, and never one on the Nether.
++#[test]
++fn a_layer_registered_for_one_dimension_stays_there() {
++    set_dimension_layer(&Dimension::THE_END, Arc::new(|_| Some(Arc::new(NoopLayer))));
++    assert!(dimension_layer(&Dimension::THE_END, 1).is_some());
++    assert!(dimension_layer(&Dimension::THE_NETHER, 1).is_none());
++}
++
++#[test]
++fn a_registered_layer_reaches_the_generator_of_every_world_of_that_type() {
++    let build = |dimension, settings| {
++        let world_gen = get_world_gen_with_settings(
++            Seed(SEED),
++            dimension,
++            false,
++            Vec::new(),
++            String::new(),
++            settings,
++        );
++        let WorldGenerator::Noise(generator) = *world_gen else {
++            unreachable!()
++        };
++        generator.layer.is_some()
++    };
++    let test_type = Dimension {
++        id: 200,
++        ..Dimension::THE_END
++    };
++    assert!(!build(test_type.clone(), None));
++
++    set_dimension_layer(&test_type, Arc::new(|_| Some(Arc::new(NoopLayer))));
++    assert!(build(test_type.clone(), None));
++    // A world of ours has its own name and the type of a built-in dimension.
++    let named = Dimension {
++        minecraft_name: "blueberry:named",
++        ..test_type.clone()
++    };
++    assert!(build(named, None));
++    assert!(
++        !build(test_type.clone(), Some("minecraft:end")),
++        "a world that names its noise settings keeps them"
++    );
++
++    set_dimension_layer(&test_type, Arc::new(|_| None));
++    assert!(!build(test_type, None), "the last factory set wins");
++}
++
++#[test]
++fn the_climate_table_of_a_nether_layer_is_used() {
++    let warped = Biome::WARPED_FOREST.id;
++    let world_gen = layered(Dimension::THE_NETHER, OnlyWarped);
++    assert!(
++        biomes_of(&world_gen, 0, 0)
++            .iter()
++            .all(|&cell| cell == warped)
++    );
++    let vanilla = world_gen_of(Dimension::THE_NETHER, None);
++    assert!(
++        CHUNKS
++            .iter()
++            .any(|&(x, z)| biomes_of(&vanilla, x, z).iter().any(|&cell| cell != warped)),
++        "the sampled chunks are warped forest in vanilla too, pick others"
++    );
++}
++
++#[test]
++fn a_taller_nether_closes_at_the_new_roof() {
++    let chunk = surface_chunk(&layered(Dimension::THE_NETHER, Tall192), 0, 0);
++    let columns = || (0..16).flat_map(|x| (0..16).map(move |z| (x, z)));
++    assert!(columns().all(|(x, z)| block_at(&chunk, x, 191, z) == &Block::BEDROCK));
++    assert!(columns().all(|(x, z)| block_at(&chunk, x, 192, z) == &Block::AIR));
++    assert!(
++        columns().all(|(x, z)| (123..128).all(|y| block_at(&chunk, x, y, z) != &Block::BEDROCK)),
++        "the vanilla roof is still there"
++    );
++    assert!(
++        columns().any(|(x, z)| (128..186).any(|y| block_at(&chunk, x, y, z) != &Block::AIR)),
++        "no terrain above the vanilla roof"
++    );
++}
++
+ #[test]
+ fn layer_hook_replaces_biomes() {
+     let to = Biome::FOREST.id;
+diff --git a/crates/pumpkin-world/src/generation/relief.rs b/crates/pumpkin-world/src/generation/relief.rs
+index 89a264b75..0d0f9f4bc 100644
+--- a/crates/pumpkin-world/src/generation/relief.rs
++++ b/crates/pumpkin-world/src/generation/relief.rs
+@@ -297,7 +297,7 @@ fn copy_noise_id(id: &DoublePerlinNoiseParameters) -> DoublePerlinNoiseParameter
+ 
+ /// Field-by-field copy of a component (the generated types are not `Clone`); every payload is an
+ /// index, a number or a `&'static` table.
+-fn copy_component(component: &Component) -> Component {
++pub(super) fn copy_component(component: &Component) -> Component {
+     match component {
+         Component::Beardifier => Component::Beardifier,
+         Component::BlendAlpha => Component::BlendAlpha,

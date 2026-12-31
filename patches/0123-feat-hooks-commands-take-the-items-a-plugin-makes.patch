@@ -1,0 +1,324 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:27:25 +0000
+Subject: [PATCH 123/142] feat(hooks): commands take the items a plugin makes
+
+A plugin registers a provider for a namespace (content:rubi). The item and
+item-filter arguments of /give, /clear, /item and the like ask it when an id is
+not in the registry, and the client asks the server for the ids to complete.
+With no provider nothing changes.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommTMx5RAJW57wanvqRd
+---
+ .../src/argument_types/item.rs                | 93 ++++++++++++++++---
+ .../src/argument_types/item_predicate.rs      | 35 +++++--
+ crates/pumpkin-data/src/custom_items.rs       | 85 +++++++++++++++++
+ crates/pumpkin-data/src/lib.rs                |  3 +
+ 4 files changed, 198 insertions(+), 18 deletions(-)
+ create mode 100644 crates/pumpkin-data/src/custom_items.rs
+
+diff --git a/crates/pumpkin-command/src/argument_types/item.rs b/crates/pumpkin-command/src/argument_types/item.rs
+index 29025e88e..3b7099269 100644
+--- a/crates/pumpkin-command/src/argument_types/item.rs
++++ b/crates/pumpkin-command/src/argument_types/item.rs
+@@ -1,6 +1,8 @@
+ use pumpkin_data::data_component::DataComponent;
+ use pumpkin_data::data_component_impl::{DataComponentImpl, read_data};
++use pumpkin_data::custom_items;
+ use pumpkin_data::item::Item;
++use pumpkin_protocol::java::client::play::SuggestionProviders;
+ use pumpkin_data::item_stack::ItemStack;
+ use pumpkin_data::translation;
+ use pumpkin_util::identifier::Identifier;
+@@ -113,19 +115,33 @@ impl<S: crate::source::CommandSource> ArgumentType<S> for ItemStackArgumentType
+             }
+         }
+         let raw_id = &reader.string()[start..reader.cursor()];
+-        let item = Item::from_registry_key(raw_id).ok_or_else(|| {
+-            let full_name = if raw_id.contains(':') {
+-                raw_id.to_string()
+-            } else {
+-                format!("minecraft:{raw_id}")
+-            };
+-            ERROR_UNKNOWN_ITEM.create(reader, TextComponent::text(full_name))
+-        })?;
+-
+-        let mut stack = ItemStack::new(1, item);
++        let (mut stack, custom) = match Item::from_registry_key(raw_id) {
++            Some(item) => (ItemStack::new(1, item), false),
++            // Not in the game's registry: an item a plugin makes (`content:cd_jukebox`).
++            None => match custom_items::make(raw_id) {
++                Some(stack) => (stack, true),
++                None => {
++                    let full_name = if raw_id.contains(':') {
++                        raw_id.to_string()
++                    } else {
++                        format!("minecraft:{raw_id}")
++                    };
++                    return Err(ERROR_UNKNOWN_ITEM.create(reader, TextComponent::text(full_name)));
++                }
++            },
++        };
+ 
+         if reader.peek() == Some('[') {
+-            stack.patch = read_components(reader)?;
++            let patch = read_components(reader)?;
++            if custom {
++                // What the player writes wins over what the item has.
++                for (component, value) in patch {
++                    stack.patch.retain(|(have, _)| *have != component);
++                    stack.patch.push((component, value));
++                }
++            } else {
++                stack.patch = patch;
++            }
+         }
+ 
+         Ok(stack)
+@@ -140,7 +156,27 @@ impl<S: crate::source::CommandSource> ArgumentType<S> for ItemStackArgumentType
+         _context: &CommandContext<S>,
+         builder: SuggestionsBuilder,
+     ) -> Suggestions {
+-        builder.build()
++        if !custom_items::any() {
++            return builder.build();
++        }
++        // The client asks the server instead of using its own list (see below), so this one has to
++        // hold the game's items as well. Only the id is completed, never the `[components]`.
++        if builder.remaining().contains('[') {
++            return builder.build();
++        }
++        builder
++            .filter_and_suggest_iter(
++                (0u16..)
++                    .map_while(Item::from_id)
++                    .map(|item| format!("minecraft:{}", item.registry_key))
++                    .chain(custom_items::ids()),
++            )
++            .build()
++    }
++
++    /// With custom items the client cannot know every id, so it asks the server.
++    fn override_suggestion_providers(&self) -> Option<SuggestionProviders> {
++        custom_items::any().then_some(SuggestionProviders::AskServer)
+     }
+ }
+ 
+@@ -162,6 +198,39 @@ mod test {
+         ArgumentType::<DummySource>::parse(&ItemStackArgumentType, &mut StringReader::new(input))
+     }
+ 
++    struct Plugin;
++
++    impl custom_items::CustomItems for Plugin {
++        fn ids(&self) -> Vec<String> {
++            vec!["parsetest:ruby".to_owned()]
++        }
++
++        fn make(&self, id: &str) -> Option<ItemStack> {
++            (id == "parsetest:ruby").then(|| ItemStack::new(1, &Item::EMERALD))
++        }
++
++        fn identify(&self, stack: &ItemStack) -> Option<String> {
++            (stack.get_item().id == Item::EMERALD.id).then(|| "parsetest:ruby".to_owned())
++        }
++    }
++
++    #[test]
++    fn an_item_a_plugin_makes_parses_beside_the_games_and_components_win() {
++        custom_items::register("parsetest", std::sync::Arc::new(Plugin));
++        let stack = parse("parsetest:ruby").unwrap();
++        assert_eq!(stack.get_item().id, Item::EMERALD.id);
++        assert!(parse("parsetest:nothing").is_err());
++        assert!(parse("parsetest:ruby[max_stack_size=3]").unwrap().patch.iter().any(|(c, _)| *c == DataComponent::MaxStackSize));
++        assert!(parse("stick").is_ok(), "the game's own ids still work");
++        let predicate = crate::argument_types::item_predicate::ItemPredicateArgumentType;
++        let mut reader = StringReader::new("parsetest:ruby");
++        let predicate = ArgumentType::<DummySource>::parse(&predicate, &mut reader).unwrap();
++        assert!(predicate.test(&stack));
++        assert!(!predicate.test(&ItemStack::new(1, &Item::STICK)));
++        custom_items::unregister("parsetest");
++        assert!(parse("parsetest:ruby").is_err());
++    }
++
+     #[test]
+     fn components_with_slashes_parse() {
+         let stack = parse("salmon_spawn_egg[salmon/size=\"large\",!max_stack_size]").unwrap();
+diff --git a/crates/pumpkin-command/src/argument_types/item_predicate.rs b/crates/pumpkin-command/src/argument_types/item_predicate.rs
+index 993cc0d5d..9c78a032c 100644
+--- a/crates/pumpkin-command/src/argument_types/item_predicate.rs
++++ b/crates/pumpkin-command/src/argument_types/item_predicate.rs
+@@ -1,4 +1,6 @@
++use pumpkin_data::custom_items;
+ use pumpkin_data::item::Item;
++use pumpkin_protocol::java::client::play::SuggestionProviders;
+ use pumpkin_data::item_stack::ItemStack;
+ use pumpkin_data::tag::{RegistryKey, get_tag_ids};
+ use pumpkin_data::translation;
+@@ -25,6 +27,8 @@ pub const ERROR_UNKNOWN_TAG: CommandErrorType<1> = CommandErrorType::new(
+ pub enum ItemPredicate {
+     Item(&'static Item),
+     Tag(Vec<u16>),
++    /// An item a plugin makes (`content:cd_jukebox`), by its whole id.
++    Custom(String),
+     Any,
+ }
+ 
+@@ -35,6 +39,7 @@ impl ItemPredicate {
+             Self::Any => true,
+             Self::Item(item) => stack.get_item().id == item.id,
+             Self::Tag(tag) => tag.contains(&stack.get_item().id),
++            Self::Custom(id) => custom_items::identify(stack).is_some_and(|have| have.eq_ignore_ascii_case(id)),
+         }
+     }
+ }
+@@ -104,11 +109,15 @@ impl<S: crate::source::CommandSource> ArgumentType<S> for ItemPredicateArgumentT
+             };
+             let stripped = normalized.strip_prefix("minecraft:").unwrap_or(&normalized);
+ 
+-            let item = Item::from_registry_key(&normalized)
+-                .or_else(|| Item::from_registry_key(stripped))
+-                .ok_or_else(|| {
+-                    ERROR_UNKNOWN_ITEM.create(reader, TextComponent::text(normalized))
+-                })?;
++            let item = Item::from_registry_key(&normalized).or_else(|| Item::from_registry_key(stripped));
++            let Some(item) = item else {
++                if custom_items::make(item_str).is_some() {
++                    let id = item_str.to_owned();
++                    skip_components_and_nbt(reader);
++                    return Ok(ItemPredicate::Custom(id));
++                }
++                return Err(ERROR_UNKNOWN_ITEM.create(reader, TextComponent::text(normalized)));
++            };
+ 
+             skip_components_and_nbt(reader);
+ 
+@@ -134,7 +143,21 @@ impl<S: crate::source::CommandSource> ArgumentType<S> for ItemPredicateArgumentT
+         _context: &CommandContext<S>,
+         builder: SuggestionsBuilder,
+     ) -> Suggestions {
+-        builder.build()
++        if !custom_items::any() || builder.remaining().starts_with('#') {
++            return builder.build();
++        }
++        builder
++            .filter_and_suggest_iter(
++                (0u16..)
++                    .map_while(Item::from_id)
++                    .map(|item| format!("minecraft:{}", item.registry_key))
++                    .chain(custom_items::ids()),
++            )
++            .build()
++    }
++
++    fn override_suggestion_providers(&self) -> Option<SuggestionProviders> {
++        custom_items::any().then_some(SuggestionProviders::AskServer)
+     }
+ }
+ 
+diff --git a/crates/pumpkin-data/src/custom_items.rs b/crates/pumpkin-data/src/custom_items.rs
+new file mode 100644
+index 000000000..dd5a5a9d8
+--- /dev/null
++++ b/crates/pumpkin-data/src/custom_items.rs
+@@ -0,0 +1,85 @@
++//! Items that are not in the game's registry but that a plugin makes: `content:cd_jukebox`.
++//!
++//! The registry only knows the vanilla items, so a command (`/give`, `/clear`, `/item replace`)
++//! cannot name an item a plugin made out of one of them (a vanilla material with its own model,
++//! name and components). A plugin registers a [`CustomItems`] provider for a namespace; the command
++//! arguments ask it when an id is not vanilla, and list its ids when the player presses tab. With no
++//! provider nothing here costs more than one atomic load.
++
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, PoisonError, RwLock};
++
++use crate::item_stack::ItemStack;
++
++/// What a plugin tells the commands about its items. Ids are whole (`content:cd_jukebox`).
++pub trait CustomItems: Send + Sync {
++    /// Every id the provider has now (it may change: a reload adds and removes items).
++    fn ids(&self) -> Vec<String>;
++    /// One of the item, or `None` for an id it does not have.
++    fn make(&self, id: &str) -> Option<ItemStack>;
++    /// The id of a stack that is one of these items; `None` for any other stack.
++    fn identify(&self, stack: &ItemStack) -> Option<String>;
++}
++
++static ANY: AtomicBool = AtomicBool::new(false);
++static PROVIDERS: RwLock<Vec<(String, Arc<dyn CustomItems>)>> = RwLock::new(Vec::new());
++
++/// Registers (or replaces) the provider of `namespace`.
++pub fn register(namespace: &str, provider: Arc<dyn CustomItems>) {
++    let mut all = PROVIDERS.write().unwrap_or_else(PoisonError::into_inner);
++    all.retain(|(name, _)| name != namespace);
++    all.push((namespace.to_owned(), provider));
++    ANY.store(true, Ordering::Release);
++}
++
++/// Removes the provider of `namespace` (a plugin that unloads).
++pub fn unregister(namespace: &str) {
++    let mut all = PROVIDERS.write().unwrap_or_else(PoisonError::into_inner);
++    all.retain(|(name, _)| name != namespace);
++    ANY.store(!all.is_empty(), Ordering::Release);
++}
++
++/// Whether any provider is registered (callers skip the work when none is).
++#[must_use]
++pub fn any() -> bool {
++    ANY.load(Ordering::Acquire)
++}
++
++fn provider_of(id: &str) -> Option<Arc<dyn CustomItems>> {
++    let namespace = id.split_once(':')?.0;
++    PROVIDERS
++        .read()
++        .unwrap_or_else(PoisonError::into_inner)
++        .iter()
++        .find(|(name, _)| name == namespace)
++        .map(|(_, provider)| Arc::clone(provider))
++}
++
++/// One of the item `id` (`namespace:name`), if a provider has it.
++#[must_use]
++pub fn make(id: &str) -> Option<ItemStack> {
++    if !any() {
++        return None;
++    }
++    provider_of(id)?.make(id)
++}
++
++/// The whole id of a custom stack, if one of the providers says it is theirs.
++#[must_use]
++pub fn identify(stack: &ItemStack) -> Option<String> {
++    if !any() {
++        return None;
++    }
++    let all = PROVIDERS.read().unwrap_or_else(PoisonError::into_inner);
++    all.iter().find_map(|(_, provider)| provider.identify(stack))
++}
++
++/// Every id of every provider, for the suggestions of a command.
++#[must_use]
++pub fn ids() -> Vec<String> {
++    if !any() {
++        return Vec::new();
++    }
++    let all = PROVIDERS.read().unwrap_or_else(PoisonError::into_inner);
++    all.iter().flat_map(|(_, provider)| provider.ids()).collect()
++}
+diff --git a/crates/pumpkin-data/src/lib.rs b/crates/pumpkin-data/src/lib.rs
+index 94420e686..a773c33d6 100644
+--- a/crates/pumpkin-data/src/lib.rs
++++ b/crates/pumpkin-data/src/lib.rs
+@@ -28,6 +28,9 @@ pub mod item;
+ #[cfg(feature = "item")]
+ pub mod item_stack;
+ 
++#[cfg(feature = "item")]
++pub mod custom_items;
++
+ #[cfg(feature = "packet")]
+ #[rustfmt::skip]
+ #[path = "generated/packet.rs"]

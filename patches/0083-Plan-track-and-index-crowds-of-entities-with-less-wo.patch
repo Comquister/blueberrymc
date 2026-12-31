@@ -1,0 +1,2099 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 11:03:13 -0300
+Subject: [PATCH 083/142] Plan, track and index crowds of entities with less
+ work
+
+With 300 players apart the tick went through ten thousand entities several times, one
+thread at a time in places, and shared locks held the threads back.
+
+- Entities are sorted into ticking, idling, primed TNT and the rest in one parallel visit.
+  Mobs that skip the tick no longer enter the island plan.
+- The column planner gets each reach already turned into columns, and only looks up by id
+  who is linked or writes passively.
+- `BlockReader` keeps the chunk between block reads of one entity (collisions, fluids,
+  blocks it stands in).
+- Entities that may stop others are found by a flag in the index, bounds that stay within
+  the filed cells take no write lock, and searches as tall as the world only visit the
+  layers in use.
+- Players who move inside a chunk section are checked for who they came to see every 4
+  ticks. Vanilla waits for the next section. A batch of chunks is one walk over entities.
+- Block changes reach the mobs' navigation once per tick instead of a walk over every mob
+  per block.
+- The natural spawn footprint is updated by what changed, and chunks ask only the players
+  of nearby areas for their mob cap.
+- The biome of a chunk section with a single quart biome is not worked out per block.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/pumpkin-core/src/entity/mob/mod.rs     |  49 +++
+ crates/pumpkin-core/src/entity/mod.rs         |  37 ++-
+ crates/pumpkin-core/src/entity/type.rs        |  91 ++++--
+ crates/pumpkin-core/src/world/block_reader.rs |  58 ++++
+ .../src/world/entities/entity_index.rs        | 196 ++++++++----
+ .../src/world/entities/entity_islands.rs      | 139 +++++---
+ .../src/world/entities/entity_tracker.rs      |  59 ++--
+ crates/pumpkin-core/src/world/mod.rs          | 296 ++++++++++++------
+ .../src/world/spawner/natural_spawner.rs      |  93 ++++--
+ crates/pumpkin-core/src/world/tests/mod.rs    |  50 ++-
+ .../src/biome/cached_chunk_resolver.rs        | 189 ++++++-----
+ 11 files changed, 863 insertions(+), 394 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/world/block_reader.rs
+
+diff --git a/crates/pumpkin-core/src/entity/mob/mod.rs b/crates/pumpkin-core/src/entity/mob/mod.rs
+index a4f692e11..e05b44f59 100644
+--- a/crates/pumpkin-core/src/entity/mob/mod.rs
++++ b/crates/pumpkin-core/src/entity/mob/mod.rs
+@@ -526,6 +526,20 @@ impl MobEntity {
+         self.process_navigation_updates();
+     }
+ 
++    /// Tells the mob about the blocks that changed since the last call, with their sequences.
++    pub(crate) fn on_navigation_blocks_changed(&self, changes: &[(BlockPos, u64)], world: Uuid) {
++        let has_no_path = self
++            .navigator
++            .try_lock()
++            .is_ok_and(|navigator| navigator.get_path().is_none());
++        if has_no_path {
++            return;
++        }
++        for &(position, sequence) in changes {
++            self.on_navigation_block_changed(position, world, sequence);
++        }
++    }
++
+     pub(crate) fn process_navigation_updates(&self) {
+         if self.pending_navigation_updates.is_empty() {
+             return;
+@@ -4644,6 +4658,41 @@ mod navigation_update_tests {
+         Ok(())
+     }
+ 
++    #[tokio::test]
++    async fn block_changes_reach_routes_and_skip_mobs_without_one() -> TestResult {
++        let folder = tempfile::tempdir()?;
++        let world = world(&folder);
++        let routed = mob(world.clone());
++        let resting = mob(world.clone());
++        resting
++            .navigator
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .stop();
++        let sequence = world
++            .navigation_change_sequence
++            .fetch_add(2, Ordering::AcqRel);
++        let changes = [
++            (BlockPos::new(400, 64, 0), sequence + 1),
++            (BlockPos::new(4, 64, 0), sequence + 2),
++        ];
++        for mob in [&routed, &resting] {
++            mob.on_navigation_blocks_changed(&changes, world.uuid);
++            assert!(mob.pending_navigation_updates.is_empty());
++        }
++        let next_node = |mob: &MobEntity| {
++            mob.navigator
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .get_path()
++                .map(Path::get_next_node_index)
++        };
++        world.level.shutdown().await;
++        assert_eq!(next_node(&routed), Some(0));
++        assert_eq!(next_node(&resting), None);
++        Ok(())
++    }
++
+     struct Probe(MobEntity);
+ 
+     impl Mob for Probe {
+diff --git a/crates/pumpkin-core/src/entity/mod.rs b/crates/pumpkin-core/src/entity/mod.rs
+index acd4a6fab..18751d8dd 100644
+--- a/crates/pumpkin-core/src/entity/mod.rs
++++ b/crates/pumpkin-core/src/entity/mod.rs
+@@ -2,6 +2,7 @@ use crate::block::blocks::bubble_column;
+ use crate::block::entities::piston;
+ use crate::plugin::api::events::entity::entity_teleport::EntityTeleportEvent;
+ use crate::plugin::api::events::player::player_teleport::TeleportCause;
++use crate::world::block_reader::BlockReader;
+ use crate::{
+     entity::{
+         ai::brain::memory::codec::{block_pos_from_tag, block_pos_to_tag},
+@@ -1973,7 +1974,7 @@ pub struct Entity {
+     /// Vanilla `tickCount`: ticks since the entity was created.
+     pub tick_count: AtomicI32,
+ 
+-    pub current_biome: ArcSwap<&'static Biome>,
++    pub current_biome: AtomicCell<&'static Biome>,
+     pub last_biome_update_pos: AtomicCell<BlockPos>,
+ 
+     pub portal_cooldown: AtomicU32,
+@@ -2096,7 +2097,9 @@ impl EntityVelocity {
+ /// Entity bounds that keep the world's spatial queries current when written.
+ pub struct EntityBoundingBox {
+     value: AtomicCell<BoundingBox>,
+-    index: std::sync::RwLock<std::sync::Weak<crate::world::EntityIndex>>,
++    /// Every move reads this, so it is held outright: upgrading a `Weak` writes to a counter all
++    /// entities share.
++    index: std::sync::RwLock<Arc<crate::world::EntityIndex>>,
+     is_player: bool,
+     entity_id: i32,
+ }
+@@ -2105,7 +2108,7 @@ impl EntityBoundingBox {
+     fn new(world: &World, entity_id: i32, entity_type: &EntityType, bounds: BoundingBox) -> Self {
+         Self {
+             value: AtomicCell::new(bounds),
+-            index: std::sync::RwLock::new(Arc::downgrade(&world.entity_index)),
++            index: std::sync::RwLock::new(world.entity_index.clone()),
+             is_player: entity_type == &EntityType::PLAYER,
+             entity_id,
+         }
+@@ -2123,14 +2126,10 @@ impl EntityBoundingBox {
+             .index
+             .read()
+             .unwrap_or_else(std::sync::PoisonError::into_inner);
+-        if let Some(index) = index.upgrade() {
+-            if self.is_player {
+-                index.set_player_bounds(self.entity_id, &self.value, bounds);
+-            } else {
+-                index.set_bounds(self.entity_id, &self.value, bounds);
+-            }
++        if self.is_player {
++            index.set_player_bounds(self.entity_id, &self.value, bounds);
+         } else {
+-            self.value.store(bounds);
++            index.set_bounds(self.entity_id, &self.value, bounds);
+         }
+     }
+ 
+@@ -2139,7 +2138,7 @@ impl EntityBoundingBox {
+             .index
+             .write()
+             .unwrap_or_else(std::sync::PoisonError::into_inner);
+-        *owner = Arc::downgrade(index);
++        owner.clone_from(index);
+         if self.is_player {
+             index.set_player_bounds(self.entity_id, &self.value, self.value.load());
+         } else {
+@@ -2343,7 +2342,7 @@ impl Entity {
+             last_crystal_sound_play_tick: AtomicI32::new(0),
+             age: AtomicI32::new(0),
+             tick_count: AtomicI32::new(0),
+-            current_biome: ArcSwap::new(Arc::new(current_biome)),
++            current_biome: AtomicCell::new(current_biome),
+             last_biome_update_pos: AtomicCell::new(BlockPos::new(floor_x, floor_y, floor_z)),
+             portal_cooldown: AtomicU32::new(0),
+             portal_manager: std::sync::Mutex::new(None),
+@@ -2386,8 +2385,7 @@ impl Entity {
+     /// Called when the entity changes dimensions (e.g., through a nether portal).
+     pub fn set_world(&self, world: Arc<World>) {
+         let block_pos = self.block_pos.load();
+-        let biome = world.level.get_biome(&block_pos);
+-        self.current_biome.store(Arc::new(biome));
++        self.current_biome.store(world.level.get_biome(&block_pos));
+         self.last_biome_update_pos.store(block_pos);
+         self.bounding_box.set_index(&world.entity_index);
+         self.world.store(world);
+@@ -2809,8 +2807,7 @@ impl Entity {
+                 self.block_pos.store(new_bp);
+ 
+                 let world = self.world.load();
+-                let biome = world.level.get_biome(&new_bp);
+-                self.current_biome.store(Arc::new(biome));
++                self.current_biome.store(world.level.get_biome(&new_bp));
+                 self.last_biome_update_pos.store(new_bp);
+ 
+                 let chunk_pos = self.chunk_pos.load();
+@@ -3115,7 +3112,7 @@ impl Entity {
+         caller: &dyn EntityBase,
+     ) -> Vec<BoundingBox> {
+         let mut collisions = Vec::new();
+-        for entity in self.world.load().get_all_at_box(test_area) {
++        for entity in self.world.load().get_collidable_at_box(test_area) {
+             let other = entity.get_entity();
+             if other.entity_id != self.entity_id
+                 && !entity.is_spectator()
+@@ -3447,9 +3444,10 @@ impl Entity {
+         // `isAffectedByBlocks` still runs block-inside effects (e.g. Vex).
+         let can_suffocate = !self.no_physics.load(Relaxed);
+         let mut suffocating = false;
++        let mut blocks = BlockReader::new(&world);
+ 
+         for pos in BlockPos::iterate(min, max) {
+-            let (block, state) = world.get_block_and_state(&pos);
++            let (block, state) = blocks.block_and_state(&pos);
+             if state.is_air() {
+                 continue;
+             }
+@@ -3558,13 +3556,14 @@ impl Entity {
+         let max = bounding_box.max_block_pos();
+ 
+         let world = self.world.load();
++        let mut blocks = BlockReader::new(&world);
+ 
+         for x in min.0.x..=max.0.x {
+             for y in min.0.y..=max.0.y {
+                 for z in min.0.z..=max.0.z {
+                     let pos = BlockPos::new(x, y, z);
+ 
+-                    let (fluid, state) = world.get_fluid_and_fluid_state(&pos);
++                    let (fluid, state) = blocks.fluid_and_state(&pos);
+ 
+                     if fluid.id != Fluid::EMPTY.id {
+                         let surface_y =
+diff --git a/crates/pumpkin-core/src/entity/type.rs b/crates/pumpkin-core/src/entity/type.rs
+index 17cc11bef..56bf9535d 100644
+--- a/crates/pumpkin-core/src/entity/type.rs
++++ b/crates/pumpkin-core/src/entity/type.rs
+@@ -150,6 +150,44 @@ pub(super) const fn entity_id_count(entity_type: &EntityType) -> i32 {
+     }
+ }
+ 
++/// Every type spawned as a [`BoatEntity`].
++#[must_use]
++pub const fn is_boat(id: u16) -> bool {
++    id == EntityType::ACACIA_BOAT.id
++        || id == EntityType::ACACIA_CHEST_BOAT.id
++        || id == EntityType::BIRCH_BOAT.id
++        || id == EntityType::BIRCH_CHEST_BOAT.id
++        || id == EntityType::DARK_OAK_BOAT.id
++        || id == EntityType::DARK_OAK_CHEST_BOAT.id
++        || id == EntityType::JUNGLE_BOAT.id
++        || id == EntityType::JUNGLE_CHEST_BOAT.id
++        || id == EntityType::MANGROVE_BOAT.id
++        || id == EntityType::MANGROVE_CHEST_BOAT.id
++        || id == EntityType::OAK_BOAT.id
++        || id == EntityType::OAK_CHEST_BOAT.id
++        || id == EntityType::PALE_OAK_BOAT.id
++        || id == EntityType::PALE_OAK_CHEST_BOAT.id
++        || id == EntityType::SPRUCE_BOAT.id
++        || id == EntityType::SPRUCE_CHEST_BOAT.id
++        || id == EntityType::BAMBOO_RAFT.id
++        || id == EntityType::BAMBOO_CHEST_RAFT.id
++        || id == EntityType::CHERRY_BOAT.id
++        || id == EntityType::CHERRY_CHEST_BOAT.id
++        || id == EntityType::POPLAR_BOAT.id
++        || id == EntityType::POPLAR_CHEST_BOAT.id
++}
++
++/// Whether [`EntityBase::is_collidable`] can be true for this type. A type whose entity overrides
++/// it has to be here, or nothing collides with it.
++#[must_use]
++pub const fn may_be_collidable(entity_type: &EntityType) -> bool {
++    let id = entity_type.id;
++    is_boat(id)
++        || id == EntityType::SHULKER.id
++        || id == EntityType::HAPPY_GHAST.id
++        || id == EntityType::CUSHION.id
++}
++
+ #[expect(clippy::too_many_lines)]
+ pub fn from_type(
+     entity_type: &'static EntityType,
+@@ -341,31 +379,7 @@ pub fn from_type(
+         id if id == EntityType::LINGERING_POTION.id => Arc::new(LingeringPotionEntity::new(entity)),
+         id if id == EntityType::LLAMA_SPIT.id => Arc::new(LlamaSpitEntity::new(entity)),
+         id if id == EntityType::EYE_OF_ENDER.id => Arc::new(EyeOfEnder::new(entity)),
+-        id if id == EntityType::ACACIA_BOAT.id
+-            || id == EntityType::ACACIA_CHEST_BOAT.id
+-            || id == EntityType::BIRCH_BOAT.id
+-            || id == EntityType::BIRCH_CHEST_BOAT.id
+-            || id == EntityType::DARK_OAK_BOAT.id
+-            || id == EntityType::DARK_OAK_CHEST_BOAT.id
+-            || id == EntityType::JUNGLE_BOAT.id
+-            || id == EntityType::JUNGLE_CHEST_BOAT.id
+-            || id == EntityType::MANGROVE_BOAT.id
+-            || id == EntityType::MANGROVE_CHEST_BOAT.id
+-            || id == EntityType::OAK_BOAT.id
+-            || id == EntityType::OAK_CHEST_BOAT.id
+-            || id == EntityType::PALE_OAK_BOAT.id
+-            || id == EntityType::PALE_OAK_CHEST_BOAT.id
+-            || id == EntityType::SPRUCE_BOAT.id
+-            || id == EntityType::SPRUCE_CHEST_BOAT.id
+-            || id == EntityType::BAMBOO_RAFT.id
+-            || id == EntityType::BAMBOO_CHEST_RAFT.id
+-            || id == EntityType::CHERRY_BOAT.id
+-            || id == EntityType::CHERRY_CHEST_BOAT.id
+-            || id == EntityType::POPLAR_BOAT.id
+-            || id == EntityType::POPLAR_CHEST_BOAT.id =>
+-        {
+-            Arc::new(BoatEntity::new(entity))
+-        }
++        id if is_boat(id) => Arc::new(BoatEntity::new(entity)),
+         // Fallback Entity
+         _ => {
+             if entity_type.attributes.is_empty() {
+@@ -860,3 +874,30 @@ pub fn check_spawn_rules(
+ 
+     true
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::entity::ai::test_support;
++
++    #[tokio::test]
++    async fn every_entity_that_can_stop_others_has_its_type_listed()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let world = test_support::world(&folder);
++        let position = Vector3::new(0.0, 64.0, 0.0);
++        for entity_type in EntityType::ALL {
++            if *entity_type == &EntityType::PLAYER {
++                continue;
++            }
++            let entity = from_type(entity_type, position, &world, Uuid::new_v4());
++            assert!(
++                !entity.is_collidable(None) || may_be_collidable(entity_type),
++                "{} is missing in may_be_collidable",
++                entity_type.resource_name
++            );
++        }
++        world.level.shutdown().await;
++        Ok(())
++    }
++}
+diff --git a/crates/pumpkin-core/src/world/block_reader.rs b/crates/pumpkin-core/src/world/block_reader.rs
+new file mode 100644
+index 000000000..4dc26cf9a
+--- /dev/null
++++ b/crates/pumpkin-core/src/world/block_reader.rs
+@@ -0,0 +1,58 @@
++use pumpkin_data::fluid::{Fluid, FluidState};
++use pumpkin_data::{Block, BlockState, BlockStateId};
++use pumpkin_util::math::position::BlockPos;
++use pumpkin_util::math::vector2::Vector2;
++use pumpkin_world::level::SyncChunk;
++
++use super::World;
++
++/// Reads blocks close to each other, looking a chunk up once instead of once per block. Meant for
++/// one pass over a small area: it keeps the last chunk alive.
++pub(crate) struct BlockReader<'a> {
++    world: &'a World,
++    last: Option<(Vector2<i32>, Option<SyncChunk>)>,
++}
++
++impl<'a> BlockReader<'a> {
++    pub const fn new(world: &'a World) -> Self {
++        Self { world, last: None }
++    }
++
++    /// Like [`World::get_block_state_id`]: air where nothing is loaded.
++    pub fn state_id(&mut self, position: &BlockPos) -> BlockStateId {
++        let air = Block::AIR.default_state.id;
++        if !self.world.is_in_build_limit(*position) {
++            return air;
++        }
++        let (pos, relative) = position.chunk_and_chunk_relative_position();
++        if self.last.as_ref().is_none_or(|(held, _)| *held != pos) {
++            self.last = Some((pos, self.world.level.read_chunk_sync(&pos, Clone::clone)));
++        }
++        self.last
++            .as_ref()
++            .and_then(|(_, chunk)| chunk.as_ref())
++            .and_then(|chunk| {
++                chunk.section.get_block_absolute_y(
++                    relative.x as usize,
++                    relative.y,
++                    relative.z as usize,
++                )
++            })
++            .unwrap_or(air)
++    }
++
++    pub fn state(&mut self, position: &BlockPos) -> &'static BlockState {
++        BlockState::from_id(self.state_id(position))
++    }
++
++    pub fn block_and_state(
++        &mut self,
++        position: &BlockPos,
++    ) -> (&'static Block, &'static BlockState) {
++        BlockState::from_id_with_block(self.state_id(position))
++    }
++
++    pub fn fluid_and_state(&mut self, position: &BlockPos) -> (&'static Fluid, FluidState) {
++        Fluid::fluid_state_of(self.state_id(position))
++    }
++}
+diff --git a/crates/pumpkin-core/src/world/entities/entity_index.rs b/crates/pumpkin-core/src/world/entities/entity_index.rs
+index e7bb33eaa..f5f13aa4c 100644
+--- a/crates/pumpkin-core/src/world/entities/entity_index.rs
++++ b/crates/pumpkin-core/src/world/entities/entity_index.rs
+@@ -9,6 +9,7 @@ use uuid::Uuid;
+ use crate::entity::EntityBase;
+ use crate::entity::mob::has_game_event_listener;
+ use crate::entity::player::Player;
++use crate::entity::r#type::may_be_collidable;
+ use crossbeam::atomic::AtomicCell;
+ 
+ type Registry = Vec<Arc<dyn EntityBase>>;
+@@ -63,12 +64,22 @@ impl CellRange {
+     }
+ }
+ 
++/// Whether an entity filed under `filed` is found wherever one filed under `range` would be.
++fn covers(filed: Option<CellRange>, range: Option<CellRange>) -> bool {
++    match (filed, range) {
++        (Some(filed), Some(range)) => filed.contains(range.min) && filed.contains(range.max),
++        (filed, range) => filed == range,
++    }
++}
++
+ /// One indexed entity.
+ struct Entry {
+     range: Option<CellRange>,
+     /// Copy of the entity's bounds, so exact tests skip the entity itself.
+     bounds: AtomicCell<BoundingBox>,
+     entity_type: &'static EntityType,
++    /// Whether others may be stopped by it, see [`may_be_collidable`].
++    collidable: bool,
+ }
+ 
+ /// Entities are filed under keys that grow in registry order and never change, so removing one
+@@ -84,10 +95,12 @@ struct Index {
+     uuids: FxHashMap<Uuid, u32>,
+     /// Mobs with game event listeners, in list order.
+     listeners: Vec<u32>,
+-    /// Every mob, in list order.
+-    mobs: Vec<u32>,
+     cells: FxHashMap<Cell, Vec<u32>>,
++    /// The lowest and highest cell layer ever filed under.
++    layers: (i32, i32),
+     oversized: Vec<u32>,
++    /// How many entries are `collidable`.
++    collidable: usize,
+     /// Parts of multipart mobs with their parent's key. They can extend beyond the parent box.
+     /// Keep them out of ticking and saving.
+     parts: Vec<(u32, Weak<dyn EntityBase>)>,
+@@ -110,10 +123,10 @@ impl Index {
+         self.uuids.clear();
+         self.cells.clear();
+         self.oversized.clear();
++        self.collidable = 0;
+         self.types.clear();
+         self.listeners.clear();
+         self.parts.clear();
+-        self.mobs.clear();
+         self.duplicate_uuids = false;
+         for registered in registry.iter() {
+             self.push(registered);
+@@ -186,9 +199,6 @@ impl Index {
+             mob.collect_sub_entities(&mut parts);
+             self.parts.extend(parts.into_iter().map(|part| (key, part)));
+         }
+-        if registered.get_mob().is_some() {
+-            self.mobs.push(key);
+-        }
+         self.types
+             .entry(entity.entity_type.id)
+             .or_insert_with(|| (entity.entity_type, Vec::new()))
+@@ -196,12 +206,15 @@ impl Index {
+             .push(key);
+         let bounds = entity.bounding_box.load();
+         let range = Self::entity_range(&bounds);
++        let collidable = may_be_collidable(entity.entity_type);
++        self.collidable += usize::from(collidable);
+         self.entries.insert(
+             key,
+             Entry {
+                 range,
+                 bounds: AtomicCell::new(bounds),
+                 entity_type: entity.entity_type,
++                collidable,
+             },
+         );
+         self.insert(key, range);
+@@ -219,10 +232,8 @@ impl Index {
+             self.listeners.remove(position);
+         }
+         self.parts.retain(|(parent, _)| *parent != key);
+-        if let Ok(position) = self.mobs.binary_search(&key) {
+-            self.mobs.remove(position);
+-        }
+         if let Some(entry) = self.entries.remove(&key) {
++            self.collidable -= usize::from(entry.collidable);
+             if let Some((_, members)) = self.types.get_mut(&entry.entity_type.id)
+                 && let Ok(position) = members.binary_search(&key)
+             {
+@@ -238,6 +249,8 @@ impl Index {
+ 
+     fn insert(&mut self, key: u32, range: Option<CellRange>) {
+         if let Some(range) = range {
++            self.layers.0 = self.layers.0.min(range.min[1]);
++            self.layers.1 = self.layers.1.max(range.max[1]);
+             for cell in range.cells() {
+                 self.cells.entry(cell).or_default().push(key);
+             }
+@@ -292,19 +305,8 @@ impl Index {
+         area: &BoundingBox,
+         matches: impl Fn(&'static EntityType) -> bool,
+     ) -> Vec<usize> {
+-        let wanted = |key: &u32| {
+-            self.entries.get(key).is_some_and(|entry| {
+-                matches(entry.entity_type) && area.intersects(&entry.bounds.load())
+-            })
+-        };
+-        let Some(range) = CellRange::of(area) else {
+-            return self
+-                .order
+-                .iter()
+-                .enumerate()
+-                .filter(|(_, key)| wanted(key))
+-                .map(|(slot, _)| slot)
+-                .collect();
++        let Some(range) = self.range_of(area) else {
++            return self.query_entries(None, area, |entry| matches(entry.entity_type));
+         };
+         // A wide search for a rare type, as mobs do for their prey, covers far more cells than
+         // there are entities of that type.
+@@ -326,6 +328,40 @@ impl Index {
+             keys.sort_unstable();
+             return keys.into_iter().filter_map(|key| self.slot(key)).collect();
+         }
++        self.query_entries(Some(range), area, |entry| matches(entry.entity_type))
++    }
++
++    /// The cells `area` covers, without the layers no entity was ever in: searches for whole
++    /// chunks ask for far more height than that.
++    fn range_of(&self, area: &BoundingBox) -> Option<CellRange> {
++        let mut range = CellRange::of(area)?;
++        range.min[1] = range.min[1].max(self.layers.0);
++        range.max[1] = range.max[1].min(self.layers.1).max(range.min[1]);
++        Some(range)
++    }
++
++    /// Slots in registry order of the entities in `range` (`None` for all of them) that pass
++    /// `matches` and touch `area`.
++    fn query_entries(
++        &self,
++        range: Option<CellRange>,
++        area: &BoundingBox,
++        matches: impl Fn(&Entry) -> bool,
++    ) -> Vec<usize> {
++        let wanted = |key: &u32| {
++            self.entries
++                .get(key)
++                .is_some_and(|entry| matches(entry) && area.intersects(&entry.bounds.load()))
++        };
++        let Some(range) = range else {
++            return self
++                .order
++                .iter()
++                .enumerate()
++                .filter(|(_, key)| wanted(key))
++                .map(|(slot, _)| slot)
++                .collect();
++        };
+         let mut keys: Vec<u32> = self.oversized.clone();
+         if range.count() <= self.cells.len() as u64 {
+             for cell in range.cells() {
+@@ -658,6 +694,25 @@ impl EntityIndex {
+         })
+     }
+ 
++    /// Like [`Self::query`], limited to the entities that may stop others. There are few of them,
++    /// and every moving entity asks.
++    pub fn query_collidable(
++        &self,
++        entities: &ArcSwap<Registry>,
++        area: BoundingBox,
++    ) -> Vec<Arc<dyn EntityBase>> {
++        self.with_index(entities, |index, registry| {
++            if index.collidable == 0 {
++                return Vec::new();
++            }
++            index
++                .query_entries(index.range_of(&area), &area, |entry| entry.collidable)
++                .into_iter()
++                .map(|slot| registry[slot].clone())
++                .collect()
++        })
++    }
++
+     /// Like [`Self::query`], limited to entity types that pass `matches`.
+     pub fn query_types<F: Fn(&'static EntityType) -> bool>(
+         &self,
+@@ -684,18 +739,6 @@ impl EntityIndex {
+         slots.into_iter().map(move |slot| registry[slot].clone())
+     }
+ 
+-    /// Every mob, in list order. Block changes only concern mobs, so they skip the other entities.
+-    pub fn mobs(&self, entities: &ArcSwap<Registry>) -> Vec<Arc<dyn EntityBase>> {
+-        self.with_index(entities, |index, registry| {
+-            index
+-                .mobs
+-                .iter()
+-                .filter_map(|&key| index.slot(key))
+-                .map(|slot| registry[slot].clone())
+-                .collect()
+-        })
+-    }
+-
+     /// Mobs with game event listeners whose body overlaps `area`, in list order.
+     pub fn listeners(
+         &self,
+@@ -756,7 +799,8 @@ impl EntityIndex {
+                 bounds.store(area);
+                 return;
+             }
+-            Some(entry) if entry.range == next => {
++            // Filed under a few cells too many still finds it: queries test the bounds.
++            Some(entry) if covers(entry.range, next) => {
+                 entry.bounds.store(area);
+                 bounds.store(area);
+                 return;
+@@ -887,6 +931,57 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[tokio::test]
++    async fn walking_entities_are_found_in_boxes_and_whole_columns()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use crate::entity::{mob::shulker::ShulkerEntity, vehicle::boat::BoatEntity};
++        use rand::{RngExt, SeedableRng, rngs::StdRng};
++
++        let folder = tempfile::tempdir()?;
++        let world = world(&folder);
++        let at =
++            |entity_type| Entity::new(world.clone(), Vector3::new(0.0, 64.0, 0.0), entity_type);
++        let mut entities: Vec<Arc<dyn EntityBase>> = Vec::new();
++        for _ in 0..40 {
++            entities.push(CowEntity::new(at(&EntityType::COW)));
++        }
++        entities.push(Arc::new(BoatEntity::new(at(&EntityType::OAK_BOAT))));
++        entities.push(ShulkerEntity::new(at(&EntityType::SHULKER)));
++        world.entities.store(Arc::new(entities.clone()));
++
++        let mut random = StdRng::seed_from_u64(3);
++        for _ in 0..120 {
++            for entity in &entities {
++                let mut step = || random.random_range(-1.5..1.5);
++                let step = Vector3::new(step(), step() * 4.0, step());
++                let base = entity.get_entity();
++                base.set_pos(base.pos.load() + step);
++            }
++            let center = Vector3::new(
++                random.random_range(-12.0..12.0),
++                random.random_range(20.0..110.0),
++                random.random_range(-12.0..12.0),
++            );
++            let area = BoundingBox::new(center, center).expand(6.0, 5.0, 6.0);
++            let mut column = area;
++            column.min.y = -1.0e6;
++            column.max.y = 1.0e6;
++            for area in [area, column] {
++                let touching = |entity: &&Arc<dyn EntityBase>| {
++                    area.intersects(&entity.get_entity().bounding_box.load())
++                };
++                let id = |entity: &Arc<dyn EntityBase>| entity.get_entity().entity_id;
++                let expected: Vec<i32> = entities.iter().filter(touching).map(id).collect();
++                assert_eq!(ids(&world, &area), expected);
++                let solid: Vec<i32> = world.get_collidable_at_box(&area).iter().map(id).collect();
++                let expected: Vec<i32> = entities[40..].iter().filter(touching).map(id).collect();
++                assert_eq!(solid, expected);
++            }
++        }
++        world.level.shutdown().await;
++        Ok(())
++    }
++
+     #[tokio::test]
+     async fn queries_keep_order_and_coverage_across_cells_and_oversized_bounds()
+     -> Result<(), Box<dyn std::error::Error>> {
+@@ -1063,35 +1158,4 @@ mod tests {
+         world.level.shutdown().await;
+         Ok(())
+     }
+-
+-    #[tokio::test]
+-    async fn mob_index_follows_pushes_and_removals() -> Result<(), Box<dyn std::error::Error>> {
+-        use crate::entity::tnt::TNTEntity;
+-        use pumpkin_util::math::position::BlockPos;
+-
+-        let folder = tempfile::tempdir()?;
+-        let world = world(&folder);
+-        let cow = CowEntity::new(Entity::new(
+-            world.clone(),
+-            Vector3::new(0.0, 64.0, 0.0),
+-            &EntityType::COW,
+-        ));
+-        let tnt = TNTEntity::primed(&world, &BlockPos::new(4, 64, 4), 80, None);
+-        world.add_entity_silent(cow.clone());
+-        world.add_entity_silent(tnt.clone());
+-        let mob_ids = |world: &super::super::World| -> Vec<i32> {
+-            world
+-                .entity_index
+-                .mobs(&world.entities)
+-                .iter()
+-                .map(|entity| entity.get_entity().entity_id)
+-                .collect()
+-        };
+-        // The primed TNT is not a mob, so only the cow is indexed.
+-        assert_eq!(mob_ids(&world), [cow.get_entity().entity_id]);
+-        world.remove_entity(&*cow);
+-        assert!(mob_ids(&world).is_empty());
+-        world.level.shutdown().await;
+-        Ok(())
+-    }
+ }
+diff --git a/crates/pumpkin-core/src/world/entities/entity_islands.rs b/crates/pumpkin-core/src/world/entities/entity_islands.rs
+index 9300e58bf..25f26d3ab 100644
+--- a/crates/pumpkin-core/src/world/entities/entity_islands.rs
++++ b/crates/pumpkin-core/src/world/entities/entity_islands.rs
+@@ -11,7 +11,7 @@ use pumpkin_util::math::{
+     boundingbox::BoundingBox, get_section_cord, position::BlockPos, vector2::Vector2,
+     vector3::Vector3,
+ };
+-use rustc_hash::{FxBuildHasher, FxHashMap};
++use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+ 
+ use pumpkin_config::world::EntityIslandsConfig;
+ use pumpkin_world::chunk::CHUNK_WIDTH;
+@@ -432,11 +432,52 @@ impl EntityReach {
+     }
+ }
+ 
++/// First and last x, then first and last z, of a range of columns.
++type ColumnRange = [i32; 4];
++
+ /// The columns under `area`, unless it has no bounds or covers too many.
+-fn columns(area: &BoundingBox) -> Option<[std::ops::RangeInclusive<i32>; 2]> {
++fn columns(area: &BoundingBox) -> Option<ColumnRange> {
+     let x = cells_of(area.min.x, area.max.x, COLUMN_SIZE)?;
+     let z = cells_of(area.min.z, area.max.z, COLUMN_SIZE)?;
+-    (cell_count(&x)?.checked_mul(cell_count(&z)?)? <= MAX_COLUMNS_PER_REACH).then_some([x, z])
++    (cell_count(&x)?.checked_mul(cell_count(&z)?)? <= MAX_COLUMNS_PER_REACH).then_some([
++        *x.start(),
++        *x.end(),
++        *z.start(),
++        *z.end(),
++    ])
++}
++
++/// The little [`partition_by_columns`] needs of a [`TickReach`]. It goes through a crowd one by one,
++/// so everything that can be worked out beforehand, in parallel, is here.
++pub struct ColumnReach {
++    id: i32,
++    /// Columns of all it touches. `None` if it can act anywhere or covers too many.
++    extent: Option<ColumnRange>,
++    body: BoundingBox,
++    links: Vec<i32>,
++}
++
++impl ColumnReach {
++    #[must_use]
++    pub fn new(id: i32, reach: TickReach) -> Self {
++        let extent = (!reach.global)
++            .then(|| {
++                let mut extent = union(&reach.body, &reach.entities);
++                extent = union(&extent, &reach.players);
++                extent = union(&extent, &reach.block_reads);
++                if let Some(writes) = &reach.block_writes {
++                    extent = union(&extent, writes);
++                }
++                columns(&extent)
++            })
++            .flatten();
++        Self {
++            id,
++            extent,
++            body: reach.body,
++            links: reach.links,
++        }
++    }
+ }
+ 
+ /// Which slot first claimed each column.
+@@ -444,23 +485,21 @@ fn columns(area: &BoundingBox) -> Option<[std::ops::RangeInclusive<i32>; 2]> {
+ struct Claims {
+     columns: FxHashMap<(i32, i32), usize>,
+     /// Crowded entities cover the same ranges, which then join in one step.
+-    ranges: FxHashMap<[i32; 4], usize>,
++    ranges: FxHashMap<ColumnRange, usize>,
+ }
+ 
+ impl Claims {
+-    fn claim(&mut self, sets: &mut DisjointSets, slot: usize, area: &BoundingBox) -> bool {
+-        let Some([xs, zs]) = columns(area) else {
++    fn claim(&mut self, sets: &mut DisjointSets, slot: usize, range: Option<ColumnRange>) -> bool {
++        let Some(range) = range else {
+             return false;
+         };
+-        match self
+-            .ranges
+-            .entry([*xs.start(), *xs.end(), *zs.start(), *zs.end()])
+-        {
++        match self.ranges.entry(range) {
+             std::collections::hash_map::Entry::Occupied(owner) => sets.union(slot, *owner.get()),
+-            std::collections::hash_map::Entry::Vacant(range) => {
+-                range.insert(slot);
+-                for x in xs {
+-                    for z in zs.clone() {
++            std::collections::hash_map::Entry::Vacant(entry) => {
++                entry.insert(slot);
++                let [first_x, last_x, first_z, last_z] = range;
++                for x in first_x..=last_x {
++                    for z in first_z..=last_z {
+                         let owner = *self.columns.entry((x, z)).or_insert(slot);
+                         sets.union(slot, owner);
+                     }
+@@ -477,38 +516,39 @@ impl Claims {
+ /// it has no budget to exhaust. Returns `None` when a passive write covers too many columns.
+ #[must_use]
+ pub fn partition_by_columns(
+-    nodes: &[(i32, TickReach)],
++    nodes: &[ColumnReach],
+     idle_entities: &[(i32, BoundingBox)],
+     players: &[(i32, BoundingBox)],
+     passive_writes: &[(i32, PassiveBlockWrites)],
+ ) -> Option<Columns> {
+     let bystanders = || idle_entities.iter().chain(players);
+     let mut sets = DisjointSets::new(nodes.len() + idle_entities.len() + players.len());
+-    let mut slots: FxHashMap<i32, usize> = FxHashMap::with_capacity_and_hasher(
+-        nodes.len() + idle_entities.len() + players.len(),
+-        FxBuildHasher::default(),
+-    );
+-    let ids = nodes
++    // Hardly anyone is looked up by id: only what others are tied to and what writes passively.
++    let looked_up: FxHashSet<i32> = nodes
+         .iter()
+-        .map(|(id, _)| *id)
+-        .chain(bystanders().map(|(id, _)| *id));
+-    for (slot, id) in ids.enumerate() {
+-        slots.insert(id, slot);
++        .flat_map(|reach| reach.links.iter().copied())
++        .chain(passive_writes.iter().map(|(id, _)| *id))
++        .collect();
++    let mut slots: FxHashMap<i32, usize> = FxHashMap::default();
++    if cfg!(debug_assertions) || !looked_up.is_empty() {
++        let ids = nodes
++            .iter()
++            .map(|reach| reach.id)
++            .chain(bystanders().map(|(id, _)| *id));
++        for (slot, id) in ids.enumerate() {
++            if cfg!(debug_assertions) || looked_up.contains(&id) {
++                slots.insert(id, slot);
++            }
++        }
+     }
+ 
+     let mut claims = Claims::default();
+     let mut alone = Vec::new();
+-    for (slot, (_, reach)) in nodes.iter().enumerate() {
+-        let mut extent = union(&reach.body, &reach.entities);
+-        extent = union(&extent, &reach.players);
+-        extent = union(&extent, &reach.block_reads);
+-        if let Some(writes) = &reach.block_writes {
+-            extent = union(&extent, writes);
+-        }
+-        if reach.global || !claims.claim(&mut sets, slot, &extent) {
++    for (slot, reach) in nodes.iter().enumerate() {
++        if !claims.claim(&mut sets, slot, reach.extent) {
+             alone.push(slot);
+             // Others reaching it still join each other through its body.
+-            claims.claim(&mut sets, slot, &reach.body);
++            claims.claim(&mut sets, slot, columns(&reach.body));
+             continue;
+         }
+         for link in &reach.links {
+@@ -517,17 +557,17 @@ pub fn partition_by_columns(
+         }
+     }
+     for (offset, (_, body)) in bystanders().enumerate() {
+-        claims.claim(&mut sets, nodes.len() + offset, body);
++        claims.claim(&mut sets, nodes.len() + offset, columns(body));
+     }
+     // Anyone who can hit the owner is already joined to its slot, even for an idle owner.
+     for (id, writes) in passive_writes {
+         let slot = *slots.get(id)?;
+         let body = nodes.get(slot).map_or_else(
+             || bystanders().nth(slot - nodes.len()).map(|(_, body)| *body),
+-            |(_, reach)| Some(reach.body),
++            |reach| Some(reach.body),
+         )?;
+         let extent = union(&writes.blocks, &body.expand_all(writes.notification_radius));
+-        if !claims.claim(&mut sets, slot, &extent) {
++        if !claims.claim(&mut sets, slot, columns(&extent)) {
+             return None;
+         }
+     }
+@@ -1045,11 +1085,10 @@ impl Islands {
+         slots: FxHashMap<i32, usize>,
+         ticking: impl Iterator<Item = usize>,
+     ) -> Self {
+-        let mut island_of_root: FxHashMap<usize, usize> = FxHashMap::default();
++        let mut island_of_root: Vec<Option<usize>> = vec![None; sets.len()];
+         let mut islands: Vec<Vec<usize>> = Vec::new();
+         for slot in ticking {
+-            let root = sets.find(slot);
+-            let island = *island_of_root.entry(root).or_insert_with(|| {
++            let island = *island_of_root[sets.find(slot)].get_or_insert_with(|| {
+                 islands.push(Vec::new());
+                 islands.len() - 1
+             });
+@@ -1058,11 +1097,7 @@ impl Islands {
+         #[cfg(debug_assertions)]
+         let island_of = slots
+             .into_iter()
+-            .filter_map(|(id, slot)| {
+-                island_of_root
+-                    .get(&sets.find(slot))
+-                    .map(|island| (id, *island))
+-            })
++            .filter_map(|(id, slot)| island_of_root[sets.find(slot)].map(|island| (id, island)))
+             .collect();
+         #[cfg(not(debug_assertions))]
+         drop(slots);
+@@ -1922,6 +1957,13 @@ mod tests {
+         assert_eq!(islands(&nodes, &[], &[]), [vec![0, 1]]);
+     }
+ 
++    fn columns_of(nodes: &[(i32, TickReach)]) -> Vec<ColumnReach> {
++        nodes
++            .iter()
++            .map(|(id, reach)| ColumnReach::new(*id, reach.clone()))
++            .collect()
++    }
++
+     #[test]
+     fn columns_keep_far_apart_crowds_in_their_own_islands() {
+         // A hundred players far apart, each with eighty mobs that look 35 blocks around.
+@@ -1931,7 +1973,7 @@ mod tests {
+         let players: Vec<_> = (0..100)
+             .map(|id| (10_000 + id, cube(f64::from(id) * 1000.0, 1.0)))
+             .collect();
+-        let planned = partition_by_columns(&nodes, &[], &players, &[]).unwrap();
++        let planned = partition_by_columns(&columns_of(&nodes), &[], &players, &[]).unwrap();
+         assert!(planned.alone.is_empty());
+         assert_eq!(planned.islands.islands.len(), 100);
+     }
+@@ -1947,7 +1989,7 @@ mod tests {
+                 node(id, x, f64::from(random.random_range(0..40)))
+             })
+             .collect();
+-        let islands = partition_by_columns(&nodes, &[], &[], &[])
++        let islands = partition_by_columns(&columns_of(&nodes), &[], &[], &[])
+             .unwrap()
+             .islands
+             .islands;
+@@ -1969,7 +2011,9 @@ mod tests {
+             node(11, 500.0, 1.0),
+             node(12, 1000.0, 1.0),
+         ];
+-        let split = |nodes: &[(i32, TickReach)]| partition_by_columns(nodes, &[], &[], &[]).unwrap();
++        let split = |nodes: &[(i32, TickReach)]| {
++            partition_by_columns(&columns_of(nodes), &[], &[], &[]).unwrap()
++        };
+         assert_eq!(split(&nodes).islands.islands, [vec![0], vec![1], vec![2]]);
+         nodes[0].1.links.push(11);
+         assert_eq!(split(&nodes).islands.islands, [vec![0, 1], vec![2]]);
+@@ -2003,6 +2047,7 @@ mod tests {
+                 },
+             )]
+         };
++        let nodes = columns_of(&nodes);
+         let planned = partition_by_columns(&nodes, &idle, &[], &writes(2.0)).unwrap();
+         assert_eq!(planned.islands.islands, [vec![0, 1], vec![2]]);
+         assert!(partition_by_columns(&nodes, &idle, &[], &writes(1.0e6)).is_none());
+diff --git a/crates/pumpkin-core/src/world/entities/entity_tracker.rs b/crates/pumpkin-core/src/world/entities/entity_tracker.rs
+index de378e19b..342b0e9d1 100644
+--- a/crates/pumpkin-core/src/world/entities/entity_tracker.rs
++++ b/crates/pumpkin-core/src/world/entities/entity_tracker.rs
+@@ -35,7 +35,6 @@ use pumpkin_protocol::ser::NetworkReadExt;
+ use pumpkin_protocol::serial::{PacketRead, PacketWrite};
+ use pumpkin_protocol::{BClientPacket, ClientPacket, Packet, packet::MultiVersionJavaPacket};
+ use pumpkin_util::GameMode;
+-use pumpkin_util::math::boundingbox::BoundingBox;
+ use pumpkin_util::math::vector2::Vector2;
+ use pumpkin_util::math::vector3::Vector3;
+ use pumpkin_util::math::{pack_degrees, position::chunk_section_from_pos};
+@@ -54,6 +53,9 @@ use crate::world::chunker::get_view_distance;
+ 
+ /// Vanilla `ServerEntity.sendChanges`: framed maps are synced every 10 tracker ticks.
+ const ITEM_FRAME_MAP_UPDATE_INTERVAL: u32 = 10;
++/// Ticks between checks of who a player walking inside one chunk section came to see or be seen by.
++/// Vanilla waits until they enter another section, which is still checked at once here.
++const VIEW_CHECK_INTERVAL: u32 = 4;
+ 
+ /// Vanilla `VecDeltaCodec.encode`: Java `Math.round` on the 1/4096
+ fn encode_pos(value: f64) -> i64 {
+@@ -2045,6 +2047,8 @@ impl TrackedEntity {
+ 
+ pub struct EntityTracker {
+     pub entity_map: DashMap<i32, Arc<TrackedEntity>>,
++    /// Whose turn for a view check it is, see `VIEW_CHECK_INTERVAL`.
++    view_turn: AtomicU32,
+ }
+ 
+ impl Default for EntityTracker {
+@@ -2058,6 +2062,7 @@ impl EntityTracker {
+     pub fn new() -> Self {
+         Self {
+             entity_map: DashMap::new(),
++            view_turn: AtomicU32::new(0),
+         }
+     }
+ 
+@@ -2159,39 +2164,22 @@ impl EntityTracker {
+         if chunks.is_empty() {
+             return;
+         }
+-        let entity_id = player.get_entity().entity_id;
+-        let mut seen_ids = FxHashSet::default();
+-        seen_ids.insert(entity_id);
+-        let mut to_update: Vec<Arc<TrackedEntity>> = Vec::new();
+-        let players_reg = world.players.load_full();
+-        for &chunk_pos in chunks {
+-            let min_x = f64::from(chunk_pos.x * 16) - 1.0;
+-            let min_z = f64::from(chunk_pos.y * 16) - 1.0;
+-            let area = BoundingBox::new(
+-                Vector3::new(min_x, -4096.0, min_z),
+-                Vector3::new(min_x + 18.0, 4096.0, min_z + 18.0),
+-            );
+-            for entity in world.entity_index.query(&world.entities, area) {
+-                let id = entity.get_entity().entity_id;
+-                if seen_ids.insert(id)
+-                    && entity.get_entity().chunk_pos.load() == chunk_pos
+-                    && let Some(tracked) = self.get_tracked_entity(id)
+-                {
+-                    to_update.push(tracked);
+-                }
+-            }
+-            for other in world.entity_index.query_players(players_reg.clone(), area) {
+-                let id = other.get_entity().entity_id;
+-                if seen_ids.insert(id)
+-                    && other.get_entity().chunk_pos.load() == chunk_pos
+-                    && let Some(tracked) = self.get_tracked_entity(id)
+-                {
+-                    to_update.push(tracked);
+-                }
++        // One walk over everyone: the entity index is slow for columns as tall as the world, and
++        // the chunks come in batches.
++        let chunks: FxHashSet<Vector2<i32>> = chunks.iter().copied().collect();
++        let update = |entity: &Entity| {
++            if entity.entity_id != player.get_entity().entity_id
++                && chunks.contains(&entity.chunk_pos.load())
++                && let Some(tracked) = self.get_tracked_entity(entity.entity_id)
++            {
++                tracked.update_player(player, world);
+             }
++        };
++        for entity in world.entities.load().iter() {
++            update(entity.get_entity());
+         }
+-        for tracked in to_update {
+-            tracked.update_player(player, world);
++        for other in world.players.load().iter() {
++            update(other.get_entity());
+         }
+     }
+ 
+@@ -2246,6 +2234,10 @@ impl EntityTracker {
+ 
+         let tracked_entities = self.tracking_snapshot(|_| true);
+ 
++        let turn = self.view_turn.fetch_add(1, Relaxed);
++        let has_turn =
++            |entity_id: i32| (entity_id as u32).wrapping_add(turn) % VIEW_CHECK_INTERVAL == 0;
++
+         let mut entity_moved = vec![false; tracked_entities.len()];
+         let moved_player_ids: FxHashSet<i32> = tracked_entities
+             .par_iter()
+@@ -2254,7 +2246,8 @@ impl EntityTracker {
+                 let new_pos = chunk_section_from_pos(&tracked.entity.get_entity().block_pos.load());
+                 let old_pos = tracked.last_section_pos.load();
+                 let section_changed = old_pos != new_pos;
+-                let sub_section_moved = tracked.pos_dirty.swap(false, Relaxed);
++                let sub_section_moved =
++                    has_turn(tracked.entity_id) && tracked.pos_dirty.swap(false, Relaxed);
+                 if !section_changed && !sub_section_moved {
+                     None
+                 } else {
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index b4f6235d2..447f6f315 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -30,6 +30,7 @@ use std::sync::{Arc, RwLock, Weak};
+ use std::{collections::HashMap, sync::atomic::Ordering};
+ use tracing::{debug, error, info, trace, warn};
+ 
++mod active_chunks;
+ pub mod chunks;
+ pub use chunks::{chunker, generation_cache};
+ pub mod entities;
+@@ -470,6 +471,8 @@ pub struct World {
+     /// Scheduled and random tick buffers, reused every tick.
+     tick_data: std::sync::Mutex<pumpkin_world::level::TickData>,
+     pub(crate) navigation_change_sequence: std::sync::atomic::AtomicU64,
++    /// Blocks that changed shape since the mobs were last told, with their sequences.
++    navigation_changes: std::sync::Mutex<Vec<(BlockPos, u64)>>,
+     /// Entities spawned by ticking entities, with their sequential order.
+     tick_spawns: std::sync::Mutex<Vec<(u64, i32)>>,
+     /// TNT explosions waiting to run, oldest first; see `process_pending_tnt_explosions`.
+@@ -710,6 +713,7 @@ impl World {
+             active_chunks: RwLock::new(Arc::default()),
+             tick_data: std::sync::Mutex::default(),
+             navigation_change_sequence: std::sync::atomic::AtomicU64::new(0),
++            navigation_changes: std::sync::Mutex::default(),
+             tick_spawns: std::sync::Mutex::new(Vec::new()),
+             pending_tnt: std::sync::Mutex::new(std::collections::VecDeque::new()),
+             active_chunk_tracker: std::sync::Mutex::new(ActiveChunkTracker::default()),
+@@ -2816,28 +2820,48 @@ impl World {
+         self.play_sound_expect(player, sound, category, &new_vec);
+     }
+ 
+-    fn tickable_entities<'a>(
++    /// Sorts the entities by what they do this tick, in one visit: each is somewhere else in memory.
++    /// `idles` tells the mobs that skip it, `needs_order` the ones that keep every entity from
++    /// ticking in parallel.
++    fn entity_turns<'a>(
+         &self,
+         entities: &'a [Arc<dyn EntityBase>],
+         active_chunks: &FxHashSet<Vector2<i32>>,
+-    ) -> Vec<&'a Arc<dyn EntityBase>> {
++        idles: impl Fn(&dyn EntityBase) -> bool + Sync,
++        needs_order: impl Fn(&dyn EntityBase) -> bool + Sync,
++    ) -> EntityTurns<'a> {
++        const ENTITIES_PER_TASK: usize = 256;
+         entities
+-            .par_iter()
+-            .filter(|entity| {
+-                let base = entity.get_entity();
+-                let chunk = base.chunk_pos.load();
+-                if active_chunks.contains(&chunk) && self.level.is_chunk_loaded(&chunk) {
+-                    return true;
+-                }
+-
+-                if let Some(mob) = entity.get_mob()
+-                    && Arc::ptr_eq(&base.world.load().level, &self.level)
+-                {
+-                    mob.release_chunk_tickets();
++            .par_chunks(ENTITIES_PER_TASK)
++            .map(|batch| {
++                let mut turns = EntityTurns::default();
++                for entity in batch {
++                    let base = entity.get_entity();
++                    let chunk = base.chunk_pos.load();
++                    if !active_chunks.contains(&chunk) || !self.level.is_chunk_loaded(&chunk) {
++                        if let Some(mob) = entity.get_mob()
++                            && Arc::ptr_eq(&base.world.load().level, &self.level)
++                        {
++                            mob.release_chunk_tickets();
++                        }
++                    } else if entity.cast_any().is::<crate::entity::tnt::TNTEntity>()
++                        && !base.has_passengers()
++                    {
++                        turns.primed_tnt.push(entity);
++                    } else if idles(entity.as_ref()) {
++                        turns.idling.push(entity);
++                    } else {
++                        turns.needs_order |= needs_order(entity.as_ref());
++                        turns.tickable.push(entity);
++                        continue;
++                    }
++                    turns
++                        .others
++                        .push((base.entity_id, base.bounding_box.load()));
+                 }
+-                false
++                turns
+             })
+-            .collect()
++            .reduce(EntityTurns::default, EntityTurns::merge)
+     }
+ 
+     /// The block entities to tick: all in `active_chunks`, and the moving blocks in the ring
+@@ -3000,21 +3024,11 @@ impl World {
+         laps.end(tick_parts::COLD_CHUNKS);
+ 
+         let t_entities = std::time::Instant::now();
++        self.deliver_navigation_changes(&entities_to_tick);
+         self.player_spots
+             .store(Some(Arc::new(player_spots::PlayerSpots::of(
+                 self.players.load_full(),
+             ))));
+-        let tickable = self.tickable_entities(&entities_to_tick, &active_chunks);
+-        // Primed TNT changes only its own state and reads the blocks next to it, and its
+-        // detonation waits in the explosion queue. It ticks after the other entities, in parallel,
+-        // instead of being planned into islands (a dense field of it defeats the planner).
+-        // TNT with riders keeps its turn, since its passengers tick with it.
+-        let (primed_tnt, tickable): (Vec<_>, Vec<_>) =
+-            tickable.into_par_iter().partition(|entity| {
+-                entity.cast_any().is::<crate::entity::tnt::TNTEntity>()
+-                    && !entity.get_entity().has_passengers()
+-            });
+-
+         // Far mobs skip ticks while the server limits them.
+         let active_mobs = mob_limits::ActiveMobChunks::new(
+             server.mob_limits.load(),
+@@ -3024,20 +3038,49 @@ impl World {
+         let despawns_in_peaceful = |entity: &dyn EntityBase| {
+             !entity.get_entity().entity_type.allowed_in_peaceful && entity.get_mob().is_some()
+         };
+-        let needs_ordered_entity_ticks = {
++        let EntityTurns {
++            tickable,
++            primed_tnt,
++            idling,
++            others,
++            needs_order: needs_ordered_entity_ticks,
++        } = {
+             let info = self.level_info.load();
+-            tickable.par_iter().any(|entity| {
+-                let base = entity.get_entity();
++            let peaceful = info.difficulty == Difficulty::Peaceful;
++            self.entity_turns(
++                &entities_to_tick,
++                &active_chunks,
++                |entity| {
++                    let base = entity.get_entity();
++                    active_mobs.as_ref().is_some_and(|active| {
++                        !active.ticks(
++                            base.chunk_pos.load(),
++                            base.entity_id,
++                            base.tick_count.load(Relaxed).wrapping_add(1),
++                        )
++                    }) && entity
++                        .get_mob()
++                        .is_some_and(|mob| mob.get_mob_entity().can_idle())
++                        && !(peaceful && despawns_in_peaceful(entity))
++                },
+                 // Command block minecarts can mount entities or change difficulty during
+                 // their turn. Discarding a mob in Peaceful can dismount riders and release
+                 // a leash at a saved position. Rideable minecarts and vehicle/rider trees
+                 // are routed to the serial `alone` phase instead of aborting parallelism.
+-                (info.game_rules.command_blocks_work
+-                    && base.entity_type == &EntityType::COMMAND_BLOCK_MINECART)
+-                    || (info.difficulty == Difficulty::Peaceful
+-                        && despawns_in_peaceful(entity.as_ref()))
+-            })
++                |entity| {
++                    (info.game_rules.command_blocks_work
++                        && entity.get_entity().entity_type == &EntityType::COMMAND_BLOCK_MINECART)
++                        || (peaceful && despawns_in_peaceful(entity))
++                },
++            )
+         };
++        // An idling mob only ages and may despawn, which concerns nobody else.
++        idling.par_iter().for_each(|entity| {
++            entity.get_entity().tick_count.fetch_add(1, Relaxed);
++            if let Some(mob) = entity.get_mob() {
++                mob.get_mob_entity().idle_tick(mob);
++            }
++        });
+         // Discarding a mob can dismount riders and release a leash at a saved position.
+         // Entities that can affect each other tick in list order; separate islands run in
+         // parallel.
+@@ -3049,6 +3092,7 @@ impl World {
+                 &server.advanced_config.world.entity_islands,
+                 &entities_to_tick,
+                 &tickable,
++                &others,
+                 &players,
+             )
+         };
+@@ -3080,27 +3124,6 @@ impl World {
+             despawns_in_peaceful(tickable[index].as_ref())
+                 && self.level_info.load().difficulty == Difficulty::Peaceful
+         };
+-        // A far mob under the server's limits only idles on the ticks it skips.
+-        let tick_turn = |entity: &dyn EntityBase| {
+-            let base = entity.get_entity();
+-            if let Some(active) = &active_mobs
+-                && let Some(mob) = entity.get_mob()
+-                && !active.ticks(
+-                    base.chunk_pos.load(),
+-                    base.entity_id,
+-                    base.tick_count.load(Relaxed).wrapping_add(1),
+-                )
+-                && mob.get_mob_entity().can_idle()
+-            {
+-                base.tick_count.fetch_add(1, Relaxed);
+-                if base.has_vehicle() {
+-                    base.velocity.store(Vector3::default());
+-                }
+-                mob.get_mob_entity().idle_tick(mob);
+-                return;
+-            }
+-            tick_entity(entity, server);
+-        };
+         if let Some((islands, alone)) = plan {
+             // A late switch to Peaceful can require removals with unbounded effects.
+             // Skip the mob's turn. Other entities can still find, damage, or kill it
+@@ -3121,7 +3144,7 @@ impl World {
+                             #[cfg(debug_assertions)]
+                             entity_islands::enter(&islands, tickable[index].get_entity().entity_id);
+                             set_turn_order(index);
+-                            tick_turn(tickable[index].as_ref());
++                            tick_entity(tickable[index].as_ref(), server);
+                         }
+                     }
+                     order::set_entity_order(None);
+@@ -3166,7 +3189,7 @@ impl World {
+                     continue;
+                 }
+                 set_turn_order(index);
+-                tick_turn(entity.as_ref());
++                tick_entity(entity.as_ref(), server);
+                 if alone_ticking.is_none() {
+                     ticked_in_alone.push(base.entity_id);
+                 }
+@@ -3227,7 +3250,7 @@ impl World {
+                     continue;
+                 }
+                 set_turn_order(index);
+-                tick_turn(entity.as_ref());
++                tick_entity(entity.as_ref(), server);
+                 if !base.is_removed() && base.has_passengers() {
+                     let ticking = ticking.get_or_insert_with(|| {
+                         tickable
+@@ -3371,6 +3394,7 @@ impl World {
+         islands_config: &pumpkin_config::world::EntityIslandsConfig,
+         entities_to_tick: &[Arc<dyn EntityBase>],
+         tickable: &[&Arc<dyn EntityBase>],
++        others: &[(i32, BoundingBox)],
+         players: &[Arc<Player>],
+     ) -> Option<(entity_islands::Islands, Vec<usize>)> {
+         // The owner can vouch for the plugins: their handlers may then run on island threads.
+@@ -3410,28 +3434,13 @@ impl World {
+                     .map(|(id, reach, _)| (id, reach))
+                     .collect();
+                 // Each entity is somewhere else in memory: one visit gathers all it says.
+-                let surveyed: Vec<_> = tickable
+-                    .par_iter()
+-                    .map(|entity| {
+-                        let base = entity.get_entity();
+-                        let forced_alone = base.entity_type == &EntityType::MINECART
+-                            || base.has_vehicle()
+-                            || base.has_passengers();
+-                        let report =
+-                            entity_islands::EntityReach::of(entity.as_ref(), islands_config);
+-                        (base.entity_id, forced_alone, report)
+-                    })
+-                    .collect();
+-                let idle_entities: Vec<_> = if tickable.len() == entities_to_tick.len() {
+-                    Vec::new()
+-                } else {
+-                    let ticking: FxHashSet<i32> = surveyed.iter().map(|(id, _, _)| *id).collect();
+-                    entities_to_tick
+-                        .par_iter()
+-                        .map(|entity| entity.get_entity())
+-                        .filter(|entity| !ticking.contains(&entity.entity_id))
+-                        .map(|entity| (entity.entity_id, entity.bounding_box.load()))
+-                        .collect()
++                let survey = |entity: &Arc<dyn EntityBase>| {
++                    let base = entity.get_entity();
++                    let forced_alone = base.entity_type == &EntityType::MINECART
++                        || base.has_vehicle()
++                        || base.has_passengers();
++                    let report = entity_islands::EntityReach::of(entity.as_ref(), islands_config);
++                    (base.entity_id, forced_alone, report)
+                 };
+                 // Includes the vehicle, like the pickup area.
+                 let player_bodies: Vec<_> = players
+@@ -3441,24 +3450,25 @@ impl World {
+                 let (mut islands, alone) = if tickable.len() >= entity_islands::CROWDED_ENTITIES
+                     || player_bodies.len() >= entity_islands::CROWDED_PLAYERS
+                 {
+-                    let nodes: Vec<_> = surveyed
+-                        .into_par_iter()
+-                        .map(|(id, forced_alone, report)| {
++                    let nodes: Vec<_> = tickable
++                        .par_iter()
++                        .map(|entity| {
++                            let (id, forced_alone, report) = survey(entity);
+                             let mut reach = report.widest(islands_config);
+-                            if forced_alone {
+-                                reach.global = true;
+-                            }
+-                            (id, reach)
++                            reach.global |= forced_alone;
++                            entity_islands::ColumnReach::new(id, reach)
+                         })
+                         .collect();
+                     let planned = entity_islands::partition_by_columns(
+                         &nodes,
+-                        &idle_entities,
++                        others,
+                         &player_bodies,
+                         &passive_writes,
+                     )?;
+                     (planned.islands, planned.alone)
+                 } else {
++                    let surveyed: Vec<_> =
++                        tickable.par_iter().map(|entity| survey(entity)).collect();
+                     let forced_alone: Vec<usize> = surveyed
+                         .iter()
+                         .enumerate()
+@@ -3483,7 +3493,7 @@ impl World {
+                     let nodes: Vec<_> = ids.into_iter().zip(reaches).collect();
+                     let planned = entity_islands::partition_with_passive_writes_and_alone(
+                         &nodes,
+-                        &idle_entities,
++                        others,
+                         &player_bodies,
+                         &passive_writes,
+                         &forced_alone,
+@@ -3534,12 +3544,30 @@ impl World {
+             .navigation_change_sequence
+             .fetch_add(1, Ordering::AcqRel)
+             + 1;
+-        for entity in self.entity_index.mobs(&self.entities) {
++        self.navigation_changes
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .push((*position, sequence));
++    }
++
++    /// Lets mobs reroute around the blocks that changed since the last call. Once per tick and
++    /// before the entities, so it costs one walk over the mobs instead of one per block.
++    fn deliver_navigation_changes(&self, entities: &[Arc<dyn EntityBase>]) {
++        let changes = std::mem::take(
++            &mut *self
++                .navigation_changes
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner),
++        );
++        if changes.is_empty() {
++            return;
++        }
++        entities.par_iter().for_each(|entity| {
+             if let Some(mob) = entity.get_mob() {
+                 mob.get_mob_entity()
+-                    .on_navigation_block_changed(*position, self.uuid, sequence);
++                    .on_navigation_blocks_changed(&changes, self.uuid);
+             }
+-        }
++        });
+     }
+ 
+     pub fn register_block_change(&self, position: BlockPos, block_state_id: BlockStateId) {
+@@ -4202,12 +4230,13 @@ impl World {
+         let max = bounding_box.max_block_pos();
+         let pos_iter = BlockPos::iterate(min, max);
+         let ignored = entity.ignored_block_collisions();
++        let mut blocks = block_reader::BlockReader::new(self);
+ 
+         for pos in pos_iter {
+             if ignored.is_some_and(|(below, slope)| pos == below || slope == Some(pos)) {
+                 continue;
+             }
+-            let state = self.get_block_state(&pos);
++            let state = blocks.state(&pos);
+ 
+             if state.is_air() {
+                 continue;
+@@ -4426,7 +4455,7 @@ impl World {
+         }
+ 
+         let area = bounding_box.expand_all(1.0E-7);
+-        !self.get_all_at_box(&area).iter().any(|entity| {
++        !self.get_collidable_at_box(&area).iter().any(|entity| {
+             let other = entity.get_entity();
+             !entity.is_spectator()
+                 && source.is_none_or(|source| other.entity_id != source.get_entity().entity_id)
+@@ -6745,6 +6774,15 @@ impl World {
+             .collect()
+     }
+ 
++    /// Entities at a box that may stop others from moving into them.
++    pub fn get_collidable_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<dyn EntityBase>> {
++        self.entity_index
++            .query_collidable(&self.entities, *aabb)
++            .into_iter()
++            .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
++            .collect()
++    }
++
+     // Gets all non Player entities at a Box
+     pub fn get_entities_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<dyn EntityBase>> {
+         self.entity_index
+@@ -11440,8 +11478,37 @@ fn bedrock_block_breaking_rate(speed: f32) -> i32 {
+     (speed.clamp(0.0, 1.0) * f32::from(u16::MAX)) as i32
+ }
+ 
++/// What the entities of a world do in one tick, each list in registry order.
++#[derive(Default)]
++struct EntityTurns<'a> {
++    tickable: Vec<&'a Arc<dyn EntityBase>>,
++    /// Primed TNT changes only its own state and reads the blocks next to it, and its detonation
++    /// waits in the explosion queue. It ticks after the other entities, in parallel, instead of
++    /// being planned into islands (a dense field of it defeats the planner). TNT with riders keeps
++    /// its turn, since its passengers tick with it.
++    primed_tnt: Vec<&'a Arc<dyn EntityBase>>,
++    /// Far mobs that skip this tick because of the server's mob limits.
++    idling: Vec<&'a Arc<dyn EntityBase>>,
++    /// Id and bounds of everything that isn't `tickable`.
++    others: Vec<(i32, BoundingBox)>,
++    /// Whether some `tickable` entity needs all of them to tick one after another.
++    needs_order: bool,
++}
++
++impl EntityTurns<'_> {
++    fn merge(mut self, mut next: Self) -> Self {
++        self.tickable.append(&mut next.tickable);
++        self.primed_tnt.append(&mut next.primed_tnt);
++        self.idling.append(&mut next.idling);
++        self.others.append(&mut next.others);
++        self.needs_order |= next.needs_order;
++        self
++    }
++}
++
+ /// Fixed radius-8 spawning footprint around every player that loads chunks,
+ /// independent of simulation distance.
++#[cfg(test)]
+ fn natural_spawn_chunk_count(player_chunks: impl Iterator<Item = Vector2<i32>>) -> i32 {
+     let offsets =
+         pumpkin_data::chunk_view_lut::get_chebyshev_square(natural_spawner::SPAWN_DISTANCE_CHUNK);
+@@ -11454,10 +11521,13 @@ fn natural_spawn_chunk_count(player_chunks: impl Iterator<Item = Vector2<i32>>)
+     chunks.len() as i32
+ }
+ 
++/// The chunks of every player's spawning footprint, kept from tick to tick: with hundreds of players
++/// online somebody always enters another chunk, and only that footprint has to change.
+ #[derive(Default)]
+ struct NaturalSpawnChunkCache {
+     player_chunks: Vec<Vector2<i32>>,
+-    count: i32,
++    /// How many of `player_chunks` cover each chunk.
++    covered: FxHashMap<Vector2<i32>, u32>,
+ }
+ 
+ impl NaturalSpawnChunkCache {
+@@ -11465,10 +11535,40 @@ impl NaturalSpawnChunkCache {
+         player_chunks.sort_unstable_by_key(|pos| (pos.x, pos.y));
+         player_chunks.dedup();
+         if self.player_chunks != player_chunks {
+-            self.count = natural_spawn_chunk_count(player_chunks.iter().copied());
++            let offsets = pumpkin_data::chunk_view_lut::get_chebyshev_square(
++                natural_spawner::SPAWN_DISTANCE_CHUNK,
++            );
++            let missing_in = |chunks: &[Vector2<i32>], center: &Vector2<i32>| {
++                chunks
++                    .binary_search_by_key(&(center.x, center.y), |pos| (pos.x, pos.y))
++                    .is_err()
++            };
++            for center in &player_chunks {
++                if missing_in(&self.player_chunks, center) {
++                    for &(dx, dz) in offsets {
++                        let chunk = center.add_raw(i32::from(dx), i32::from(dz));
++                        *self.covered.entry(chunk).or_default() += 1;
++                    }
++                }
++            }
++            for center in &self.player_chunks {
++                if missing_in(&player_chunks, center) {
++                    for &(dx, dz) in offsets {
++                        let chunk = center.add_raw(i32::from(dx), i32::from(dz));
++                        if let std::collections::hash_map::Entry::Occupied(mut count) =
++                            self.covered.entry(chunk)
++                        {
++                            *count.get_mut() -= 1;
++                            if *count.get() == 0 {
++                                count.remove();
++                            }
++                        }
++                    }
++                }
++            }
+             self.player_chunks = player_chunks;
+         }
+-        self.count
++        self.covered.len() as i32
+     }
+ }
+ 
+diff --git a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+index d96961b0b..8d36bd8e7 100644
+--- a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
++++ b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+@@ -98,10 +98,61 @@ struct ActiveSpawnPlayer {
+     pos: Vector3<f64>,
+ }
+ 
++/// Chunks between a player and the farthest chunk whose mobs count against them.
++const MOB_CAP_CHUNKS: i32 = 9;
++/// Side of the areas players are filed under, as a power of two chunks.
++const PLAYER_AREA_BITS: u32 = 4;
++
++/// The players who take part in spawning, filed by area: every chunk with a mob asks who is near.
++struct ActiveSpawnPlayers {
++    /// In list order.
++    players: Vec<ActiveSpawnPlayer>,
++    areas: FxHashMap<(i32, i32), Vec<usize>>,
++}
++
++impl ActiveSpawnPlayers {
++    fn new(players: Vec<ActiveSpawnPlayer>) -> Self {
++        let mut areas: FxHashMap<_, Vec<usize>> = FxHashMap::default();
++        for (index, player) in players.iter().enumerate() {
++            areas
++                .entry((
++                    player.chunk_pos.x >> PLAYER_AREA_BITS,
++                    player.chunk_pos.y >> PLAYER_AREA_BITS,
++                ))
++                .or_default()
++                .push(index);
++        }
++        Self { players, areas }
++    }
++
++    /// Players whose mob cap the mobs of `chunk_pos` count against, in list order.
++    fn near(&self, chunk_pos: Vector2<i32>) -> Arc<[i32]> {
++        let area = |chunk: i32| chunk >> PLAYER_AREA_BITS;
++        let mut near: Vec<usize> = Vec::new();
++        for x in area(chunk_pos.x - MOB_CAP_CHUNKS)..=area(chunk_pos.x + MOB_CAP_CHUNKS) {
++            for z in area(chunk_pos.y - MOB_CAP_CHUNKS)..=area(chunk_pos.y + MOB_CAP_CHUNKS) {
++                let Some(members) = self.areas.get(&(x, z)) else {
++                    continue;
++                };
++                near.extend(members.iter().copied().filter(|&index| {
++                    let player = &self.players[index];
++                    (chunk_pos.x - player.chunk_pos.x).abs() <= MOB_CAP_CHUNKS
++                        && (chunk_pos.y - player.chunk_pos.y).abs() <= MOB_CAP_CHUNKS
++                        && LocalMobCapCalculator::calc_distance(chunk_pos, &player.pos) < 16384.0
++                }));
++            }
++        }
++        near.sort_unstable();
++        near.into_iter()
++            .map(|index| self.players[index].entity_id)
++            .collect()
++    }
++}
++
+ pub struct LocalMobCapCalculator {
+     player_mob_counts: DashMap<i32, MobCounts>,
+     players_near_chunk: DashMap<Vector2<i32>, Arc<[i32]>>,
+-    active_players: Option<Arc<[ActiveSpawnPlayer]>>,
++    active_players: Option<Arc<ActiveSpawnPlayers>>,
+     /// Players who bring less than the whole monster cap, as a percent of it.
+     monster_percent: Arc<FxHashMap<i32, u8>>,
+ }
+@@ -167,7 +218,7 @@ impl LocalMobCapCalculator {
+         Self {
+             player_mob_counts: DashMap::new(),
+             players_near_chunk: DashMap::new(),
+-            active_players: Some(active.into()),
++            active_players: Some(Arc::new(ActiveSpawnPlayers::new(active))),
+             monster_percent: Arc::new(monster_percent),
+         }
+     }
+@@ -182,7 +233,7 @@ impl LocalMobCapCalculator {
+         let mut min_dst_sq = f64::MAX;
+         let mut found = false;
+         if let Some(active_players) = &self.active_players {
+-            for p in active_players.iter() {
++            for p in &active_players.players {
+                 let dx = x - p.pos.x;
+                 let dy = y - p.pos.y;
+                 let dz = z - p.pos.z;
+@@ -216,27 +267,21 @@ impl LocalMobCapCalculator {
+             return players.value().clone();
+         }
+ 
+-        let mut players = Vec::new();
+-        if let Some(active_players) = &self.active_players {
+-            for p in active_players.iter() {
+-                if (chunk_pos.x - p.chunk_pos.x).abs() <= 9
+-                    && (chunk_pos.y - p.chunk_pos.y).abs() <= 9
+-                    && Self::calc_distance(chunk_pos, &p.pos) < 16384.0
+-                {
+-                    players.push(p.entity_id);
+-                }
+-            }
+-        } else {
+-            for player in world.players.load().iter() {
+-                if player.gamemode.load() == GameMode::Spectator {
+-                    continue;
+-                }
+-                if Self::calc_distance(chunk_pos, &player.position()) < 16384.0 {
+-                    players.push(player.entity_id());
+-                }
+-            }
+-        }
+-        let players: Arc<[i32]> = players.into();
++        let players: Arc<[i32]> = self.active_players.as_ref().map_or_else(
++            || {
++                world
++                    .players
++                    .load()
++                    .iter()
++                    .filter(|player| {
++                        player.gamemode.load() != GameMode::Spectator
++                            && Self::calc_distance(chunk_pos, &player.position()) < 16384.0
++                    })
++                    .map(|player| player.entity_id())
++                    .collect()
++            },
++            |active_players| active_players.near(chunk_pos),
++        );
+         self.players_near_chunk.insert(chunk_pos, players.clone());
+         players
+     }
+diff --git a/crates/pumpkin-core/src/world/tests/mod.rs b/crates/pumpkin-core/src/world/tests/mod.rs
+index f2dc65613..0df78cc87 100644
+--- a/crates/pumpkin-core/src/world/tests/mod.rs
++++ b/crates/pumpkin-core/src/world/tests/mod.rs
+@@ -690,7 +690,7 @@ async fn free_creaking_damage_listener_changes_the_island_plan()
+         None,
+     );
+     let plan = world
+-        .plan_entity_islands(&unrelated, &config, &entities, &tickable, &[])
++        .plan_entity_islands(&unrelated, &config, &entities, &tickable, &[], &[])
+         .ok_or("separated free Creaking fixture must plan in parallel")?;
+     assert!(plan.0.islands.len() > 1);
+     let relevant = PluginManager::new(Vec::new());
+@@ -701,7 +701,7 @@ async fn free_creaking_damage_listener_changes_the_island_plan()
+     );
+     assert!(
+         world
+-            .plan_entity_islands(&relevant, &config, &entities, &tickable, &[])
++            .plan_entity_islands(&relevant, &config, &entities, &tickable, &[], &[])
+             .is_none()
+     );
+     let vouched = EntityIslandsConfig {
+@@ -710,7 +710,7 @@ async fn free_creaking_damage_listener_changes_the_island_plan()
+     };
+     assert!(
+         world
+-            .plan_entity_islands(&relevant, &vouched, &entities, &tickable, &[])
++            .plan_entity_islands(&relevant, &vouched, &entities, &tickable, &[], &[])
+             .is_some_and(|(islands, _)| islands.islands.len() > 1),
+         "a vouched damage listener must not force list order"
+     );
+@@ -755,8 +755,10 @@ async fn idle_linked_creaking_connects_attackers_to_remote_heart_readers()
+     };
+     let plugins = PluginManager::new(Vec::new());
+     let joined = || -> Result<bool, &'static str> {
++        let body = creaking.get_entity();
++        let idle = [(body.entity_id, body.bounding_box.load())];
+         let plan = world
+-            .plan_entity_islands(&plugins, &config, &entities, &tickable, &[])
++            .plan_entity_islands(&plugins, &config, &entities, &tickable, &idle, &[])
+             .ok_or("fixture should have parallel islands")?;
+         Ok(plan
+             .0
+@@ -1653,24 +1655,31 @@ async fn suspended_creaking_releases_pending_home_ticket() -> Result<(), Box<dyn
+     ));
+     protector.set_transient(home);
+     let entities: [Arc<dyn EntityBase>; 1] = [protector.clone()];
++    let tickable = |world: &crate::world::World,
++                    active: &rustc_hash::FxHashSet<Vector2<i32>>| {
++        world
++            .entity_turns(&entities, active, |_| false, |_| false)
++            .tickable
++            .len()
++    };
+     let mut active = rustc_hash::FxHashSet::default();
+     active.insert(chunk);
+-    assert_eq!(world.tickable_entities(&entities, &active).len(), 1);
++    assert_eq!(tickable(&world, &active), 1);
+     assert!(!protector.prepare_mob_tick());
+     assert!(world.level.is_chunk_retained(&home.chunk_position()));
+ 
+     active.clear();
+     let other_folder = tempfile::tempdir()?;
+     let other = crate::entity::ai::test_support::world(&other_folder);
+-    assert!(other.tickable_entities(&entities, &active).is_empty());
++    assert_eq!(tickable(&other, &active), 0);
+     assert!(world.level.is_chunk_retained(&home.chunk_position()));
+     other.level.shutdown().await;
+-    assert!(world.tickable_entities(&entities, &active).is_empty());
++    assert_eq!(tickable(&world, &active), 0);
+     assert!(world.level.is_chunk_retained(&chunk));
+     assert!(!world.level.is_chunk_retained(&home.chunk_position()));
+ 
+     active.insert(chunk);
+-    assert_eq!(world.tickable_entities(&entities, &active).len(), 1);
++    assert_eq!(tickable(&world, &active), 1);
+     assert!(!protector.prepare_mob_tick());
+     assert!(world.level.is_chunk_retained(&home.chunk_position()));
+     protector.release_chunk_tickets();
+@@ -2428,6 +2437,7 @@ async fn listener_collision_changes_in_ticking_chunks_invalidate_nearby_routes()
+     };
+     world.entities.store(Arc::new(vec![cow.clone()]));
+     let next_node_index = || {
++        world.deliver_navigation_changes(&world.entities.load());
+         cow.mob_entity
+             .navigator
+             .lock()
+@@ -2725,6 +2735,30 @@ fn natural_spawn_chunk_cache_invalidates_when_players_move() {
+     assert_eq!(cache.count(vec![Vector2::new(1, 0)]), 289);
+ }
+ 
++#[test]
++fn natural_spawn_chunk_cache_follows_players_who_walk_join_and_leave() {
++    use rand::{RngExt, SeedableRng, rngs::StdRng};
++
++    let mut random = StdRng::seed_from_u64(11);
++    let mut cache = NaturalSpawnChunkCache::default();
++    let mut players = vec![Vector2::new(0, 0); 12];
++    for _ in 0..200 {
++        for player in &mut players {
++            player.x += random.random_range(-3..=3);
++            player.y += random.random_range(-3..=3);
++        }
++        if random.random_range(0..4) == 0 {
++            players.push(Vector2::new(random.random_range(-60..60), 0));
++        } else if players.len() > 2 && random.random_range(0..4) == 0 {
++            players.pop();
++        }
++        assert_eq!(
++            cache.count(players.clone()),
++            natural_spawn_chunk_count(players.iter().copied())
++        );
++    }
++}
++
+ #[tokio::test]
+ async fn passive_cadence_selects_persistent_categories_by_world_age()
+ -> Result<(), Box<dyn std::error::Error>> {
+diff --git a/crates/pumpkin-world/src/biome/cached_chunk_resolver.rs b/crates/pumpkin-world/src/biome/cached_chunk_resolver.rs
+index fd759d790..a816c7fef 100644
+--- a/crates/pumpkin-world/src/biome/cached_chunk_resolver.rs
++++ b/crates/pumpkin-world/src/biome/cached_chunk_resolver.rs
+@@ -14,13 +14,50 @@ const MARGIN: i32 = 1;
+ const SIZE: usize = 6;
+ const CELLS: usize = 5;
+ 
++/// The blocks between eight noise biomes.
++enum Cell {
++    Uniform(u8),
++    Mixed(CellCorners),
++}
++
++/// The corners of a cell in the order of `BiomeManager.getBiome`: bit 2 is x, bit 1 y and bit 0 z.
++/// One array per axis, so the eight distances are computed together.
++struct CellCorners {
++    fiddle: [[f64; 8]; 3],
++    biomes: [u8; 8],
++}
++
++impl CellCorners {
++    const FAR_SIDE: [[f64; 8]; 3] = [
++        [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
++        [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0],
++        [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
++    ];
++
++    /// The biome of the block at this offset in the cell: the first of the nearest corners.
++    fn nearest_biome(&self, block: [usize; 3]) -> u8 {
++        let [x, y, z] = block.map(|offset| offset as f64 / 4.0);
++        let side = |axis: usize, fract: f64, corner: usize| {
++            square_f64((fract - Self::FAR_SIDE[axis][corner]) + self.fiddle[axis][corner])
++        };
++        // Summed x, y, z here, unlike BiomeManager's z, y, x.
++        let distances: [f64; 8] = std::array::from_fn(|corner| {
++            side(0, x, corner) + side(1, y, corner) + side(2, z, corner)
++        });
++        let mut nearest = 0;
++        for corner in 1..8 {
++            if distances[corner] < distances[nearest] {
++                nearest = corner;
++            }
++        }
++        self.biomes[nearest]
++    }
++}
++
+ pub struct CachedChunkBiomeResolver {
+     noise_biomes: Box<[u8]>,
+     fiddle: Box<[[f64; 3]]>,
+     y_size: usize,
+-    min_quart_x: i32,
+-    min_quart_y: i32,
+-    min_quart_z: i32,
+ }
+ 
+ impl CachedChunkBiomeResolver {
+@@ -92,9 +129,6 @@ impl CachedChunkBiomeResolver {
+             noise_biomes,
+             fiddle,
+             y_size,
+-            min_quart_x,
+-            min_quart_y,
+-            min_quart_z,
+         }
+     }
+ 
+@@ -115,26 +149,23 @@ impl CachedChunkBiomeResolver {
+         }
+ 
+         let min_quart_y_below_section = min_quart_y_in_section - 1;
+-        let mut uniform_cells = [None; CELLS * CELLS * CELLS];
++        let mut cells = Vec::with_capacity(CELLS * CELLS * CELLS);
+         for quart_x in 0..CELLS {
+             for quart_y in 0..CELLS {
+                 for quart_z in 0..CELLS {
+-                    uniform_cells[(quart_x * CELLS + quart_y) * CELLS + quart_z] =
+-                        self.uniform_cell(quart_x, min_quart_y_below_section + quart_y, quart_z);
++                    cells.push(self.cell(quart_x, min_quart_y_below_section + quart_y, quart_z));
+                 }
+             }
+         }
+ 
+-        let min_x = (self.min_quart_x + MARGIN) << 2;
+-        let min_y = ((self.min_quart_y + MARGIN) << 2) + (section_index as i32) * 16;
+-        let min_z = (self.min_quart_z + MARGIN) << 2;
+         // Block b of an axis lies in interpolation cell (b + 2) / 4, see
+         // getInterpolationCellStart/End.
+         SectionBiomePalette::from_fn(|x, y, z| {
+-            let cell = (((x + 2) >> 2) * CELLS + ((y + 2) >> 2)) * CELLS + ((z + 2) >> 2);
+-            uniform_cells[cell].unwrap_or_else(|| {
+-                self.get_biome(min_x + x as i32, min_y + y as i32, min_z + z as i32)
+-            })
++            let (x, y, z) = (x + 2, y + 2, z + 2);
++            match &cells[((x >> 2) * CELLS + (y >> 2)) * CELLS + (z >> 2)] {
++                Cell::Uniform(biome) => *biome,
++                Cell::Mixed(corners) => corners.nearest_biome([x & 3, y & 3, z & 3]),
++            }
+         })
+     }
+ 
+@@ -146,69 +177,23 @@ impl CachedChunkBiomeResolver {
+         })
+     }
+ 
+-    fn uniform_cell(&self, quart_x: usize, quart_y: usize, quart_z: usize) -> Option<u8> {
+-        let first = self.noise_biome(quart_x, quart_y, quart_z);
+-        let uniform = (0..8).all(|corner| {
+-            self.noise_biome(
++    fn cell(&self, quart_x: usize, quart_y: usize, quart_z: usize) -> Cell {
++        let corners: [usize; 8] = std::array::from_fn(|corner| {
++            Self::index(
+                 quart_x + ((corner >> 2) & 1),
+                 quart_y + ((corner >> 1) & 1),
+                 quart_z + (corner & 1),
+-            ) == first
+-        });
+-        uniform.then_some(first)
+-    }
+-
+-    fn get_biome(&self, x: i32, y: i32, z: i32) -> u8 {
+-        let abs_x = x - 2;
+-        let abs_y = y - 2;
+-        let abs_z = z - 2;
+-        let parent_x = ((abs_x >> 2) - self.min_quart_x) as usize;
+-        let parent_y = ((abs_y >> 2) - self.min_quart_y) as usize;
+-        let parent_z = ((abs_z >> 2) - self.min_quart_z) as usize;
+-        let fract_x = f64::from(abs_x & 3) / 4.0;
+-        let fract_y = f64::from(abs_y & 3) / 4.0;
+-        let fract_z = f64::from(abs_z & 3) / 4.0;
+-
+-        let mut min_i = 0;
+-        let mut min_fiddled_distance = f64::INFINITY;
+-        for i in 0..8 {
+-            let x_even = (i & 4) == 0;
+-            let y_even = (i & 2) == 0;
+-            let z_even = (i & 1) == 0;
+-            let corner = Self::index(
+-                if x_even { parent_x } else { parent_x + 1 },
+-                if y_even { parent_y } else { parent_y + 1 },
+-                if z_even { parent_z } else { parent_z + 1 },
+                 self.y_size,
+-            );
+-            let fiddle = self.fiddle[corner];
+-            // Summed x, y, z here, unlike BiomeManager's z, y, x.
+-            let next = square_f64(if x_even { fract_x } else { fract_x - 1.0 } + fiddle[0])
+-                + square_f64(if y_even { fract_y } else { fract_y - 1.0 } + fiddle[1])
+-                + square_f64(if z_even { fract_z } else { fract_z - 1.0 } + fiddle[2]);
+-            if min_fiddled_distance > next {
+-                min_i = i;
+-                min_fiddled_distance = next;
+-            }
++            )
++        });
++        let biomes = corners.map(|corner| self.noise_biomes[corner]);
++        if biomes.iter().all(|biome| *biome == biomes[0]) {
++            return Cell::Uniform(biomes[0]);
+         }
+-
+-        self.noise_biome(
+-            if (min_i & 4) == 0 {
+-                parent_x
+-            } else {
+-                parent_x + 1
+-            },
+-            if (min_i & 2) == 0 {
+-                parent_y
+-            } else {
+-                parent_y + 1
+-            },
+-            if (min_i & 1) == 0 {
+-                parent_z
+-            } else {
+-                parent_z + 1
+-            },
+-        )
++        Cell::Mixed(CellCorners {
++            fiddle: std::array::from_fn(|axis| corners.map(|corner| self.fiddle[corner][axis])),
++            biomes,
++        })
+     }
+ 
+     fn noise_biome(&self, quart_x: usize, quart_y: usize, quart_z: usize) -> u8 {
+@@ -219,3 +204,59 @@ impl CachedChunkBiomeResolver {
+         (quart_x * SIZE + quart_z) * y_size + quart_y
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use rand::{RngExt, SeedableRng, rngs::StdRng};
++
++    use super::*;
++    use crate::generation::biome::get_biome_blend;
++
++    #[test]
++    fn sections_hold_the_same_biomes_as_the_block_by_block_blend() {
++        const SEED: i64 = -7_310_842_651;
++        let mut rng = StdRng::seed_from_u64(26);
++        let chunk = ChunkData::empty(3, -2);
++        {
++            let mut sections = chunk.section.biome_sections.write().unwrap();
++            // The first sections are mixed, the others have one biome each.
++            for (index, section) in sections.iter_mut().enumerate() {
++                for cell in 0..64 {
++                    let biome = if index < 6 {
++                        rng.random_range(0..5)
++                    } else {
++                        index as u8
++                    };
++                    section.set(cell & 3, (cell >> 2) & 3, cell >> 4, biome);
++                }
++            }
++        }
++        let filled =
++            CachedChunkBiomeResolver::new(&chunk, &DashMap::default(), SEED).fill_sections();
++        let sections = chunk.section.biome_sections.read().unwrap();
++        for (index, section) in filled.iter().enumerate().take(9) {
++            for block in 0..4096usize {
++                let (x, y, z) = (block & 15, (block >> 4) & 15, block >> 8);
++                let blended = get_biome_blend(
++                    -64,
++                    384,
++                    SEED,
++                    3 * 16 + x as i32,
++                    -64 + (index * 16 + y) as i32,
++                    -2 * 16 + z as i32,
++                );
++                let quart_y = (blended.y + 16) as usize;
++                let expected = sections[quart_y >> 2].get(
++                    (blended.x.clamp(12, 15) & 3) as usize,
++                    quart_y & 3,
++                    (blended.z.clamp(-8, -5) & 3) as usize,
++                );
++                assert_eq!(
++                    section.get(x, y, z),
++                    expected,
++                    "section {index} at {x},{y},{z}"
++                );
++            }
++        }
++    }
++}

@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:37:58 +0000
+Subject: [PATCH 141/142] Let the client take structure ids a plugin adds
+
+---
+ .../pumpkin-command/src/argument_types/resource_or_tag.rs   | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/crates/pumpkin-command/src/argument_types/resource_or_tag.rs b/crates/pumpkin-command/src/argument_types/resource_or_tag.rs
+index 2a7e23be6..6d92fd363 100644
+--- a/crates/pumpkin-command/src/argument_types/resource_or_tag.rs
++++ b/crates/pumpkin-command/src/argument_types/resource_or_tag.rs
+@@ -196,6 +196,12 @@ impl<S: crate::source::CommandSource> ArgumentType<S> for ResourceOrTagKeyArgume
+         }
+     }
+ 
++    /// Some clients check a structure id against the ones the game has, and would refuse one a
++    /// plugin's worldgen adds.
++    fn client_fallback_parser(&self) -> Option<JavaClientArgumentType> {
++        (self.0 == STRUCTURE_REGISTRY).then_some(JavaClientArgumentType::ResourceLocation)
++    }
++
+     fn examples(&self) -> Vec<String> {
+         examples!("foo", "foo:bar", "#foo")
+     }

@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:06:41 -0300
+Subject: [PATCH 100/142] feat(advancement): a plugin hook for "/advancement
+ ... everything"
+
+The command only knows the server's own advancements. The hook lets plugins
+change theirs too and adds how many changed to the command's count.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../pumpkin-core/src/command/commands/advancement.rs |  9 +++++++--
+ crates/pumpkin-core/src/hooks.rs                     | 12 ++++++++++++
+ 2 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/command/commands/advancement.rs b/crates/pumpkin-core/src/command/commands/advancement.rs
+index 0739d628d..fbea81d26 100644
+--- a/crates/pumpkin-core/src/command/commands/advancement.rs
++++ b/crates/pumpkin-core/src/command/commands/advancement.rs
+@@ -304,7 +304,7 @@ fn perform_and_show(
+     action: Action,
+     advancements: &[&'static Advancement],
+ ) -> Result<i32, CommandSyntaxError> {
+-    perform(context, players, action, advancements, true)
++    perform(context, players, action, advancements, true, |_| 0)
+ }
+ 
+ /// Performs a batch action (grant or revoke) on multiple advancements for multiple players.
+@@ -320,6 +320,7 @@ fn perform_and_show(
+ /// * `action` - The action to perform on each advancement (Grant or Revoke)
+ /// * `advancements` - A slice of advancements to apply the action to
+ /// * `show_advancement` - Whether to show advancement notifications to players
++/// * `others` - Changes advancements the server does not know for one player, answers how many
+ ///
+ /// # Returns
+ ///
+@@ -337,11 +338,12 @@ fn perform(
+     action: Action,
+     advancements: &[&'static Advancement],
+     show_advancement: bool,
++    others: impl Fn(&Arc<Player>) -> i32,
+ ) -> Result<i32, CommandSyntaxError> {
+     let mut advancement_count = 0;
+     let mut player_count = 0;
+     for player in targets {
+-        let changed = action.perform(player, advancements, show_advancement);
++        let changed = action.perform(player, advancements, show_advancement) + others(player);
+         if changed > 0 {
+             player_count += 1;
+         }
+@@ -588,6 +590,9 @@ impl CommandExecutor for EveryAdvancementExecutor {
+             action,
+             &Advancement::get_advancements_list(),
+             show_advancement,
++            |player| {
++                crate::hooks::advancements_everything(player, matches!(action, Action::Grant))
++            },
+         )
+     }
+ }
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index 70814351b..d216ad6c2 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -33,6 +33,10 @@ pub type BlockChanged = dyn Fn(&World, &BlockPos, BlockStateId, BlockStateId) +
+ /// Whether a client's claim to be on the ground holds, for its move from one position to another.
+ pub type GroundClaim = dyn Fn(&Player, Vector3<f64>, Vector3<f64>) -> bool + Send + Sync;
+ 
++/// `/advancement <grant|revoke> <player> everything`, for advancements the server does not know:
++/// true to grant, false to revoke. Answers how many changed.
++pub type AdvancementsEverything = dyn Fn(&Arc<Player>, bool) -> i32 + Send + Sync;
++
+ pub struct Slot<T: ?Sized> {
+     on: AtomicBool,
+     /// Two `Arc`s: the swap needs a thin pointer and a `dyn` hook has a fat one.
+@@ -90,6 +94,14 @@ pub static ENTITY: Slot<EntityGate> = Slot::new();
+ pub static BLOCK: Slot<BlockView> = Slot::new();
+ pub static BLOCK_CHANGED: Slot<BlockChanged> = Slot::new();
+ pub static GROUND: Slot<GroundClaim> = Slot::new();
++pub static ADVANCEMENTS_EVERYTHING: Slot<AdvancementsEverything> = Slot::new();
++
++#[must_use]
++pub fn advancements_everything(player: &Arc<Player>, grant: bool) -> i32 {
++    ADVANCEMENTS_EVERYTHING
++        .get()
++        .map_or(0, |hook| hook(player, grant))
++}
+ 
+ /// Asked only for moves that claim the ground.
+ #[must_use]

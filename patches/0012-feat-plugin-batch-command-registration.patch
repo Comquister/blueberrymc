@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 02:23:01 -0300
+Subject: [PATCH 012/142] feat(plugin): batch command registration
+
+Context::register_commands registers several commands with one dispatcher
+rebuild and one resend to online players. register_command clones the whole
+dispatcher per call, so a plugin with ~140 commands (worldedit) spent ~70ms
+of server startup on clones.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ crates/pumpkin-core/src/plugin/api/context.rs | 61 +++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+
+diff --git a/crates/pumpkin-core/src/plugin/api/context.rs b/crates/pumpkin-core/src/plugin/api/context.rs
+index 67c98bcf6..cdbc7f0ba 100644
+--- a/crates/pumpkin-core/src/plugin/api/context.rs
++++ b/crates/pumpkin-core/src/plugin/api/context.rs
+@@ -263,6 +263,67 @@ impl Context {
+         self.reload_commands_for_everyone();
+     }
+ 
++    /// Registers several commands with one dispatcher rebuild and one resend to online players.
++    ///
++    /// `register_command` clones the whole dispatcher per call, so a plugin with a hundred
++    /// commands paid a hundred clones of an ever-growing tree at startup.
++    ///
++    /// # Arguments
++    /// - `commands`: `(node, aliases, permission)` per command; `aliases` may be empty.
++    pub fn register_commands<P: Into<String>>(
++        &self,
++        commands: impl IntoIterator<
++            Item = (
++                crate::command::node::detached::CommandDetachedNode,
++                Vec<String>,
++                P,
++            ),
++        >,
++    ) {
++        let prepared: Vec<_> = commands
++            .into_iter()
++            .map(|(node, aliases, permission)| {
++                let permission = permission.into();
++                let full_permission_node = if permission.contains(':') {
++                    permission
++                } else {
++                    format!("{}:{permission}", self.metadata.name)
++                };
++                let mut node = node;
++                node.meta.source = Some(self.metadata.name.clone());
++                node.owned
++                    .requirements
++                    .0
++                    .push(crate::command::node::Requirement(Arc::new(move |source| {
++                        source.has_permission(&full_permission_node)
++                    })));
++                (node, aliases)
++            })
++            .collect();
++        if prepared.is_empty() {
++            return;
++        }
++
++        self.server.command_dispatcher.rcu(|dispatcher| {
++            // Checked per attempt: an rcu that lost to the sweep sees the flag on retry
++            if self.is_sealed() {
++                return Arc::clone(dispatcher);
++            }
++            self.mark_commands();
++            let mut new_dispatcher = (**dispatcher).clone();
++            for (node, aliases) in &prepared {
++                if aliases.is_empty() {
++                    new_dispatcher.register(node.clone());
++                } else {
++                    new_dispatcher.register_with_aliases(node.clone(), aliases);
++                }
++            }
++            Arc::new(new_dispatcher)
++        });
++
++        self.reload_commands_for_everyone();
++    }
++
+     /// Registers a new command with aliases to the server with a specified permission level.
+     pub fn register_command_with_aliases<P: Into<String>>(
+         &self,

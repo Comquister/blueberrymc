@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:35:23 -0300
+Subject: [PATCH 064/142] feat(entity): the death event names the killer and
+ cause and honours experience and loot
+
+EntityDeathEvent was fired with dropped_exp = 0 and its result thrown away, so a plugin could neither
+see who killed the entity nor change what it dropped. It now fires inside LivingEntity::on_death,
+once, after the kill credit is known and before the loot table, the experience and the equipment:
+
+- killer_id, direct_id, damage_type and killed_by_player say who and what killed it;
+- dropped_exp starts as the experience vanilla would drop and the server drops what the handler
+  leaves there (so a plugin can set it, or force it to 0);
+- drop_loot and drop_equipment (both true) let a handler keep the table or the worn items from
+  dropping.
+
+Without a handler nothing changes. The event stays not cancellable.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ crates/pumpkin-core/src/entity/living.rs      | 47 ++++++++++++-------
+ .../plugin/api/events/entity/entity_death.rs  | 31 +++++++++++-
+ crates/pumpkin-wasm-host/src/events/entity.rs |  5 +-
+ 3 files changed, 59 insertions(+), 24 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/entity/living.rs b/crates/pumpkin-core/src/entity/living.rs
+index 3318ec3f9..f982284b2 100644
+--- a/crates/pumpkin-core/src/entity/living.rs
++++ b/crates/pumpkin-core/src/entity/living.rs
+@@ -3380,22 +3380,41 @@ impl LivingEntity {
+                 ..Default::default()
+             };
+ 
++            let mobs_drop = world.level_info.load().game_rules.mob_drops;
++            let vanilla_exp = if perished
++                && params.killed_by_player.unwrap_or(false)
++                && mobs_drop
++                && dyn_self.should_drop_experience()
++            {
++                i32::try_from(dyn_self.get_experience_reward(killer)).unwrap_or(i32::MAX)
++            } else {
++                0
++            };
++            let mut death_event =
++                crate::plugin::api::events::entity::entity_death::EntityDeathEvent::new(
++                    self.entity.entity_id,
++                    vanilla_exp,
++                );
++            death_event.killer_id = killer.map(|k| k.get_entity().entity_id);
++            death_event.direct_id = source.map(|s| s.get_entity().entity_id);
++            death_event.damage_type = Some(damage_type);
++            death_event.killed_by_player = has_player_kill;
++            if let Some(server) = world.server.upgrade() {
++                death_event = server.plugin_manager.fire_blocking(&server, death_event);
++            }
++
+             if perished && let Some(mob) = dyn_self.get_mob() {
+                 mob.pre_drop_death_loot();
+             }
+ 
+-            let should_drop_loot = perished && dyn_self.should_drop_loot();
+-            if should_drop_loot {
++            let may_drop_loot = perished && dyn_self.should_drop_loot();
++            if may_drop_loot && death_event.drop_loot {
+                 self.drop_loot(&*dyn_self, &params);
+             }
+ 
+-            // Award experience
+-            if perished
+-                && params.killed_by_player.unwrap_or(false)
+-                && world.level_info.load().game_rules.mob_drops
+-                && dyn_self.should_drop_experience()
+-            {
+-                let amount = dyn_self.get_experience_reward(killer);
++            // Award experience: what vanilla would, or what a plugin set on the event.
++            if perished && mobs_drop {
++                let amount = u32::try_from(death_event.dropped_exp).unwrap_or(0);
+                 if amount > 0 {
+                     ExperienceOrbEntity::spawn(&world, self.entity.pos.load(), amount);
+                 }
+@@ -3404,7 +3423,7 @@ impl LivingEntity {
+                 self.entity.pose.store(EntityPose::Dying);
+             }
+ 
+-            if should_drop_loot && dyn_self.get_player().is_none() {
++            if may_drop_loot && death_event.drop_equipment && dyn_self.get_player().is_none() {
+                 self.drop_equipment(looting_level);
+             }
+             if perished && let Some(mob) = dyn_self.get_mob() {
+@@ -5030,14 +5049,6 @@ impl LivingEntity {
+             } else {
+                 self.set_health(0.0);
+             }
+-            let death_event =
+-                crate::plugin::api::events::entity::entity_death::EntityDeathEvent::new(
+-                    self.entity.entity_id,
+-                    0,
+-                );
+-            if let Some(server) = world.server.upgrade() {
+-                server.plugin_manager.fire_blocking(&server, death_event);
+-            }
+             if took_full_damage {
+                 self.play_secondary_hurt_sound(caller, damage_type);
+             }
+diff --git a/crates/pumpkin-core/src/plugin/api/events/entity/entity_death.rs b/crates/pumpkin-core/src/plugin/api/events/entity/entity_death.rs
+index f146794d2..8ae9a5cdd 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/entity/entity_death.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/entity/entity_death.rs
+@@ -1,16 +1,37 @@
+ use crate::entity::player::Player;
++use pumpkin_data::damage::DamageType;
+ use pumpkin_macros::{Event, cancellable};
+ use pumpkin_util::text::TextComponent;
+ use std::sync::Arc;
+ 
+-/// An event that occurs when an entity dies.
++/// An event that occurs when an entity dies, after the server knows who killed it and before it
++/// drops its loot and experience. Not cancellable.
+ #[derive(Event, Clone)]
+ pub struct EntityDeathEvent {
+     /// The ID of the entity that died.
+     pub entity_id: i32,
+ 
+-    /// The amount of experience dropped by the entity.
++    /// The experience about to drop: what vanilla would drop (0 when nobody is credited with the
++    /// kill). The server drops what is here when the event returns, so a plugin can set it.
+     pub dropped_exp: i32,
++
++    /// The entity credited with the kill (the owner of a projectile, the attacker).
++    pub killer_id: Option<i32>,
++
++    /// The entity that dealt the final blow itself (the arrow, the attacker in melee).
++    pub direct_id: Option<i32>,
++
++    /// What killed it.
++    pub damage_type: Option<DamageType>,
++
++    /// Whether a player gets the kill (vanilla's condition for experience and some loot).
++    pub killed_by_player: bool,
++
++    /// Whether the loot table drops. Set it to `false` to drop nothing from the table.
++    pub drop_loot: bool,
++
++    /// Whether the equipment the entity wears drops.
++    pub drop_equipment: bool,
+ }
+ 
+ impl EntityDeathEvent {
+@@ -19,6 +40,12 @@ impl EntityDeathEvent {
+         Self {
+             entity_id,
+             dropped_exp,
++            killer_id: None,
++            direct_id: None,
++            damage_type: None,
++            killed_by_player: false,
++            drop_loot: true,
++            drop_equipment: true,
+         }
+     }
+ }
+diff --git a/crates/pumpkin-wasm-host/src/events/entity.rs b/crates/pumpkin-wasm-host/src/events/entity.rs
+index 8a4042863..7b2b35516 100644
+--- a/crates/pumpkin-wasm-host/src/events/entity.rs
++++ b/crates/pumpkin-wasm-host/src/events/entity.rs
+@@ -178,10 +178,7 @@ impl ToFromWasmEvent for EntityDeathEvent {
+     }
+ 
+     fn from_wasm_event(data: Self::Wit, _state: &mut PluginHostState) -> Self {
+-        Self {
+-            entity_id: data.entity_id,
+-            dropped_exp: data.dropped_exp,
+-        }
++        Self::new(data.entity_id, data.dropped_exp)
+     }
+ }
+ 

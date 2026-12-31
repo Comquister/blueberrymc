@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 14:28:10 -0300
+Subject: [PATCH 031/142] perf(poi): walk the sections that hold points of
+ interest when looking for a village
+
+Mobs ask for the distance to a village often, and each question probed every
+section in reach and formatted the region file path every time. With a hundred
+players it took about a fifth of the tick thread.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ crates/pumpkin-world/src/poi/mod.rs | 90 ++++++++++++-----------------
+ 1 file changed, 36 insertions(+), 54 deletions(-)
+
+diff --git a/crates/pumpkin-world/src/poi/mod.rs b/crates/pumpkin-world/src/poi/mod.rs
+index 7c389827e..0976182e2 100644
+--- a/crates/pumpkin-world/src/poi/mod.rs
++++ b/crates/pumpkin-world/src/poi/mod.rs
+@@ -488,36 +488,15 @@ fn sort_records(records: &mut [PoiRecord], center: BlockPos) {
+     });
+ }
+ 
+-fn sections_at_distance(section: SectionPos, distance: i32) -> Vec<SectionPos> {
+-    if distance == 0 {
+-        return vec![section];
+-    }
+-
+-    let mut result = Vec::new();
+-    for dx in -distance..=distance {
+-        let dx_abs = dx.abs();
+-        for dy in -distance..=distance {
+-            let remaining = distance - dx_abs - dy.abs();
+-            if remaining < 0 {
+-                continue;
+-            }
+-            if remaining == 0 {
+-                result.push(SectionPos::new(section.x + dx, section.y + dy, section.z));
+-            } else {
+-                result.push(SectionPos::new(
+-                    section.x + dx,
+-                    section.y + dy,
+-                    section.z + remaining,
+-                ));
+-                result.push(SectionPos::new(
+-                    section.x + dx,
+-                    section.y + dy,
+-                    section.z - remaining,
+-                ));
+-            }
+-        }
+-    }
+-    result
++fn is_village_center(entries: &FxHashMap<(i32, i32, i32), PoiEntry>) -> bool {
++    entries.values().any(|entry| {
++        typed_record(entry).is_some_and(|record| {
++            record
++                .poi_type
++                .has_tag(&PointOfInterestType::MINECRAFT_VILLAGE)
++                && record.is_occupied()
++        })
++    })
+ }
+ 
+ /// Region-based POI storage using MCA format
+@@ -543,13 +522,15 @@ impl PoiStorage {
+         (chunk_x >> 5, chunk_z >> 5)
+     }
+ 
+-    fn region_path(&self, rx: i32, rz: i32) -> PathBuf {
+-        self.folder.join(format!("r.{rx}.{rz}.mca"))
++    fn region_path(folder: &Path, rx: i32, rz: i32) -> PathBuf {
++        folder.join(format!("r.{rx}.{rz}.mca"))
+     }
+ 
+     fn get_or_load_region(&mut self, rx: i32, rz: i32) -> &mut PoiRegion {
+-        let path = self.region_path(rx, rz);
++        let folder = &self.folder;
+         self.regions.entry((rx, rz)).or_insert_with(|| {
++            // Built only on a miss: this runs for every point of interest lookup.
++            let path = Self::region_path(folder, rx, rz);
+             PoiRegion::load(&path).unwrap_or_else(|e| {
+                 if path.exists() {
+                     warn!("Failed to load POI region {}: {}", path.display(), e);
+@@ -605,20 +586,6 @@ impl PoiStorage {
+         records
+     }
+ 
+-    fn is_village_center(&mut self, section: SectionPos) -> bool {
+-        let region = self.get_or_load_region(section.x >> 5, section.z >> 5);
+-        region.section_entries(section).is_some_and(|entries| {
+-            entries.values().any(|entry| {
+-                typed_record(entry).is_some_and(|record| {
+-                    record
+-                        .poi_type
+-                        .has_tag(&PointOfInterestType::MINECRAFT_VILLAGE)
+-                        && record.is_occupied()
+-                })
+-            })
+-        })
+-    }
+-
+     pub fn add(&mut self, pos: BlockPos, poi_type: &str) {
+         self.add_with_free_tickets(pos, poi_type, 0);
+     }
+@@ -811,16 +778,26 @@ impl PoiStorage {
+ 
+     pub const MAX_VILLAGE_DISTANCE: i32 = 6;
+ 
++    /// Distance in sections to the closest village section, or one past `MAX_VILLAGE_DISTANCE`.
++    ///
++    /// Mobs ask this often, so it walks the sections that hold points of interest instead of
++    /// probing every position in reach, most of which hold none.
+     pub fn sections_to_village(&mut self, section: SectionPos) -> i32 {
+-        for distance in 0..=Self::MAX_VILLAGE_DISTANCE {
+-            if sections_at_distance(section, distance)
+-                .into_iter()
+-                .any(|candidate| self.is_village_center(candidate))
+-            {
+-                return distance;
++        const REACH: i32 = PoiStorage::MAX_VILLAGE_DISTANCE;
++        let mut closest = REACH + 1;
++        for rx in ((section.x - REACH) >> 5)..=((section.x + REACH) >> 5) {
++            for rz in ((section.z - REACH) >> 5)..=((section.z + REACH) >> 5) {
++                for (candidate, entries) in &self.get_or_load_region(rx, rz).sections {
++                    let distance = (candidate.x - section.x).abs()
++                        + (candidate.y - section.y).abs()
++                        + (candidate.z - section.z).abs();
++                    if distance < closest && is_village_center(entries) {
++                        closest = distance;
++                    }
++                }
+             }
+         }
+-        Self::MAX_VILLAGE_DISTANCE + 1
++        closest
+     }
+ 
+     pub fn refresh_section(&mut self, section: SectionPos, found: &[(BlockPos, PoiType)]) {
+@@ -1193,6 +1170,11 @@ mod tests {
+             storage.sections_to_village(SectionPos::new(origin.x + 3, origin.y, origin.z)),
+             3
+         );
++        // Asked from the neighbouring region.
++        assert_eq!(
++            storage.sections_to_village(SectionPos::new(origin.x - 2, origin.y + 1, origin.z - 1)),
++            4
++        );
+         assert_eq!(
+             storage.sections_to_village(SectionPos::new(origin.x, origin.y, origin.z + 6)),
+             6

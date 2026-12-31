@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 12:44:30 -0300
+Subject: [PATCH 073/142] fix(world): populate 3x3 biome neighborhood in
+ generate_natural_terrain
+
+---
+ .../src/generation/generator/mod.rs           | 32 +++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/crates/pumpkin-world/src/generation/generator/mod.rs b/crates/pumpkin-world/src/generation/generator/mod.rs
+index f03588dcc..6a2a08403 100644
+--- a/crates/pumpkin-world/src/generation/generator/mod.rs
++++ b/crates/pumpkin-world/src/generation/generator/mod.rs
+@@ -894,6 +894,16 @@ impl WorldGenerator {
+                 proto.step_to_noise(vanilla);
+                 let mut surface_biomes = SurfaceBiomeNeighborhood::new(chunk_x, chunk_z);
+                 surface_biomes.push_proto(&proto);
++                for dx in -1..=1 {
++                    for dz in -1..=1 {
++                        if dx == 0 && dz == 0 {
++                            continue;
++                        }
++                        let mut neighbor = ProtoChunk::new(chunk_x + dx, chunk_z + dz, self);
++                        neighbor.step_to_biomes(vanilla);
++                        surface_biomes.push_proto(&neighbor);
++                    }
++                }
+                 proto.step_to_surface(vanilla, &surface_biomes);
+                 proto.step_to_carvers(vanilla);
+                 Some(proto)
+@@ -905,6 +915,16 @@ impl WorldGenerator {
+                 hybrid.run_noise(&mut proto);
+                 let mut surface_biomes = SurfaceBiomeNeighborhood::new(chunk_x, chunk_z);
+                 surface_biomes.push_proto(&proto);
++                for dx in -1..=1 {
++                    for dz in -1..=1 {
++                        if dx == 0 && dz == 0 {
++                            continue;
++                        }
++                        let mut neighbor = ProtoChunk::new(chunk_x + dx, chunk_z + dz, self);
++                        hybrid.run_biomes(&mut neighbor);
++                        surface_biomes.push_proto(&neighbor);
++                    }
++                }
+                 hybrid.run_surface(&mut proto, &surface_biomes);
+                 hybrid.run_carvers(&mut proto);
+                 Some(proto)
+@@ -1667,4 +1687,16 @@ mod tests {
+             .get_or_compute(key, 3, 4, check);
+         assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 1);
+     }
++
++    #[test]
++    fn generate_natural_terrain_covers_3x3_surface_biome_neighborhood() {
++        let world_gen = WorldGenerator::Noise(Arc::new(VanillaGenerator::new(
++            Seed(12345),
++            Dimension::OVERWORLD,
++        )));
++        for cx in 0..4 {
++            let chunk = world_gen.generate_natural_terrain(cx, 0);
++            assert!(chunk.is_some());
++        }
++    }
+ }

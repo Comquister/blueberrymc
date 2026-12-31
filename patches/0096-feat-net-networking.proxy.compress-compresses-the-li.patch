@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:39:03 -0300
+Subject: [PATCH 096/142] feat(net): networking.proxy.compress compresses the
+ link to a proxy on another machine
+
+Behind Velocity, Vine or BungeeCord nothing was compressed: right on one machine, but with the proxy at
+a host the link carried seven times as much (196 MB against 28 with 30 bots). Off by default.
+Tried with bots: through Velocity 4.4.0 with 26.3 clients, and directly with 26.3 and 26.4.1, with and
+without encryption. Not tried: 26.4 and later through a proxy.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ crates/pumpkin-config/src/networking/proxy.rs |  6 ++++++
+ .../src/net/java/login/login_start.rs         | 19 +++++++------------
+ 2 files changed, 13 insertions(+), 12 deletions(-)
+
+diff --git a/crates/pumpkin-config/src/networking/proxy.rs b/crates/pumpkin-config/src/networking/proxy.rs
+index ae40ad2f1..9f2cf45f7 100644
+--- a/crates/pumpkin-config/src/networking/proxy.rs
++++ b/crates/pumpkin-config/src/networking/proxy.rs
+@@ -10,6 +10,12 @@ pub struct ProxyConfig {
+     /// Whether proxy support is enabled.
+     #[toml(default = Self::default().enabled)]
+     pub enabled: bool,
++    /// Whether packets to Velocity, Vine or `BungeeCord` are compressed, with the settings of
++    /// `[networking.java.compression]`. Worth its CPU when the proxy is on another machine: without
++    /// it the link between the two carries several times as much. Leave it off for a proxy on this
++    /// machine.
++    #[toml(default = Self::default().compress)]
++    pub compress: bool,
+     /// Configuration for `HAProxy` PROXY protocol integration.
+     #[toml(default = Self::default().haproxy)]
+     pub haproxy: HAProxyConfig,
+diff --git a/crates/pumpkin-core/src/net/java/login/login_start.rs b/crates/pumpkin-core/src/net/java/login/login_start.rs
+index 325c14a63..64afce287 100644
+--- a/crates/pumpkin-core/src/net/java/login/login_start.rs
++++ b/crates/pumpkin-core/src/net/java/login/login_start.rs
+@@ -36,6 +36,13 @@ impl PendingConnection {
+         }
+ 
+         let proxy = &server.advanced_config.networking.proxy;
++        let forwarded = proxy.enabled
++            && (proxy.vine.enabled || proxy.velocity.enabled || proxy.bungeecord.enabled);
++        let compression = &server.advanced_config.networking.java.compression;
++        if compression.enabled && (!forwarded || proxy.compress) {
++            // Told to the other side once the login is accepted, see `finish_login`.
++            self.requested_compression = Some(compression.info.clone());
++        }
+         if proxy.enabled && proxy.vine.enabled {
+             vine::vine_login(self).await;
+             None
+@@ -72,18 +79,6 @@ impl PendingConnection {
+                 profile_actions: None,
+             };
+ 
+-            if server.advanced_config.networking.java.compression.enabled {
+-                self.requested_compression = Some(
+-                    server
+-                        .advanced_config
+-                        .networking
+-                        .java
+-                        .compression
+-                        .info
+-                        .clone(),
+-                );
+-            }
+-
+             self.gameprofile = Some(profile.clone());
+ 
+             let online_mode = server.advanced_config.networking.java.online_mode;

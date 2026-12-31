@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:49:11 -0300
+Subject: [PATCH 067/142] feat(entity): a plugin can cancel a lethal blow
+ before the entity dies
+
+EntityPreDeathEvent fires in LivingEntity::damage_with_context when a blow takes the health to zero,
+after armor and effects have counted and before the totem check and any part of the death. Cancelling
+it keeps the entity alive with the health the event carries (1.0 by default), for mobs and players
+alike. It names the killer, the direct source and the damage type. A handler on the damage event
+could not tell a blow was lethal once armor reduced it, and could not see the other paths to zero.
+No handler keeps vanilla behaviour.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ crates/pumpkin-core/src/entity/living.rs      | 39 ++++++++++++++++
+ .../api/events/entity/entity_pre_death.rs     | 44 +++++++++++++++++++
+ .../src/plugin/api/events/entity/mod.rs       |  2 +
+ 3 files changed, 85 insertions(+)
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/entity/entity_pre_death.rs
+
+diff --git a/crates/pumpkin-core/src/entity/living.rs b/crates/pumpkin-core/src/entity/living.rs
+index f982284b2..2b8a00aaa 100644
+--- a/crates/pumpkin-core/src/entity/living.rs
++++ b/crates/pumpkin-core/src/entity/living.rs
+@@ -3803,6 +3803,39 @@ impl LivingEntity {
+     /// Vanilla `LivingEntity.checkTotemDeathProtection`: checks both hands in `MAIN_HAND`,
+     /// `OFF_HAND` order for `minecraft:death_protection`, consumes 1 item, sets health to `1.0`,
+     /// executes `DeathProtection.death_effects`, and broadcasts entity status `35`.
++    /// Fires [`EntityPreDeathEvent`](crate::plugin::api::events::entity::entity_pre_death::EntityPreDeathEvent)
++    /// for a blow that took the health to zero. `true` when a plugin cancelled it: the entity then
++    /// has the health the event holds.
++    fn death_cancelled_by_plugin(
++        &self,
++        caller: &dyn EntityBase,
++        damage_type: DamageType,
++        source: Option<&dyn EntityBase>,
++        cause: Option<&dyn EntityBase>,
++    ) -> bool {
++        let world = self.entity.world.load();
++        let Some(server) = world.server.upgrade() else {
++            return false;
++        };
++        let event = crate::plugin::api::events::entity::entity_pre_death::EntityPreDeathEvent::new(
++            self.entity.entity_id,
++            cause.or(source).map(|k| k.get_entity().entity_id),
++            source.map(|s| s.get_entity().entity_id),
++            damage_type,
++        );
++        let event = server.plugin_manager.fire_blocking(&server, event);
++        if !event.cancelled {
++            return false;
++        }
++        let keep = event.health.max(0.01);
++        if let Some(player) = caller.get_player() {
++            player.set_health(keep);
++        } else {
++            self.set_health(keep);
++        }
++        true
++    }
++
+     fn check_totem_death_protection(
+         &self,
+         caller: &dyn EntityBase,
+@@ -5043,6 +5076,12 @@ impl LivingEntity {
+             }
+         }
+ 
++        if self.health.load() <= 0.0 && self.death_cancelled_by_plugin(caller, damage_type, source, cause)
++        {
++            // A plugin kept it alive: the deferred zero health becomes what the plugin left.
++            return true;
++        }
++
+         if self.health.load() <= 0.0 && !self.check_totem_death_protection(caller, &damage_type) {
+             if let Some(player) = caller.get_player() {
+                 player.set_health(0.0);
+diff --git a/crates/pumpkin-core/src/plugin/api/events/entity/entity_pre_death.rs b/crates/pumpkin-core/src/plugin/api/events/entity/entity_pre_death.rs
+new file mode 100644
+index 000000000..c8fb9bb4c
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/entity/entity_pre_death.rs
+@@ -0,0 +1,44 @@
++use pumpkin_data::damage::DamageType;
++use pumpkin_macros::{Event, cancellable};
++
++/// An event that occurs when a blow would take an entity's health to zero, before the totem check
++/// and before anything of its death happens. Cancel it and the entity lives on with
++/// [`EntityPreDeathEvent::health`] health.
++#[cancellable]
++#[derive(Event, Clone)]
++pub struct EntityPreDeathEvent {
++    /// The ID of the entity that would die.
++    pub entity_id: i32,
++
++    /// The entity credited with the blow (the owner of a projectile, the attacker).
++    pub killer_id: Option<i32>,
++
++    /// The entity that dealt the blow itself (the arrow, the attacker in melee).
++    pub direct_id: Option<i32>,
++
++    /// What the blow is.
++    pub damage_type: DamageType,
++
++    /// The health the entity keeps when the event is cancelled (a small positive number; it is
++    /// capped at the entity's maximum health).
++    pub health: f32,
++}
++
++impl EntityPreDeathEvent {
++    #[must_use]
++    pub const fn new(
++        entity_id: i32,
++        killer_id: Option<i32>,
++        direct_id: Option<i32>,
++        damage_type: DamageType,
++    ) -> Self {
++        Self {
++            entity_id,
++            killer_id,
++            direct_id,
++            damage_type,
++            health: 1.0,
++            cancelled: false,
++        }
++    }
++}
+diff --git a/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs b/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs
+index 5a92bcf6b..7e51af95c 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/entity/mod.rs
+@@ -35,6 +35,7 @@ pub mod entity_pose_change;
+ pub mod entity_potion_effect;
+ pub mod entity_regain_health;
+ pub mod entity_remove;
++pub mod entity_pre_death;
+ pub mod entity_resurrect;
+ pub mod entity_shoot_bow;
+ pub mod entity_spawn;
+@@ -113,6 +114,7 @@ pub use entity_pose_change::*;
+ pub use entity_potion_effect::*;
+ pub use entity_regain_health::*;
+ pub use entity_remove::*;
++pub use entity_pre_death::*;
+ pub use entity_resurrect::*;
+ pub use entity_shoot_bow::*;
+ pub use entity_spawn::*;

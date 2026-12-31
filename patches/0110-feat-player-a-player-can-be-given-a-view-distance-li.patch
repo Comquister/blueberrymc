@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 20:29:46 -0300
+Subject: [PATCH 110/142] feat(player): a player can be given a view distance
+ limit of their own
+
+A hook for plugins: `set_view_limit` caps how far one player sees, under the server's own limits.
+Without a plugin nothing changes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/pumpkin-core/src/entity/player.rs      | 77 +++++++++++++++++++
+ .../net/bedrock/play/request_chunk_radius.rs  |  4 +-
+ .../pumpkin-core/src/world/chunks/chunker.rs  | 34 ++++----
+ crates/pumpkin-core/src/world/mod.rs          |  8 +-
+ 4 files changed, 100 insertions(+), 23 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index eaf8886ce..e5747eb92 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -823,6 +823,8 @@ pub struct Player {
+     pub chunk_sender: Mutex<crate::net::ChunkSender>,
+     pub chunk_listener: Mutex<AreaChunkListener>,
+     pub held_chunk_tickets: Mutex<Option<HeldChunkTickets>>,
++    /// How far this player may see below the server's own limits, 0 without a limit of their own.
++    view_limit: AtomicU8,
+     /// The version of the server's distance limits this player has applied.
+     distance_limits_version: AtomicU32,
+     /// The view distance of the player when no newer limits were waiting to be applied, 0 at first.
+@@ -1189,6 +1191,7 @@ impl Player {
+             chunk_sender: Mutex::new(crate::net::ChunkSender::new()),
+             chunk_listener: Mutex::new(world.level.chunk_listener.add_area_chunk_listener()),
+             held_chunk_tickets: Mutex::new(None),
++            view_limit: AtomicU8::new(0),
+             distance_limits_version: AtomicU32::new(0),
+             view_before_limits: AtomicU8::new(0),
+             chunk_send_epoch: AtomicU32::new(0),
+@@ -1536,6 +1539,26 @@ impl Player {
+         self.pair_entities_in_chunks(world, &ready);
+     }
+ 
++    /// Caps how far this player sees, whatever their client asks for. The server's own limits still
++    /// count; `None` leaves only those.
++    pub fn set_view_limit(&self, limit: Option<NonZero<u8>>) {
++        let limit = limit.map_or(0, |limit| {
++            limit
++                .get()
++                .max(crate::world::chunker::DistanceLimits::MIN_DISTANCE)
++        });
++        if self.view_limit.swap(limit, Ordering::AcqRel) != limit {
++            // Behind the server's version, the player applies the limits on one of the next ticks.
++            self.distance_limits_version.fetch_sub(1, Ordering::Release);
++        }
++    }
++
++    /// The limit [`Self::set_view_limit`] set.
++    #[must_use]
++    pub fn view_limit(&self) -> Option<NonZero<u8>> {
++        NonZero::new(self.view_limit.load(Ordering::Acquire))
++    }
++
+     /// Applies changed distance limits when it is this player's turn.
+     fn follow_distance_limits(&self, server: &Server, world: &World) {
+         let version = server.distance_limits.version();
+@@ -11725,4 +11748,58 @@ mod tests {
+ 
+         assert_eq!(read_last_death_location(&nbt), None);
+     }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn a_player_sees_no_farther_than_their_own_limit()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use crate::{entity::ai::test_support, world::chunker};
++        use pumpkin_data::{
++            dimension::Dimension,
++            packet::{CURRENT_MC_VERSION, clientbound::play::SET_CHUNK_CACHE_RADIUS},
++        };
++        use pumpkin_protocol::java::{client::play::CKeepAlive, packet_decoder::TCPNetworkDecoder};
++        use std::num::NonZero;
++
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let (player, peer) = test_support::java_sound_recipient(&server, &world, "FarViewer")?;
++        let client = player.client.java().ok_or("Missing Java client")?;
++        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer));
++        player.config.store(Arc::new(PlayerConfig {
++            view_distance: NonZero::new(32).ok_or("0")?,
++            ..PlayerConfig::default()
++        }));
++        server.distance_limits.set(5, 2);
++        let view_with = |limit| {
++            player.set_view_limit(NonZero::new(limit));
++            // Long enough for this player's turn to come once.
++            for tick in 0..Player::DISTANCE_LIMITS_TICKS {
++                player.tick_counter.store(tick, Ordering::Relaxed);
++                player.follow_distance_limits(&server, &world);
++            }
++            chunker::get_view_distance(&player).get()
++        };
++
++        assert_eq!(view_with(3), 3);
++        // Setting the same again tells the client nothing.
++        assert_eq!(view_with(3), 3);
++        // The server's limit still counts, and a limit of one chunk is not possible.
++        assert_eq!(view_with(9), 5);
++        assert_eq!(view_with(1), 2);
++        assert_eq!(view_with(0), 5);
++
++        assert!(client.try_send_packet(&CKeepAlive::new(1)));
++        let packets =
++            test_support::read_java_packets_through_marker(&mut decoder, CURRENT_MC_VERSION, 1)
++                .await?;
++        server.shutdown().await;
++        let told: Vec<_> = packets
++            .iter()
++            .filter(|packet| packet.id == SET_CHUNK_CACHE_RADIUS.0)
++            .filter_map(|packet| packet.payload.as_ref().first().copied())
++            .collect();
++        assert_eq!(told, [3, 5, 2, 5]);
++        Ok(())
++    }
+ }
+diff --git a/crates/pumpkin-core/src/net/bedrock/play/request_chunk_radius.rs b/crates/pumpkin-core/src/net/bedrock/play/request_chunk_radius.rs
+index 30734b3a5..8c1ea06a2 100644
+--- a/crates/pumpkin-core/src/net/bedrock/play/request_chunk_radius.rs
++++ b/crates/pumpkin-core/src/net/bedrock/play/request_chunk_radius.rs
+@@ -21,9 +21,7 @@ impl BedrockClient {
+         );
+ 
+         // The wish is remembered as asked; the answer also respects the limit in force.
+-        let limit = server
+-            .distance_limits
+-            .view(server.advanced_config.networking.bedrock.view_distance);
++        let limit = chunker::max_view_distance(player, &server);
+         self.try_enqueue_client_packet(&CChunkRadiusUpdated {
+             chunk_radius: VarInt(view_distance.min(i32::from(limit.get()))),
+         });
+diff --git a/crates/pumpkin-core/src/world/chunks/chunker.rs b/crates/pumpkin-core/src/world/chunks/chunker.rs
+index ca06dd258..112acda4f 100644
+--- a/crates/pumpkin-core/src/world/chunks/chunker.rs
++++ b/crates/pumpkin-core/src/world/chunks/chunker.rs
+@@ -44,7 +44,7 @@ impl Default for DistanceLimits {
+ }
+ 
+ impl DistanceLimits {
+-    const MIN_DISTANCE: u8 = 2;
++    pub(crate) const MIN_DISTANCE: u8 = 2;
+     pub const DEFAULT_VIEW_MARGIN: u8 = 8;
+     /// One chunk: farther out, simulated chunks would leave the view.
+     const MAX_VIEW_MARGIN: u8 = 16;
+@@ -101,22 +101,32 @@ pub fn simulation_distance(server: &Server) -> u8 {
+         .get()
+ }
+ 
+-pub fn get_view_distance(player: &Player) -> NonZero<u8> {
+-    let fallback = NonZero::new(2).unwrap_or(NonZero::<u8>::MIN);
+-    let Some(server) = player.world().server.upgrade() else {
+-        return fallback;
+-    };
+-    let max_view_distance = match player.client.as_ref() {
++/// The shortest view distance there is.
++fn min_view_distance() -> NonZero<u8> {
++    NonZero::new(DistanceLimits::MIN_DISTANCE).unwrap_or(NonZero::<u8>::MIN)
++}
++
++/// How far the server lets this player see, however far their client asks to.
++#[must_use]
++pub fn max_view_distance(player: &Player, server: &Server) -> NonZero<u8> {
++    let configured = match player.client.as_ref() {
+         ClientPlatform::Java(_) => server.advanced_config.networking.java.view_distance,
+         ClientPlatform::Bedrock(_) => server.advanced_config.networking.bedrock.view_distance,
+-        ClientPlatform::SimulatedPlayer(_) => fallback,
++        ClientPlatform::SimulatedPlayer(_) => min_view_distance(),
++    };
++    let limit = server.distance_limits.view(configured);
++    player.view_limit().map_or(limit, |own| own.min(limit))
++}
++
++pub fn get_view_distance(player: &Player) -> NonZero<u8> {
++    let Some(server) = player.world().server.upgrade() else {
++        return min_view_distance();
+     };
+-    let max_view_distance = server.distance_limits.view(max_view_distance);
+     player
+         .config
+         .load()
+         .view_distance
+-        .clamp(fallback, max_view_distance)
++        .clamp(min_view_distance(), max_view_distance(player, &server))
+ }
+ 
+ /// Whether `pos` is at most `margin` blocks outside of `chunk`, at any height.
+@@ -152,9 +162,7 @@ pub fn apply_distance_limits(player: &Arc<Player>) {
+     // The client has to know a larger radius before it gets the chunks inside it.
+     match player.client.as_ref() {
+         ClientPlatform::Java(java_client) => {
+-            let view = server
+-                .distance_limits
+-                .view(server.advanced_config.networking.java.view_distance);
++            let view = max_view_distance(player, &server);
+             java_client.try_send_packet(&CSetChunkCacheRadius::new(VarInt(view.get().into())));
+             java_client.try_send_packet(&CSetSimulationDistance::new(VarInt(
+                 simulation_distance(&server).into(),
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 0f666cfa8..05cb7ff82 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -5936,13 +5936,7 @@ impl World {
+                     .max_players
+                     .try_into()
+                     .unwrap_or(u16::MAX.into()),
+-                server
+-                    .advanced_config
+-                    .networking
+-                    .java
+-                    .view_distance
+-                    .get()
+-                    .into(), //  TODO: view distance
++                chunker::max_view_distance(player, server).get().into(),
+                 server
+                     .advanced_config
+                     .networking

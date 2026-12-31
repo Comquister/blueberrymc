@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:57:19 +0000
+Subject: [PATCH 125/142] feat(hooks): a plugin hears when a player starts or
+ stops seeing an entity
+
+The tracker told nobody: plugins that need who sees what walked every player
+on a timer or read the spawn and remove packets. TRACK is told once per pairing
+and unpairing, after the tracker's locks are released.
+---
+ crates/pumpkin-core/src/hooks.rs              | 11 ++++
+ .../src/world/entities/entity_tracker.rs      | 61 +++++++++++++------
+ 2 files changed, 54 insertions(+), 18 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index 4b2e49b17..b7437e779 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -168,6 +168,12 @@ impl<T: ?Sized> Default for Slot<T> {
+     }
+ }
+ 
++/// Told when `player` starts (`true`) or stops (`false`) seeing `entity`, from the tracker: when
++/// the entity comes within the player's view, when it leaves it, and when the entity is removed.
++/// Called with no tracker lock held, so it may ask about the entity; keep it short.
++pub type EntityTracked = dyn Fn(&Arc<Player>, &Arc<dyn EntityBase>, bool) + Send + Sync;
++
++pub static TRACK: Slot<EntityTracked> = Slot::new();
+ pub static SECTION: Slot<SectionRewrite> = Slot::new();
+ pub static BLOCK_LIGHT: Slot<BlockLightRewrite> = Slot::new();
+ pub static BLOCK_ENTITY: Slot<BlockEntityGate> = Slot::new();
+@@ -194,6 +200,11 @@ pub fn may_make(making: &Making<'_>) -> bool {
+     MAKE.with(|hook| hook(making)).unwrap_or(true)
+ }
+ 
++/// Tells the track hook, if one is installed, that `player` started or stopped seeing `entity`.
++pub fn entity_tracked(player: &Arc<Player>, entity: &Arc<dyn EntityBase>, started: bool) {
++    TRACK.with(|hook| hook(player, entity, started));
++}
++
+ #[must_use]
+ pub fn entity_saved(entity: &dyn EntityBase) -> bool {
+     SAVED_ENTITY.with(|hook| hook(entity)).unwrap_or(true)
+diff --git a/crates/pumpkin-core/src/world/entities/entity_tracker.rs b/crates/pumpkin-core/src/world/entities/entity_tracker.rs
+index eda749236..3b5a09465 100644
+--- a/crates/pumpkin-core/src/world/entities/entity_tracker.rs
++++ b/crates/pumpkin-core/src/world/entities/entity_tracker.rs
+@@ -1748,6 +1748,9 @@ impl TrackedEntity {
+             self.bedrock_watchers.store(0, Relaxed);
+             std::mem::take(&mut *viewers)
+         };
++        for viewer in viewers.values() {
++            self.announce(&viewer.player, false);
++        }
+         let java_data = OnceCell::new();
+         viewers.retain(|_, viewer| self.begin_removal(&viewer.player, &java_data));
+         drop(transition);
+@@ -1786,25 +1789,47 @@ impl TrackedEntity {
+     fn remove_viewer(&self, player: &Player, forget: bool) -> bool {
+         use std::collections::hash_map::Entry;
+ 
+-        let mut viewers = self.seen_by.write().unwrap_or_else(PoisonError::into_inner);
+-        if let Entry::Occupied(entry) = viewers.entry(player.gameprofile.id)
+-            && std::ptr::eq(entry.get().player.as_ref(), player)
+-        {
+-            if player.client.bedrock().is_some() {
+-                self.bedrock_watchers.fetch_sub(1, Relaxed);
+-            }
+-            let viewer = entry.remove();
+-            self.viewer_count.fetch_sub(1, Ordering::Release);
+-            if forget {
+-                viewer.forgotten.store(true, Ordering::Release);
++        let removed: Option<Arc<Player>> = {
++            let mut viewers = self.seen_by.write().unwrap_or_else(PoisonError::into_inner);
++            if let Entry::Occupied(entry) = viewers.entry(player.gameprofile.id)
++                && std::ptr::eq(entry.get().player.as_ref(), player)
++            {
++                if player.client.bedrock().is_some() {
++                    self.bedrock_watchers.fetch_sub(1, Relaxed);
++                }
++                let viewer = entry.remove();
++                self.viewer_count.fetch_sub(1, Ordering::Release);
++                if forget {
++                    viewer.forgotten.store(true, Ordering::Release);
++                }
++                Some(viewer.player.clone())
++            } else {
++                None
+             }
+-            true
+-        } else {
+-            false
++        };
++        // Told with the locks released, so the hook may ask about the entity.
++        let was_removed = removed.is_some();
++        if let Some(removed) = removed {
++            self.announce(&removed, false);
+         }
++        was_removed
++    }
++
++    /// Tells the track hook that `player` started or stopped seeing this entity.
++    fn announce(&self, player: &Arc<Player>, started: bool) {
++        crate::hooks::entity_tracked(player, &self.entity, started);
+     }
+ 
+     fn insert_viewer(&self, player: &Arc<Player>) -> Option<Arc<TrackingViewer>> {
++        let (inserted, viewer) = self.insert_viewer_locked(player);
++        if inserted {
++            self.announce(player, true);
++        }
++        viewer
++    }
++
++    /// Whether the player was added, and the viewer to pair when it is to be paired.
++    fn insert_viewer_locked(&self, player: &Arc<Player>) -> (bool, Option<Arc<TrackingViewer>>) {
+         use std::collections::hash_map::Entry;
+ 
+         // Read before the locks are taken.
+@@ -1817,10 +1842,10 @@ impl TrackedEntity {
+         let _transition = self.lock_pairing_transitions();
+         let mut viewers = self.seen_by.write().unwrap_or_else(PoisonError::into_inner);
+         if self.retired.load(Relaxed) || self.entity.get_entity().is_removed() {
+-            return None;
++            return (false, None);
+         }
+         let Entry::Vacant(entry) = viewers.entry(player.gameprofile.id) else {
+-            return None;
++            return (false, None);
+         };
+         let viewer = Arc::new(TrackingViewer {
+             bedrock_spawn_queued: AtomicBool::new(false),
+@@ -1839,10 +1864,10 @@ impl TrackedEntity {
+         if let Some(client) = player.client.bedrock() {
+             self.bedrock_watchers.fetch_add(1, Relaxed);
+             if client.pending_actor_removals().contains(&self.entity_id) {
+-                return None;
++                return (true, None);
+             }
+         }
+-        Some(viewer)
++        (true, Some(viewer))
+     }
+ 
+     fn lock_current_viewer(&self, viewer: &Arc<TrackingViewer>) -> Option<impl Sized + '_> {

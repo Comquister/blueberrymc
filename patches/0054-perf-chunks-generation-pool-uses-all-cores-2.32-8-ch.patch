@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 10:42:55 -0300
+Subject: [PATCH 054/142] perf(chunks): generation pool uses all cores (2..32),
+ 8 chunk read tasks
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ crates/pumpkin-world/src/chunk_system/schedule.rs | 4 +++-
+ crates/pumpkin-world/src/level.rs                 | 2 +-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/crates/pumpkin-world/src/chunk_system/schedule.rs b/crates/pumpkin-world/src/chunk_system/schedule.rs
+index 6a9484b02..c8749f8aa 100644
+--- a/crates/pumpkin-world/src/chunk_system/schedule.rs
++++ b/crates/pumpkin-world/src/chunk_system/schedule.rs
+@@ -161,7 +161,9 @@ impl GenerationSchedule {
+         ));
+ 
+         let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+-        let gen_threads = (cpus / 2).clamp(2, 16);
++        // All cores: the tick, network and IO threads sleep most of the time, and a flying player
++        // asks for far more chunks than half the cores can build (C2ME-like throughput).
++        let gen_threads = cpus.clamp(2, 32);
+         let generation_pool = Arc::new(
+             rayon::ThreadPoolBuilder::new()
+                 .num_threads(gen_threads)
+diff --git a/crates/pumpkin-world/src/level.rs b/crates/pumpkin-world/src/level.rs
+index 54bb1709b..b1d4b3af5 100644
+--- a/crates/pumpkin-world/src/level.rs
++++ b/crates/pumpkin-world/src/level.rs
+@@ -488,7 +488,7 @@ impl Level {
+         });
+ 
+         GenerationSchedule::create(
+-            4,
++            8,
+             level_ref.clone(),
+             level_channel,
+             listener,

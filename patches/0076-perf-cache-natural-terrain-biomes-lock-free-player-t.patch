@@ -1,0 +1,608 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:49:09 -0300
+Subject: [PATCH 076/142] perf: cache natural terrain biomes, lock-free player
+ team name, and cap thread pools
+
+---
+ crates/pumpkin-core/src/entity/player.rs      |  72 ++++++---
+ crates/pumpkin-core/src/server/mod.rs         |   8 +-
+ .../pumpkin-core/src/world/scoreboard/mod.rs  |  28 +++-
+ crates/pumpkin-world/src/chunk/io/pool.rs     |   8 +-
+ .../src/chunk_system/generation_cache.rs      |  17 +++
+ .../src/chunk_system/schedule.rs              |   7 +-
+ .../src/generation/generator/mod.rs           | 144 ++++++++++++++++--
+ crates/pumpkin/src/main.rs                    |  13 +-
+ 8 files changed, 262 insertions(+), 35 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index c9f532a1c..26836ce17 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -63,6 +63,11 @@ pub enum CustomScoreboard {
+     Bedrock(BedrockScoreboard),
+ }
+ 
++struct CachedTeam {
++    version: u64,
++    name: Option<String>,
++}
++
+ impl From<Scoreboard> for CustomScoreboard {
+     fn from(sb: Scoreboard) -> Self {
+         Self::Java(sb)
+@@ -111,6 +116,7 @@ impl JavaPlayer<'_> {
+             Some(CustomScoreboard::Java(board)) => board,
+             Some(CustomScoreboard::Bedrock(_)) if scoreboard.is_none() => {
+                 *custom = None;
++                crate::world::scoreboard::bump_team_version();
+                 return;
+             }
+             None if scoreboard.is_none() => return,
+@@ -124,6 +130,7 @@ impl JavaPlayer<'_> {
+                 .send_to_player(player);
+         }
+         *custom = scoreboard.map(CustomScoreboard::Java);
++        crate::world::scoreboard::bump_team_version();
+     }
+ 
+     pub fn reset_scoreboard(&self) {
+@@ -176,6 +183,7 @@ impl BedrockPlayer<'_> {
+             }
+             Some(CustomScoreboard::Java(_)) if scoreboard.is_none() => {
+                 *custom = None;
++                crate::world::scoreboard::bump_team_version();
+                 return;
+             }
+             None if scoreboard.is_none() => return,
+@@ -186,6 +194,7 @@ impl BedrockPlayer<'_> {
+             }
+         }
+         *custom = scoreboard.map(CustomScoreboard::Bedrock);
++        crate::world::scoreboard::bump_team_version();
+         if ready {
+             match custom.as_ref() {
+                 Some(CustomScoreboard::Bedrock(board)) => board.send_to_player(player),
+@@ -833,6 +842,7 @@ pub struct Player {
+     pub per_player_time: AtomicCell<Option<(u64, bool)>>,
+     pub per_player_weather: AtomicCell<Option<PlayerWeather>>,
+     pub custom_scoreboard: std::sync::Mutex<Option<CustomScoreboard>>,
++    cached_team: ArcSwap<CachedTeam>,
+     pub compass_target: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
+     pub respawn_location: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
+     pub hidden_players: Mutex<std::collections::HashSet<uuid::Uuid>>,
+@@ -1193,6 +1203,10 @@ impl Player {
+             per_player_time: AtomicCell::new(None),
+             per_player_weather: AtomicCell::new(None),
+             custom_scoreboard: std::sync::Mutex::new(None),
++            cached_team: ArcSwap::from_pointee(CachedTeam {
++                version: 0,
++                name: None,
++            }),
+             compass_target: AtomicCell::new(None),
+             respawn_location: AtomicCell::new(None),
+             hidden_players: Mutex::new(std::collections::HashSet::new()),
+@@ -5170,6 +5184,7 @@ impl Player {
+             .custom_scoreboard
+             .lock()
+             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
++        crate::world::scoreboard::bump_team_version();
+         self.send_scoreboard();
+     }
+ 
+@@ -5241,6 +5256,7 @@ impl Player {
+                 }
+             }
+             *custom = Some(board);
++            crate::world::scoreboard::bump_team_version();
+         }
+         custom
+     }
+@@ -5328,27 +5344,41 @@ impl Player {
+     }
+ 
+     pub fn get_team_name(&self) -> Option<String> {
+-        let guard = self
+-            .custom_scoreboard
+-            .lock()
+-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+-        if let Some(CustomScoreboard::Java(sb)) = guard.as_ref()
+-            && !sb.get_teams().is_empty()
+-            && let Some(team) = sb.get_entity_team(&self.gameprofile.name)
+-        {
+-            return Some(team.name.clone());
+-        }
+-        drop(guard);
+-        let world = self.world();
+-        let sb = world
+-            .scoreboard
+-            .lock()
+-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+-        if sb.get_teams().is_empty() {
+-            return None;
+-        }
+-        sb.get_entity_team(&self.gameprofile.name)
+-            .map(|team| team.name.clone())
++        let current_version = crate::world::scoreboard::team_version();
++        let cached = self.cached_team.load();
++        if cached.version == current_version {
++            return cached.name.clone();
++        }
++        let team_name = {
++            let guard = self
++                .custom_scoreboard
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            if let Some(CustomScoreboard::Java(sb)) = guard.as_ref()
++                && !sb.get_teams().is_empty()
++                && let Some(team) = sb.get_entity_team(&self.gameprofile.name)
++            {
++                Some(team.name.clone())
++            } else {
++                drop(guard);
++                let world = self.world();
++                let sb = world
++                    .scoreboard
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner);
++                if sb.get_teams().is_empty() {
++                    None
++                } else {
++                    sb.get_entity_team(&self.gameprofile.name)
++                        .map(|team| team.name.clone())
++                }
++            }
++        };
++        self.cached_team.store(Arc::new(CachedTeam {
++            version: current_version,
++            name: team_name.clone(),
++        }));
++        team_name
+     }
+ 
+     pub fn set_compass_target(&self, pos: pumpkin_util::math::position::BlockPos) {
+diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
+index 508040d1c..0b33e594b 100644
+--- a/crates/pumpkin-core/src/server/mod.rs
++++ b/crates/pumpkin-core/src/server/mod.rs
+@@ -387,7 +387,13 @@ impl Server {
+             management_settings,
+         ));
+ 
+-        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
++        let detected_cpus =
++            std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
++        let cpus = std::env::var("BLUEBERRY_CPUS")
++            .ok()
++            .and_then(|v| v.parse::<usize>().ok())
++            .filter(|&v| v >= 1)
++            .map_or(detected_cpus, |cap| detected_cpus.min(cap));
+         let sim_threads = (cpus * 2 / 3).clamp(2, 16);
+         let simulation_pool = Arc::new(
+             rayon::ThreadPoolBuilder::new()
+diff --git a/crates/pumpkin-core/src/world/scoreboard/mod.rs b/crates/pumpkin-core/src/world/scoreboard/mod.rs
+index fc164429c..ec38c922d 100644
+--- a/crates/pumpkin-core/src/world/scoreboard/mod.rs
++++ b/crates/pumpkin-core/src/world/scoreboard/mod.rs
+@@ -1,5 +1,20 @@
+ use rustc_hash::{FxHashMap, FxHashSet};
+ use std::hash::{DefaultHasher, Hash, Hasher};
++use std::sync::atomic::{AtomicU64, Ordering};
++
++/// Monotonic generation counter bumped whenever any scoreboard's teams or team memberships
++/// change, allowing `Player::get_team_name()` to serve cached answers lock-free.
++static TEAM_VERSION: AtomicU64 = AtomicU64::new(1);
++
++#[inline]
++pub(crate) fn team_version() -> u64 {
++    TEAM_VERSION.load(Ordering::Acquire)
++}
++
++#[inline]
++pub(crate) fn bump_team_version() {
++    TEAM_VERSION.fetch_add(1, Ordering::Release);
++}
+ 
+ use pumpkin_data::scoreboard::ScoreboardDisplaySlot;
+ use pumpkin_protocol::{
+@@ -218,7 +233,11 @@ impl Scoreboard {
+     }
+ 
+     pub fn get_team_mut(&mut self, name: &str) -> Option<&mut Team> {
+-        self.teams.get_mut(name)
++        let team = self.teams.get_mut(name);
++        if team.is_some() {
++            bump_team_version();
++        }
++        team
+     }
+ 
+     #[must_use]
+@@ -551,6 +570,7 @@ impl Scoreboard {
+         });
+ 
+         self.teams.insert(team.name.clone(), team);
++        bump_team_version();
+     }
+ 
+     pub fn create_team(&mut self, target: &impl ScoreboardTarget, team: Team) {
+@@ -581,6 +601,7 @@ impl Scoreboard {
+         });
+ 
+         self.teams.insert(team.name.clone(), team);
++        bump_team_version();
+     }
+ 
+     pub fn remove_team(&mut self, target: &impl ScoreboardTarget, name: &str) {
+@@ -597,6 +618,7 @@ impl Scoreboard {
+         });
+ 
+         self.teams.remove(name);
++        bump_team_version();
+     }
+ 
+     pub fn add_player_to_team(
+@@ -620,6 +642,7 @@ impl Scoreboard {
+ 
+         if let Some(team) = self.teams.get_mut(team_name) {
+             team.players.push(player.clone());
++            bump_team_version();
+             target.send_je(&CSetPlayerTeam {
+                 team_name: team_name.to_string(),
+                 method: TeamMethod::AddPlayers,
+@@ -655,6 +678,7 @@ impl Scoreboard {
+         });
+ 
+         team.players.retain(|p| p != player);
++        bump_team_version();
+     }
+ 
+     pub fn clear_team_players(&mut self, target: &impl ScoreboardTarget, team_name: &str) {
+@@ -679,6 +703,7 @@ impl Scoreboard {
+         });
+ 
+         team.players.clear();
++        bump_team_version();
+     }
+ 
+     pub(crate) fn remove_from_java_player(&self, player: &Player) {
+@@ -1428,6 +1453,7 @@ impl ScoreboardBuilder {
+     #[must_use]
+     pub fn team(mut self, team: Team) -> Self {
+         self.scoreboard.teams.insert(team.name.clone(), team);
++        bump_team_version();
+         self
+     }
+ 
+diff --git a/crates/pumpkin-world/src/chunk/io/pool.rs b/crates/pumpkin-world/src/chunk/io/pool.rs
+index dbca0cb40..484d878af 100644
+--- a/crates/pumpkin-world/src/chunk/io/pool.rs
++++ b/crates/pumpkin-world/src/chunk/io/pool.rs
+@@ -45,7 +45,13 @@ pub fn init_io_pool(threads: usize) {
+ 
+ fn build_io_pool(threads: usize) -> Option<ThreadPool> {
+     let threads = if threads == 0 {
+-        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
++        let detected_cpus =
++            std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
++        let cpus = std::env::var("BLUEBERRY_CPUS")
++            .ok()
++            .and_then(|v| v.parse::<usize>().ok())
++            .filter(|&v| v >= 1)
++            .map_or(detected_cpus, |cap| detected_cpus.min(cap));
+         cpus.clamp(MIN_IO_THREADS, MAX_IO_THREADS)
+     } else {
+         threads
+diff --git a/crates/pumpkin-world/src/chunk_system/generation_cache.rs b/crates/pumpkin-world/src/chunk_system/generation_cache.rs
+index f9634c753..9ac43a279 100644
+--- a/crates/pumpkin-world/src/chunk_system/generation_cache.rs
++++ b/crates/pumpkin-world/src/chunk_system/generation_cache.rs
+@@ -125,6 +125,23 @@ impl SurfaceBiomeNeighborhood {
+         self.push_palette(SurfaceBiomePalette::from_proto(chunk))
+     }
+ 
++    pub(crate) fn push_biomes(
++        &mut self,
++        chunk_x: i32,
++        chunk_z: i32,
++        bottom_quart_y: i32,
++        height_quarts: usize,
++        biomes: Box<[u8]>,
++    ) -> bool {
++        self.push_palette(SurfaceBiomePalette {
++            chunk_x,
++            chunk_z,
++            bottom_quart_y,
++            height_quarts,
++            biomes,
++        })
++    }
++
+     fn push_palette(&mut self, palette: SurfaceBiomePalette) -> bool {
+         let dx = palette.chunk_x - self.center_x;
+         let dz = palette.chunk_z - self.center_z;
+diff --git a/crates/pumpkin-world/src/chunk_system/schedule.rs b/crates/pumpkin-world/src/chunk_system/schedule.rs
+index b3eefa239..52722a01f 100644
+--- a/crates/pumpkin-world/src/chunk_system/schedule.rs
++++ b/crates/pumpkin-world/src/chunk_system/schedule.rs
+@@ -39,7 +39,12 @@ static GENERATION_POOL: OnceLock<Arc<rayon::ThreadPool>> = OnceLock::new();
+ fn shared_generation_pool() -> Arc<rayon::ThreadPool> {
+     GENERATION_POOL
+         .get_or_init(|| {
+-            let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
++            let detected_cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
++            let cpus = std::env::var("BLUEBERRY_CPUS")
++                .ok()
++                .and_then(|v| v.parse::<usize>().ok())
++                .filter(|&v| v >= 1)
++                .map_or(detected_cpus, |cap| detected_cpus.min(cap));
+             // Single shared pool across all dimensions: sleeps at 0% CPU on pre-generated worlds
+             // and gives a flying player full-core throughput when generating new terrain.
+             let gen_threads = cpus.clamp(2, 16);
+diff --git a/crates/pumpkin-world/src/generation/generator/mod.rs b/crates/pumpkin-world/src/generation/generator/mod.rs
+index 6a2a08403..f8cc685c0 100644
+--- a/crates/pumpkin-world/src/generation/generator/mod.rs
++++ b/crates/pumpkin-world/src/generation/generator/mod.rs
+@@ -26,7 +26,64 @@ pub trait GeneratorInit {
+ use pumpkin_data::structures::{StructureKeys, StructurePlacementCalculator, StructureSet};
+ use rustc_hash::{FxHashMap, FxHashSet};
+ 
+-use std::sync::Arc;
++use std::collections::VecDeque;
++use std::sync::{Arc, Mutex};
++
++const NATURAL_BIOME_CACHE_CAP: usize = 4096;
++
++/// Bounded per-generator cache of chunk biome grids (`flat_biome_map`) used by
++/// `WorldGenerator::generate_natural_terrain` so neighboring chunks do not recompute
++/// `step_to_biomes` from scratch on every call.
++pub(crate) struct NaturalBiomeCache {
++    inner: Mutex<NaturalBiomeCacheInner>,
++}
++
++struct NaturalBiomeCacheInner {
++    map: FxHashMap<(i32, i32), Arc<[u8]>>,
++    order: VecDeque<(i32, i32)>,
++}
++
++impl Default for NaturalBiomeCache {
++    fn default() -> Self {
++        Self {
++            inner: Mutex::new(NaturalBiomeCacheInner {
++                map: FxHashMap::default(),
++                order: VecDeque::new(),
++            }),
++        }
++    }
++}
++
++impl NaturalBiomeCache {
++    fn get(&self, chunk_x: i32, chunk_z: i32) -> Option<Arc<[u8]>> {
++        self.inner
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .map
++            .get(&(chunk_x, chunk_z))
++            .cloned()
++    }
++
++    fn insert(&self, chunk_x: i32, chunk_z: i32, biomes: Arc<[u8]>) {
++        let mut inner = self
++            .inner
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        let key = (chunk_x, chunk_z);
++        if inner.map.contains_key(&key) {
++            return;
++        }
++        while inner.map.len() >= NATURAL_BIOME_CACHE_CAP {
++            let Some(oldest) = inner.order.pop_front() else {
++                inner.map.clear();
++                break;
++            };
++            inner.map.remove(&oldest);
++        }
++        inner.order.push_back(key);
++        inner.map.insert(key, biomes);
++    }
++}
+ 
+ use crate::chunk_system::StagedChunkEnum;
+ use crate::generation::proto_chunk::ProtoChunk;
+@@ -304,6 +361,7 @@ pub struct HybridChunkGenerator {
+     next_overlay_id: u32,
+     /// Starts found on this base's terrain and biomes. A new base gets an empty cache.
+     structure_starts: Arc<StructureStartCache>,
++    natural_biome_cache: Arc<NaturalBiomeCache>,
+ }
+ 
+ impl HybridChunkGenerator {
+@@ -320,6 +378,7 @@ impl HybridChunkGenerator {
+             overlays: Vec::new(),
+             next_overlay_id: 0,
+             structure_starts: Arc::default(),
++            natural_biome_cache: Arc::default(),
+         }
+     }
+ 
+@@ -365,6 +424,7 @@ impl HybridChunkGenerator {
+             overlays: self.overlays.clone(),
+             next_overlay_id: self.next_overlay_id,
+             structure_starts: Arc::default(),
++            natural_biome_cache: Arc::default(),
+         }
+     }
+ 
+@@ -380,6 +440,9 @@ impl HybridChunkGenerator {
+         let id = self.next_overlay_id;
+         let mut next = self.clone();
+         next.next_overlay_id = id.wrapping_add(1);
++        if phases.biomes {
++            next.natural_biome_cache = Arc::default();
++        }
+         next.overlays.push(WorldgenOverlay {
+             id,
+             priority,
+@@ -399,7 +462,20 @@ impl HybridChunkGenerator {
+             return None;
+         }
+         let mut next = self.clone();
+-        next.overlays.retain(|overlay| !remove(overlay));
++        let mut biomes_changed = false;
++        next.overlays.retain(|overlay| {
++            if remove(overlay) {
++                if overlay.phases.biomes {
++                    biomes_changed = true;
++                }
++                false
++            } else {
++                true
++            }
++        });
++        if biomes_changed {
++            next.natural_biome_cache = Arc::default();
++        }
+         Some(next)
+     }
+ 
+@@ -885,13 +961,26 @@ impl WorldGenerator {
+     #[must_use]
+     pub fn generate_natural_terrain(&self, chunk_x: i32, chunk_z: i32) -> Option<ProtoChunk> {
+         use crate::chunk_system::generation_cache::SurfaceBiomeNeighborhood;
++        use crate::generation::biome_coords;
+ 
+         match self {
+             Self::Noise(vanilla) => {
+                 let mut proto = ProtoChunk::new(chunk_x, chunk_z, self);
+-                proto.step_to_biomes(vanilla);
++                if let Some(cached) = vanilla.natural_biome_cache.get(chunk_x, chunk_z)
++                    && cached.len() == proto.flat_biome_map.len()
++                {
++                    proto.flat_biome_map.copy_from_slice(&cached);
++                    proto.stage = StagedChunkEnum::Biomes;
++                } else {
++                    proto.step_to_biomes(vanilla);
++                    vanilla
++                        .natural_biome_cache
++                        .insert(chunk_x, chunk_z, Arc::from(&*proto.flat_biome_map));
++                }
+                 proto.stage = StagedChunkEnum::StructureReferences;
+                 proto.step_to_noise(vanilla);
++                let bottom_quart_y = biome_coords::from_block(proto.bottom_y() as i32);
++                let height_quarts = proto.height() as usize >> 2;
+                 let mut surface_biomes = SurfaceBiomeNeighborhood::new(chunk_x, chunk_z);
+                 surface_biomes.push_proto(&proto);
+                 for dx in -1..=1 {
+@@ -899,9 +988,24 @@ impl WorldGenerator {
+                         if dx == 0 && dz == 0 {
+                             continue;
+                         }
+-                        let mut neighbor = ProtoChunk::new(chunk_x + dx, chunk_z + dz, self);
+-                        neighbor.step_to_biomes(vanilla);
+-                        surface_biomes.push_proto(&neighbor);
++                        let nx = chunk_x + dx;
++                        let nz = chunk_z + dz;
++                        if let Some(cached) = vanilla.natural_biome_cache.get(nx, nz) {
++                            surface_biomes.push_biomes(
++                                nx,
++                                nz,
++                                bottom_quart_y,
++                                height_quarts,
++                                Box::from(&*cached),
++                            );
++                        } else {
++                            let mut neighbor = ProtoChunk::new(nx, nz, self);
++                            neighbor.step_to_biomes(vanilla);
++                            vanilla
++                                .natural_biome_cache
++                                .insert(nx, nz, Arc::from(&*neighbor.flat_biome_map));
++                            surface_biomes.push_proto(&neighbor);
++                        }
+                     }
+                 }
+                 proto.step_to_surface(vanilla, &surface_biomes);
+@@ -911,8 +1015,13 @@ impl WorldGenerator {
+             Self::Hybrid(hybrid) => {
+                 let mut proto = ProtoChunk::new(chunk_x, chunk_z, self);
+                 hybrid.run_biomes(&mut proto);
++                hybrid
++                    .natural_biome_cache
++                    .insert(chunk_x, chunk_z, Arc::from(&*proto.flat_biome_map));
+                 proto.stage = StagedChunkEnum::StructureReferences;
+                 hybrid.run_noise(&mut proto);
++                let bottom_quart_y = biome_coords::from_block(proto.bottom_y() as i32);
++                let height_quarts = proto.height() as usize >> 2;
+                 let mut surface_biomes = SurfaceBiomeNeighborhood::new(chunk_x, chunk_z);
+                 surface_biomes.push_proto(&proto);
+                 for dx in -1..=1 {
+@@ -920,9 +1029,24 @@ impl WorldGenerator {
+                         if dx == 0 && dz == 0 {
+                             continue;
+                         }
+-                        let mut neighbor = ProtoChunk::new(chunk_x + dx, chunk_z + dz, self);
+-                        hybrid.run_biomes(&mut neighbor);
+-                        surface_biomes.push_proto(&neighbor);
++                        let nx = chunk_x + dx;
++                        let nz = chunk_z + dz;
++                        if let Some(cached) = hybrid.natural_biome_cache.get(nx, nz) {
++                            surface_biomes.push_biomes(
++                                nx,
++                                nz,
++                                bottom_quart_y,
++                                height_quarts,
++                                Box::from(&*cached),
++                            );
++                        } else {
++                            let mut neighbor = ProtoChunk::new(nx, nz, self);
++                            hybrid.run_biomes(&mut neighbor);
++                            hybrid
++                                .natural_biome_cache
++                                .insert(nx, nz, Arc::from(&*neighbor.flat_biome_map));
++                            surface_biomes.push_proto(&neighbor);
++                        }
+                     }
+                 }
+                 hybrid.run_surface(&mut proto, &surface_biomes);
+@@ -964,6 +1088,7 @@ pub struct VanillaGenerator {
+     pub possible_biomes: FxHashSet<u16>,
+     /// Plugin hooks over vanilla generation. `None` is the plain vanilla generator.
+     pub layer: Option<Arc<dyn crate::generation::layer::WorldgenLayer>>,
++    pub(crate) natural_biome_cache: NaturalBiomeCache,
+ }
+ 
+ impl VanillaGenerator {
+@@ -1227,6 +1352,7 @@ impl VanillaGenerator {
+             uniform_carvers,
+             possible_biomes,
+             layer,
++            natural_biome_cache: NaturalBiomeCache::default(),
+         }
+     }
+ }
+diff --git a/crates/pumpkin/src/main.rs b/crates/pumpkin/src/main.rs
+index cf403a27a..3e1497e45 100644
+--- a/crates/pumpkin/src/main.rs
++++ b/crates/pumpkin/src/main.rs
+@@ -56,10 +56,21 @@ fn main() {
+         Err(error) => error.exit(),
+     };
+ 
+-    let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
++    let detected_cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
++    let cpus = std::env::var("BLUEBERRY_CPUS")
++        .ok()
++        .and_then(|v| v.parse::<usize>().ok())
++        .filter(|&v| v >= 1)
++        .map_or(detected_cpus, |cap| detected_cpus.min(cap));
+     let tokio_threads = (cpus / 3).clamp(2, 8);
++    let max_blocking_threads = std::env::var("TOKIO_MAX_BLOCKING_THREADS")
++        .ok()
++        .and_then(|v| v.parse::<usize>().ok())
++        .filter(|&v| v >= 1)
++        .unwrap_or_else(|| (cpus * 4).clamp(32, 64));
+     let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+         .worker_threads(tokio_threads)
++        .max_blocking_threads(max_blocking_threads)
+         .enable_all()
+         .build()
+     else {

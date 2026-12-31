@@ -1,0 +1,419 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 02:15:33 -0300
+Subject: [PATCH 116/142] fix(net): nothing reaches a Java client before its
+ login packet
+
+A player is in the world's list before the login packet is sent, so a broadcast or a plugin
+task in that gap reached a client without a level, which throws and disconnects. What is sent
+that early now waits in the connection and goes right after the login packet, within the
+limit of the outgoing queue. A kick does not wait.
+
+In Pumpkin and not in a plugin: the outgoing queue and the order of the join are private to
+the core.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../pumpkin-core/src/net/java/login_hold.rs   | 208 ++++++++++++++++++
+ crates/pumpkin-core/src/net/java/mod.rs       |  64 +++++-
+ crates/pumpkin-core/src/net/java/outgoing.rs  |  11 +
+ crates/pumpkin-core/src/server/mod.rs         |   4 +
+ crates/pumpkin-core/src/world/mod.rs          |   2 +-
+ 5 files changed, 281 insertions(+), 8 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/net/java/login_hold.rs
+
+diff --git a/crates/pumpkin-core/src/net/java/login_hold.rs b/crates/pumpkin-core/src/net/java/login_hold.rs
+new file mode 100644
+index 000000000..82d9f7ae7
+--- /dev/null
++++ b/crates/pumpkin-core/src/net/java/login_hold.rs
+@@ -0,0 +1,208 @@
++//! From the moment a player is in the world's list anybody can send to them, before the login
++//! packet too. A client without a level throws on nearly every play packet and disconnects, so
++//! what is sent that early waits here and goes right after the login packet.
++
++use std::sync::{
++    Mutex, MutexGuard, PoisonError,
++    atomic::{AtomicBool, Ordering},
++};
++
++use super::outgoing::OutgoingPacket;
++
++/// Lets everything through until [`Self::start`].
++#[derive(Default)]
++pub(super) struct LoginHold {
++    /// Whether `held` is `Some`, to pass without the lock.
++    holding: AtomicBool,
++    held: Mutex<Option<Vec<OutgoingPacket>>>,
++}
++
++impl LoginHold {
++    fn lock(&self) -> MutexGuard<'_, Option<Vec<OutgoingPacket>>> {
++        self.held.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    pub fn start(&self) {
++        let mut held = self.lock();
++        held.get_or_insert_default();
++        self.holding.store(true, Ordering::Release);
++    }
++
++    pub fn is_holding(&self) -> bool {
++        self.holding.load(Ordering::Acquire)
++    }
++
++    /// Keeps `packet` for later. Gives it back if it can go now.
++    pub fn keep(&self, packet: OutgoingPacket) -> Result<(), OutgoingPacket> {
++        // A kick needs no level, and the client is closed right after it.
++        if !self.is_holding() || packet.is_disconnect() {
++            return Err(packet);
++        }
++        match self.lock().as_mut() {
++            Some(held) => {
++                held.push(packet);
++                Ok(())
++            }
++            None => Err(packet),
++        }
++    }
++
++    /// Sends `login`, then what waited for it, oldest first. `false` once a packet is refused.
++    /// Under the lock, so nothing sent meanwhile gets between them.
++    pub fn release(
++        &self,
++        login: OutgoingPacket,
++        mut send: impl FnMut(OutgoingPacket) -> bool,
++    ) -> bool {
++        let mut held = self.lock();
++        let waiting = held.take().unwrap_or_default();
++        let sent = std::iter::once(login).chain(waiting).all(&mut send);
++        self.holding.store(false, Ordering::Release);
++        sent
++    }
++
++    /// Drops what waits: the login packet is not coming.
++    pub fn discard(&self) {
++        let dropped = self.lock().take();
++        self.holding.store(false, Ordering::Release);
++        // Without the lock: a dropped packet can hold the last reference to the player.
++        drop(dropped);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::{sync::Arc, time::Duration};
++
++    use arc_swap::ArcSwap;
++    use pumpkin_data::packet::clientbound::play::{DISCONNECT, KEEP_ALIVE, LOGIN};
++    use pumpkin_protocol::{
++        ConnectionState, RawPacket,
++        java::{client::play::CKeepAlive, packet_decoder::TCPNetworkDecoder},
++    };
++    use pumpkin_util::text::TextComponent;
++    use tokio::{
++        io::{BufReader, DuplexStream},
++        time::timeout,
++    };
++
++    use crate::{
++        entity::{ai::test_support::server, player::Player},
++        net::{
++            ClientPlatform, GameProfile, PacketRateLimiter, PlayerConfig,
++            java::{JavaClient, pending::PendingConnection},
++        },
++        server::Server,
++        world::World,
++    };
++
++    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
++    type Decoder = TCPNetworkDecoder<BufReader<DuplexStream>>;
++
++    const DEADLINE: Duration = Duration::from_secs(10);
++
++    /// A player let in like a real one, up to just before the login packet.
++    fn admitted(server: &Arc<Server>) -> TestResult<(Arc<Player>, Arc<World>, Decoder)> {
++        let (transport, peer) = tokio::io::duplex(1 << 22);
++        let (read, write) = tokio::io::split(transport);
++        let pending = PendingConnection::from_transport(
++            Box::new(read),
++            Box::new(write),
++            "127.0.0.1:25565".parse()?,
++            0,
++            PacketRateLimiter::new(false, 0.0, 0.0),
++            Arc::downgrade(server),
++        );
++        let profile = GameProfile {
++            id: uuid::Uuid::new_v4(),
++            name: "LoginHoldTest".into(),
++            properties: ArcSwap::from_pointee(vec![]),
++            profile_actions: None,
++        };
++        let mut client =
++            JavaClient::from_pending(pending, profile.clone(), PlayerConfig::default());
++        client.connection_state.store(ConnectionState::Play);
++        client.start_outgoing_packet_task();
++        let (player, world) = server
++            .add_player(
++                Arc::new(ClientPlatform::Java(client)),
++                profile,
++                Some(PlayerConfig::default()),
++            )
++            .ok_or("The player was not let in")?;
++        Ok((player, world, TCPNetworkDecoder::new(BufReader::new(peer))))
++    }
++
++    async fn next_packet(decoder: &mut Decoder) -> TestResult<RawPacket> {
++        Ok(timeout(DEADLINE, decoder.get_raw_packet()).await??)
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn what_is_sent_before_the_login_packet_goes_right_after_it() -> TestResult {
++        let folder = tempfile::tempdir()?;
++        let server = server(&folder).await?;
++        let (player, world, mut decoder) = admitted(&server)?;
++        let client = player.client.java().ok_or("Expected Java client")?;
++
++        // As the tick does, and as a task that waits for the packet does.
++        assert!(client.try_send_packet(&CKeepAlive::new(1)));
++        timeout(DEADLINE, client.send_packet(&CKeepAlive::new(2))).await?;
++        // A writer that does not wait has written them by now.
++        tokio::time::sleep(Duration::from_millis(100)).await;
++
++        let joining = {
++            let (server, world, player) = (server.clone(), world.clone(), player.clone());
++            tokio::spawn(async move {
++                world
++                    .spawn_java_player(&server.basic_config, &player, &server)
++                    .await;
++            })
++        };
++
++        assert_eq!(next_packet(&mut decoder).await?.id, LOGIN.0);
++        for id in [1_i64, 2] {
++            let packet = next_packet(&mut decoder).await?;
++            assert_eq!(packet.id, KEEP_ALIVE.0);
++            assert_eq!(packet.payload.as_ref(), id.to_be_bytes());
++        }
++
++        client.close();
++        joining.abort();
++        server.shutdown().await;
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn what_waits_counts_for_the_limit_of_the_outgoing_queue() -> TestResult {
++        let folder = tempfile::tempdir()?;
++        let server = server(&folder).await?;
++        let (player, _world, _decoder) = admitted(&server)?;
++        let client = player.client.java().ok_or("Expected Java client")?;
++
++        let limit = server.advanced_config.networking.java.max_queued_mib as usize;
++        let mebibyte = bytes::Bytes::from(vec![0; 1024 * 1024]);
++        let taken = (0..=limit)
++            .take_while(|_| client.try_enqueue_packet_data(mebibyte.clone()))
++            .count();
++
++        assert!(taken < limit, "{taken} MiB wait, the limit is {limit}");
++        assert!(client.is_closed());
++        server.shutdown().await;
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn a_kick_does_not_wait_for_the_login_packet() -> TestResult {
++        let folder = tempfile::tempdir()?;
++        let server = server(&folder).await?;
++        let (player, _world, mut decoder) = admitted(&server)?;
++        let client = player.client.java().ok_or("Expected Java client")?;
++
++        assert!(client.try_send_packet(&CKeepAlive::new(1)));
++        timeout(DEADLINE, client.kick(TextComponent::text("no"))).await?;
++
++        assert_eq!(next_packet(&mut decoder).await?.id, DISCONNECT.0);
++        server.shutdown().await;
++        Ok(())
++    }
++}
+diff --git a/crates/pumpkin-core/src/net/java/mod.rs b/crates/pumpkin-core/src/net/java/mod.rs
+index 03455cd92..2ca1b16c9 100644
+--- a/crates/pumpkin-core/src/net/java/mod.rs
++++ b/crates/pumpkin-core/src/net/java/mod.rs
+@@ -1,4 +1,6 @@
+-use pumpkin_protocol::java::client::play::{CChunkBatchEnd, CChunkBatchStart, CPlayDisconnect};
++use pumpkin_protocol::java::client::play::{
++    CChunkBatchEnd, CChunkBatchStart, CLogin, CPlayDisconnect,
++};
+ use pumpkin_world::level::SyncChunk;
+ use std::net::SocketAddr;
+ use std::sync::OnceLock;
+@@ -61,6 +63,7 @@ pub mod chunk_data;
+ mod close_token;
+ pub mod handshake;
+ pub mod login;
++mod login_hold;
+ mod outgoing;
+ pub mod pending;
+ pub mod play;
+@@ -72,6 +75,7 @@ pub mod versions;
+ 
+ pub use chunk_data::{CChunkData, ChunkLightExt};
+ pub use close_token::CloseToken;
++use login_hold::LoginHold;
+ pub(crate) use outgoing::ChunkSlot;
+ use outgoing::{
+     ChunkBatch, ChunkBatchPacket, DISCONNECT_FLUSH_TIMEOUT, Outgoing, OutgoingLimits,
+@@ -267,6 +271,8 @@ pub struct JavaClient {
+     suspend_flushing: Arc<AtomicBool>,
+     /// What is sent while `suspend_flushing` is set waits here for the end of the tick.
+     tick_hold: Arc<TickHold>,
++    /// What is sent before the login packet waits here for it.
++    login_hold: LoginHold,
+     /// Set by the outgoing writer while it runs a `PacketSentEvent` transform.
+     writer_in_transform: Arc<AtomicBool>,
+     /// Which packets plugins want to see. Empty until the player is set.
+@@ -321,6 +327,7 @@ impl JavaClient {
+             above_ground_vehicle_tick_count: AtomicI32::new(0),
+             suspend_flushing: Arc::new(AtomicBool::new(false)),
+             tick_hold,
++            login_hold: LoginHold::default(),
+             writer_in_transform: Arc::new(AtomicBool::new(false)),
+             packet_gates: OnceLock::new(),
+         }
+@@ -1037,7 +1044,15 @@ impl JavaClient {
+ 
+     /// `false` once the writer is gone. Then the connection is closed.
+     fn queue_outgoing(&self, packet: OutgoingPacket, packet_len: usize) -> bool {
+-        if self.send_to_writer(packet) {
++        let queued = match self.login_hold.keep(packet) {
++            Ok(()) => true,
++            Err(packet) => self.send_to_writer(packet),
++        };
++        self.check_queued(queued, packet_len)
++    }
++
++    fn check_queued(&self, queued: bool, packet_len: usize) -> bool {
++        if queued {
+             return true;
+         }
+         decrement_pending_bytes(&self.pending_bytes, packet_len);
+@@ -1183,14 +1198,24 @@ impl JavaClient {
+         };
+ 
+         let (completion_tx, completion_rx) = oneshot::channel();
+-        if !self.queue_outgoing(
+-            make(packet, completion_tx).with_transform(transform),
+-            packet_len,
+-        ) {
++        let packet = make(packet, completion_tx).with_transform(transform);
++        // Who waits here can be what keeps the login packet from being sent.
++        let queued_is_enough =
++            reentrant || (self.login_hold.is_holding() && !packet.is_disconnect());
++        if !self.queue_outgoing(packet, packet_len) {
+             return false;
+         }
+ 
+-        let written = wait_for_write(reentrant, completion_rx).await;
++        self.wait_until_written(queued_is_enough, completion_rx)
++            .await
++    }
++
++    async fn wait_until_written(
++        &self,
++        queued_is_enough: bool,
++        completion: oneshot::Receiver<bool>,
++    ) -> bool {
++        let written = wait_for_write(queued_is_enough, completion).await;
+         if written.is_err() && !self.close_token.is_cancelled() {
+             // The outgoing packet task dropped before confirming the write.
+             self.close();
+@@ -1198,6 +1223,30 @@ impl JavaClient {
+         written.unwrap_or(false)
+     }
+ 
++    /// Holds back what is sent from here on until [`Self::send_login`].
++    pub(crate) fn hold_until_login(&self) {
++        self.login_hold.start();
++    }
++
++    /// Sends the login packet, then everything that was sent before it.
++    pub(crate) async fn send_login(&self, packet: &CLogin<'_>) {
++        let Some((data, packet_len, transform)) = self
++            .serialize_packet(packet)
++            .ok()
++            .and_then(|data| self.reserve_pending_bytes(data, true))
++        else {
++            return;
++        };
++        let (completion_tx, completion_rx) = oneshot::channel();
++        let login = OutgoingPacket::high_priority(data, completion_tx).with_transform(transform);
++        let queued = self
++            .login_hold
++            .release(login, |packet| self.send_to_writer(packet));
++        if self.check_queued(queued, packet_len) {
++            self.wait_until_written(false, completion_rx).await;
++        }
++    }
++
+     /// For layouts other than the current one; everything else uses [`Self::write_packet`].
+     pub fn write_packet_for_version<P: ClientPacket>(
+         packet: &P,
+@@ -1302,6 +1351,7 @@ impl JavaClient {
+     /// Packets already queued are still written and flushed, bounded by `DISCONNECT_FLUSH_TIMEOUT`.
+     pub fn close(&self) {
+         self.close_token.cancel();
++        self.login_hold.discard();
+     }
+ 
+     pub fn is_closed(&self) -> bool {
+diff --git a/crates/pumpkin-core/src/net/java/outgoing.rs b/crates/pumpkin-core/src/net/java/outgoing.rs
+index 9edf9d9c6..45be73179 100644
+--- a/crates/pumpkin-core/src/net/java/outgoing.rs
++++ b/crates/pumpkin-core/src/net/java/outgoing.rs
+@@ -335,6 +335,17 @@ impl OutgoingPacket {
+         )
+     }
+ 
++    /// Only a kick waits for the TCP flush, see [`Completion::Flushed`].
++    pub(super) const fn is_disconnect(&self) -> bool {
++        matches!(
++            self,
++            Self::Data {
++                completion: Some(Completion::Flushed(_)),
++                ..
++            }
++        )
++    }
++
+     /// The packet, if all that is left is to write it.
+     pub(super) const fn plain(&self) -> Option<&Bytes> {
+         match self {
+diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
+index e2c9fb8c2..512b4f601 100644
+--- a/crates/pumpkin-core/src/server/mod.rs
++++ b/crates/pumpkin-core/src/server/mod.rs
+@@ -1332,6 +1332,10 @@ impl Server {
+             &mut PlayerLoginEvent::new(player.clone(), TextComponent::text("You have been kicked from the server"));
+             'after: {
+                 player.screen_handler_sync_handler.store_player(player.clone());
++                // Everybody sees the player from here on, the client has no level yet.
++                if let Some(client) = player.client.java() {
++                    client.hold_until_login();
++                }
+                 if !self.admit_player(&world, &player) {
+                     player.kick(DisconnectReason::Shutdown, &TextComponent::text("Server stopped"));
+                     player.client.clear_player();
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 86f39a666..fd438ae96 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -5928,7 +5928,7 @@ impl World {
+             .clone();
+         // Send the login packet for our new player
+         client
+-            .send_packet(&CLogin::new(
++            .send_login(&CLogin::new(
+                 entity_id,
+                 base_config.hardcore,
+                 &dimensions,

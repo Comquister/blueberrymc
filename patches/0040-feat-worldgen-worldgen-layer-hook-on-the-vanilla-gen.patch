@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 18:12:53 -0300
+Subject: [PATCH 040/142] feat(worldgen): worldgen layer hook on the vanilla
+ generator
+
+A plugin can hand a WorldgenLayer to VanillaGenerator. The layer adjusts the
+biomes at the end of the biome stage; with no layer the generator takes the
+exact vanilla path. Tests prove an empty layer changes no block or biome.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../src/generation/generator/mod.rs           |   3 +
+ crates/pumpkin-world/src/generation/layer.rs  |  22 +++
+ crates/pumpkin-world/src/generation/mod.rs    |   1 +
+ .../src/generation/proto_chunk.rs             |   3 +
+ .../src/generation/proto_chunk_test/layer.rs  | 184 ++++++++++++++++++
+ .../src/generation/proto_chunk_test/mod.rs    |   2 +
+ 6 files changed, 215 insertions(+)
+ create mode 100644 crates/pumpkin-world/src/generation/layer.rs
+ create mode 100644 crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
+
+diff --git a/crates/pumpkin-world/src/generation/generator/mod.rs b/crates/pumpkin-world/src/generation/generator/mod.rs
+index 83ee8e56b..3fa88a384 100644
+--- a/crates/pumpkin-world/src/generation/generator/mod.rs
++++ b/crates/pumpkin-world/src/generation/generator/mod.rs
+@@ -900,6 +900,8 @@ pub struct VanillaGenerator {
+     pub enabled_structure_sets: FxHashSet<usize>,
+     pub uniform_carvers: Option<&'static [&'static pumpkin_data::carver::CarverConfig]>,
+     pub possible_biomes: FxHashSet<u16>,
++    /// Plugin hooks over vanilla generation. `None` is the plain vanilla generator.
++    pub layer: Option<Arc<dyn crate::generation::layer::WorldgenLayer>>,
+ }
+ 
+ impl VanillaGenerator {
+@@ -1083,6 +1085,7 @@ impl VanillaGenerator {
+             enabled_structure_sets,
+             uniform_carvers,
+             possible_biomes,
++            layer: None,
+         }
+     }
+ }
+diff --git a/crates/pumpkin-world/src/generation/layer.rs b/crates/pumpkin-world/src/generation/layer.rs
+new file mode 100644
+index 000000000..1a053f311
+--- /dev/null
++++ b/crates/pumpkin-world/src/generation/layer.rs
+@@ -0,0 +1,22 @@
++//! Hooks that let a plugin adjust what the vanilla generator produces.
++//!
++//! A layer rides inside [`VanillaGenerator`](super::generator::VanillaGenerator), which stays the
++//! generator of the world: spawn search, `/locate`, structures and the surface stage behave as
++//! in vanilla. Worlds without a layer (`None`) take exactly the vanilla code path.
++//!
++//! Layers run on the generation threads and must be pure functions of the chunk position and the
++//! world seed: the same chunk has to come out the same whatever the generation order.
++
++use super::proto_chunk::ProtoChunk;
++
++pub trait WorldgenLayer: Send + Sync {
++    /// Called at the end of the biome stage with the vanilla biomes already in
++    /// `chunk.flat_biome_map` (one raw biome id per 4x4x4 cell). Replace ids in place.
++    fn adjust_biomes(&self, _chunk: &mut ProtoChunk) {}
++}
++
++/// A layer that changes nothing. Used to prove the hook costs nothing and alters nothing.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct NoopLayer;
++
++impl WorldgenLayer for NoopLayer {}
+diff --git a/crates/pumpkin-world/src/generation/mod.rs b/crates/pumpkin-world/src/generation/mod.rs
+index a9257d575..9b403aa5d 100644
+--- a/crates/pumpkin-world/src/generation/mod.rs
++++ b/crates/pumpkin-world/src/generation/mod.rs
+@@ -10,6 +10,7 @@ mod feature_order;
+ pub mod generator;
+ pub mod height_limit;
+ pub mod height_provider;
++pub mod layer;
+ pub mod noise;
+ pub mod positions;
+ pub mod proto_chunk;
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk.rs b/crates/pumpkin-world/src/generation/proto_chunk.rs
+index 3a52b892e..6c0556efa 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk.rs
+@@ -1297,6 +1297,9 @@ impl ProtoChunk {
+         let mut multi_noise_sampler =
+             MultiNoiseSampler::generate(&generator.base_router.multi_noise);
+         self.populate_biomes(generator, &mut multi_noise_sampler);
++        if let Some(layer) = &generator.layer {
++            layer.adjust_biomes(self);
++        }
+         self.stage = StagedChunkEnum::Biomes;
+     }
+ 
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs b/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
+new file mode 100644
+index 000000000..f07a539c6
+--- /dev/null
++++ b/crates/pumpkin-world/src/generation/proto_chunk_test/layer.rs
+@@ -0,0 +1,184 @@
++#![allow(clippy::print_stdout, clippy::needless_pass_by_value)]
++
++//! The worldgen layer hook must leave vanilla generation untouched when absent or empty, and
++//! must be able to rewrite biomes when it is not.
++
++use std::sync::Arc;
++
++use pumpkin_data::chunk::Biome;
++use pumpkin_data::dimension::Dimension;
++use pumpkin_util::world_seed::Seed;
++
++use super::stage_parity::TestBlockRegistry;
++use crate::chunk_system::{Chunk, StagedChunkEnum, generate_single_chunk};
++use crate::generation::layer::{NoopLayer, WorldgenLayer};
++use crate::generation::{generator::WorldGenerator, get_world_gen, proto_chunk::ProtoChunk};
++
++const SEED: u64 = 0;
++const CHUNKS: [(i32, i32); 6] = [(0, 0), (5, -3), (-12, 40), (3, -7), (100, 100), (-64, -64)];
++
++/// Rewrites every plains cell to `to`.
++struct ReplacePlains {
++    to: u8,
++}
++
++impl WorldgenLayer for ReplacePlains {
++    fn adjust_biomes(&self, chunk: &mut ProtoChunk) {
++        for cell in &mut chunk.flat_biome_map {
++            if *cell == Biome::PLAINS.id {
++                *cell = self.to;
++            }
++        }
++    }
++}
++
++/// Writes one id into every cell.
++struct FillWith(u8);
++
++impl WorldgenLayer for FillWith {
++    fn adjust_biomes(&self, chunk: &mut ProtoChunk) {
++        chunk.flat_biome_map.fill(self.0);
++    }
++}
++
++fn world_gen(layer: Option<Arc<dyn WorldgenLayer>>) -> WorldGenerator {
++    let mut world_gen = *get_world_gen(
++        Seed(SEED),
++        Dimension::OVERWORLD,
++        false,
++        Vec::new(),
++        String::new(),
++    );
++    let WorldGenerator::Noise(generator) = &mut world_gen else {
++        unreachable!()
++    };
++    Arc::get_mut(generator).expect("not shared yet").layer = layer;
++    world_gen
++}
++
++fn biomes_of(world_gen: &WorldGenerator, x: i32, z: i32) -> Vec<u8> {
++    let WorldGenerator::Noise(generator) = world_gen else {
++        unreachable!()
++    };
++    let mut chunk = ProtoChunk::new(x, z, world_gen);
++    chunk.step_to_biomes(generator);
++    chunk.flat_biome_map.to_vec()
++}
++
++/// Hash of every block section and every biome cell of a chunk generated up to the features stage.
++fn chunk_hash(world_gen: &WorldGenerator, x: i32, z: i32) -> u64 {
++    let Chunk::Proto(chunk) = generate_single_chunk(
++        world_gen,
++        &TestBlockRegistry,
++        x,
++        z,
++        StagedChunkEnum::Features,
++    ) else {
++        panic!("features stage returns a proto chunk");
++    };
++    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
++    for y in 0..i32::from(chunk.height()) {
++        for z in 0..16 {
++            for x in 0..16 {
++                hash ^= u64::from(chunk.get_block_state_raw(x, y, z).as_u16());
++                hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
++            }
++        }
++    }
++    for &cell in &chunk.flat_biome_map {
++        hash ^= u64::from(cell);
++        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
++    }
++    hash
++}
++
++#[test]
++fn noop_layer_leaves_chunks_identical() {
++    let plain = world_gen(None);
++    let noop = world_gen(Some(Arc::new(NoopLayer)));
++    for (x, z) in CHUNKS {
++        assert_eq!(
++            chunk_hash(&plain, x, z),
++            chunk_hash(&noop, x, z),
++            "chunk ({x}, {z}) differs with the no-op layer"
++        );
++    }
++}
++
++#[test]
++fn noop_layer_leaves_biomes_identical() {
++    let plain = world_gen(None);
++    let noop = world_gen(Some(Arc::new(NoopLayer)));
++    for (x, z) in CHUNKS {
++        assert_eq!(biomes_of(&plain, x, z), biomes_of(&noop, x, z));
++    }
++}
++
++#[test]
++fn layer_hook_replaces_biomes() {
++    let to = Biome::FOREST.id;
++    let plain = world_gen(None);
++    let layered = world_gen(Some(Arc::new(ReplacePlains { to })));
++    let mut replaced = 0;
++    for (x, z) in CHUNKS {
++        let before = biomes_of(&plain, x, z);
++        let after = biomes_of(&layered, x, z);
++        assert_eq!(before.len(), after.len());
++        for (b, a) in before.iter().zip(&after) {
++            if *b == Biome::PLAINS.id {
++                assert_eq!(*a, to, "a plains cell was not replaced");
++                replaced += 1;
++            } else {
++                assert_eq!(a, b, "a non-plains cell changed");
++            }
++        }
++    }
++    assert!(
++        replaced > 0,
++        "no plains cell in the sampled chunks, pick other chunks"
++    );
++}
++
++#[test]
++fn layer_with_unassigned_biome_id_does_not_panic() {
++    let layered = world_gen(Some(Arc::new(FillWith(250))));
++    let chunk = generate_single_chunk(&layered, &TestBlockRegistry, 0, 0, StagedChunkEnum::Full);
++    assert!(
++        matches!(chunk, Chunk::Level(_)),
++        "chunk reaches the full stage"
++    );
++    assert_eq!(
++        pumpkin_data::biome_extra::by_id_or_plains(250).id,
++        Biome::PLAINS.id
++    );
++}
++
++#[test]
++fn biomes_do_not_depend_on_generation_order() {
++    let layered = world_gen(Some(Arc::new(ReplacePlains {
++        to: Biome::FOREST.id,
++    })));
++    let alone = biomes_of(&layered, 3, -7);
++    for dx in -1..=1 {
++        for dz in -1..=1 {
++            if (dx, dz) != (0, 0) {
++                let _ = biomes_of(&layered, 3 + dx, -7 + dz);
++            }
++        }
++    }
++    assert_eq!(alone, biomes_of(&layered, 3, -7));
++}
++
++#[test]
++fn chunk_hash_sees_layer_changes() {
++    let plain = world_gen(None);
++    let layered = world_gen(Some(Arc::new(ReplacePlains {
++        to: Biome::DESERT.id,
++    })));
++    assert!(
++        CHUNKS
++            .iter()
++            .any(|&(x, z)| chunk_hash(&plain, x, z) != chunk_hash(&layered, x, z)),
++        "the hash used for the parity test must change when a layer changes biomes"
++    );
++}
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk_test/mod.rs b/crates/pumpkin-world/src/generation/proto_chunk_test/mod.rs
+index 9a639b075..1596753dc 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk_test/mod.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk_test/mod.rs
+@@ -5,6 +5,8 @@ pub mod biome_hashes;
+ #[cfg(test)]
+ pub mod dumps;
+ #[cfg(test)]
++pub mod layer;
++#[cfg(test)]
+ pub mod resume;
+ #[cfg(test)]
+ pub mod stage_parity;

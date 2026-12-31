@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:25:38 +0000
+Subject: [PATCH 132/142] feat(entity): count entities per chunk and list them
+ by type
+
+The entity index already keeps, for each type, who stands in which chunk. A
+plugin can now read those counts, or ask for the entities of some types only,
+instead of visiting every entity of the world.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommUjGmMxaAQt4Gaek5s
+---
+ .../src/world/entities/entity_index.rs        | 185 ++++++++++++++++++
+ crates/pumpkin-core/src/world/mod.rs          |  35 ++++
+ 2 files changed, 220 insertions(+)
+
+diff --git a/crates/pumpkin-core/src/world/entities/entity_index.rs b/crates/pumpkin-core/src/world/entities/entity_index.rs
+index da1d0b4ef..e878e442f 100644
+--- a/crates/pumpkin-core/src/world/entities/entity_index.rs
++++ b/crates/pumpkin-core/src/world/entities/entity_index.rs
+@@ -680,6 +680,105 @@ impl Index {
+     }
+ }
+ 
++/// Counting by chunk, read off the lists the index keeps anyway, so it costs nothing to keep.
++///
++/// An entity is counted in every chunk its bounds reach: one on a border counts in both, so a
++/// count is never lower than the number standing there.
++impl Index {
++    /// The groups of the types that pass `matches`, with entities in them.
++    fn groups_of(
++        &self,
++        matches: impl Fn(&'static EntityType) -> bool,
++    ) -> impl Iterator<Item = (&'static EntityType, &Group)> {
++        self.types
++            .values()
++            .filter(move |(entity_type, group)| !group.members.is_empty() && matches(entity_type))
++            .map(|(entity_type, group)| (*entity_type, group))
++    }
++
++    /// The chunk of each member of `group` too large to be filed by chunks.
++    fn oversized_in<'a>(&'a self, group: &'a Group) -> impl Iterator<Item = [i32; 2]> + 'a {
++        self.oversized
++            .iter()
++            .filter(|key| group.members.binary_search(key).is_ok())
++            .filter_map(|key| self.entries.get(key))
++            .map(|entry| {
++                let bounds = entry.bounds.load();
++                [bounds.min.x + bounds.max.x, bounds.min.z + bounds.max.z]
++                    .map(|sum| (sum / 32.0).floor() as i32)
++            })
++    }
++
++    /// How many stand in `centre` and in the square of `radius` chunks around it.
++    fn count_around(
++        &self,
++        centre: Vector2<i32>,
++        radius: i32,
++        matches: impl Fn(&'static EntityType) -> bool,
++    ) -> (u32, u32) {
++        let middle = [centre.x, centre.y];
++        let range = [
++            centre.x.saturating_sub(radius),
++            centre.x.saturating_add(radius),
++            centre.y.saturating_sub(radius),
++            centre.y.saturating_add(radius),
++        ];
++        let inside = |[x, z]: [i32; 2]| {
++            (range[0]..=range[1]).contains(&x) && (range[2]..=range[3]).contains(&z)
++        };
++        let (mut here, mut around) = (0, 0);
++        let mut count = |chunk: [i32; 2], found: usize| {
++            around += found as u32;
++            if chunk == middle {
++                here += found as u32;
++            }
++        };
++        for (_, group) in self.groups_of(matches) {
++            if chunk_count(range) <= group.chunks.len() as u64 {
++                for chunk in chunks_in(range) {
++                    if let Some(members) = group.chunks.get(&chunk) {
++                        count(chunk, members.len());
++                    }
++                }
++            } else {
++                for (&chunk, members) in group.chunks.iter().filter(|(chunk, _)| inside(**chunk)) {
++                    count(chunk, members.len());
++                }
++            }
++            for chunk in self.oversized_in(group).filter(|&chunk| inside(chunk)) {
++                count(chunk, 1);
++            }
++        }
++        (here, around)
++    }
++
++    /// Calls `visit` with every chunk, type and how many of it stand there.
++    fn counts_by_chunk(
++        &self,
++        matches: impl Fn(&'static EntityType) -> bool,
++        mut visit: impl FnMut(Vector2<i32>, &'static EntityType, u32),
++    ) {
++        for (entity_type, group) in self.groups_of(matches) {
++            for (&[x, z], members) in &group.chunks {
++                visit(Vector2::new(x, z), entity_type, members.len() as u32);
++            }
++            for [x, z] in self.oversized_in(group) {
++                visit(Vector2::new(x, z), entity_type, 1);
++            }
++        }
++    }
++
++    /// Keys of every entity of the types that pass `matches`, ascending.
++    fn keys_of_types(&self, matches: impl Fn(&'static EntityType) -> bool) -> Vec<u32> {
++        let mut keys: Vec<u32> = self
++            .groups_of(matches)
++            .flat_map(|(_, group)| group.members.iter().copied())
++            .collect();
++        keys.sort_unstable();
++        keys
++    }
++}
++
+ #[derive(Default)]
+ struct PlayerIndex {
+     registry: Weak<PlayerRegistry>,
+@@ -1152,6 +1251,42 @@ impl EntityIndex {
+         })
+     }
+ 
++    /// Every entity of the types that pass `matches`, in list order, without visiting the others.
++    pub fn of_types(
++        &self,
++        entities: &EntityList,
++        matches: impl Fn(&'static EntityType) -> bool,
++    ) -> Vec<Arc<dyn EntityBase>> {
++        self.with_index(entities, |index, registry| {
++            index.all_listed(registry, index.keys_of_types(matches))
++        })
++    }
++
++    /// How many entities of the types that pass `matches` stand in the chunk `centre` and in the
++    /// square of `radius` chunks around it. One on a border counts in both chunks.
++    pub fn count_around(
++        &self,
++        entities: &EntityList,
++        centre: Vector2<i32>,
++        radius: i32,
++        matches: impl Fn(&'static EntityType) -> bool,
++    ) -> (u32, u32) {
++        self.with_index(entities, |index, _| {
++            index.count_around(centre, radius, matches)
++        })
++    }
++
++    /// Calls `visit` with each chunk, type and count, under the index lock: `visit` must not ask
++    /// the world about entities. One on a border counts in both chunks.
++    pub fn counts_by_chunk(
++        &self,
++        entities: &EntityList,
++        matches: impl Fn(&'static EntityType) -> bool,
++        visit: impl FnMut(Vector2<i32>, &'static EntityType, u32),
++    ) {
++        self.with_index(entities, |index, _| index.counts_by_chunk(matches, visit));
++    }
++
+     /// Like [`Self::query`], limited to the entities that may stop others. There are few of them,
+     /// and every moving entity asks.
+     pub fn query_collidable(
+@@ -1449,6 +1584,56 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[tokio::test]
++    async fn counts_by_chunk_follow_spawns_moves_and_removals()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use pumpkin_util::math::vector2::Vector2;
++
++        let folder = tempfile::tempdir()?;
++        let world = world(&folder);
++        let at = |x: f64, entity_type| {
++            Entity::new(world.clone(), Vector3::new(x, 64.0, 8.0), entity_type)
++        };
++        let here = CowEntity::new(at(8.0, &EntityType::COW));
++        let border = CowEntity::new(at(16.0, &EntityType::COW));
++        let far = CowEntity::new(at(200.0, &EntityType::COW));
++        let other = InteractionEntity::new(at(8.0, &EntityType::INTERACTION));
++        let huge = InteractionEntity::new(at(40.0, &EntityType::INTERACTION));
++        huge.set_width(220.0);
++        world.entities.store(Arc::new(vec![
++            here.clone(),
++            border.clone(),
++            far.clone(),
++            other,
++            huge,
++        ]));
++        let cows = |kind: &'static EntityType| kind == &EntityType::COW;
++        let centre = Vector2::new(0, 0);
++        // The one on the border stands in both chunks.
++        assert_eq!(world.count_entities_around(centre, 0, cows), (2, 2));
++        assert_eq!(world.count_entities_around(centre, 1, cows), (2, 3));
++        assert_eq!(world.count_entities_around(centre, 100, cows), (2, 4));
++        assert_eq!(
++            world.count_entities_around(centre, 2, |kind| kind == &EntityType::INTERACTION),
++            (1, 2),
++            "one too large to file counts by its middle"
++        );
++        assert_eq!(world.get_entities_of_type(cows).len(), 3);
++
++        far.get_entity().set_pos(Vector3::new(4.0, 64.0, 4.0));
++        assert_eq!(world.count_entities_around(centre, 0, cows), (3, 3));
++        world.remove_entity(here.as_ref());
++        assert_eq!(world.count_entities_around(centre, 0, cows), (2, 2));
++        let mut by_chunk = Vec::new();
++        world.count_entities_by_chunk(cows, |chunk, _, found| {
++            by_chunk.push((chunk.x, chunk.y, found));
++        });
++        by_chunk.sort_unstable();
++        assert_eq!(by_chunk, [(0, 0, 2), (1, 0, 1)]);
++        world.level.shutdown().await;
++        Ok(())
++    }
++
+     #[tokio::test]
+     async fn walking_entities_are_found_in_boxes_and_whole_columns()
+     -> Result<(), Box<dyn std::error::Error>> {
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 047368a52..8e3289b6c 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -7266,6 +7266,41 @@ impl World {
+             .collect()
+     }
+ 
++    /// Every non-player entity of the types that pass `matches`, in list order. Costs as much as
++    /// there are of those types, not as there are entities.
++    pub fn get_entities_of_type(
++        &self,
++        matches: impl Fn(&'static EntityType) -> bool,
++    ) -> Vec<Arc<dyn EntityBase>> {
++        self.entity_index
++            .of_types(&self.entities, matches)
++            .into_iter()
++            .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
++            .collect()
++    }
++
++    /// Non-player entities in the chunk `centre` and in the `radius` chunks around it, see
++    /// [`EntityIndex::count_around`].
++    pub fn count_entities_around(
++        &self,
++        centre: Vector2<i32>,
++        radius: i32,
++        matches: impl Fn(&'static EntityType) -> bool,
++    ) -> (u32, u32) {
++        self.entity_index
++            .count_around(&self.entities, centre, radius, matches)
++    }
++
++    /// Non-player entities per chunk and type, see [`EntityIndex::counts_by_chunk`].
++    pub fn count_entities_by_chunk(
++        &self,
++        matches: impl Fn(&'static EntityType) -> bool,
++        visit: impl FnMut(Vector2<i32>, &'static EntityType, u32),
++    ) {
++        self.entity_index
++            .counts_by_chunk(&self.entities, matches, visit);
++    }
++
+     // Gets all Player entities at a Box
+     pub fn get_players_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<Player>> {
+         self.entity_index

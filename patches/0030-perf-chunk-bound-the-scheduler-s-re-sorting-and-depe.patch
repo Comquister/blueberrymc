@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 14:18:38 -0300
+Subject: [PATCH 030/142] perf(chunk): bound the scheduler's re-sorting and
+ dependency cleanup
+
+With a hundred players spread over the world the schedule thread spent nearly
+all of its time in the dependency garbage collection and in re-sorting the
+queue, and the generation pool ran out of tasks. Each of the two now waits four
+times the duration of its last run before running again.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../src/chunk_system/schedule.rs              | 54 ++++++++++++-------
+ 1 file changed, 35 insertions(+), 19 deletions(-)
+
+diff --git a/crates/pumpkin-world/src/chunk_system/schedule.rs b/crates/pumpkin-world/src/chunk_system/schedule.rs
+index 07ad1dece..6a9484b02 100644
+--- a/crates/pumpkin-world/src/chunk_system/schedule.rs
++++ b/crates/pumpkin-world/src/chunk_system/schedule.rs
+@@ -27,6 +27,10 @@ use tracing::{debug, error, info, trace, warn};
+ /// Minimum time between the dependency garbage collections that level changes cause. Level
+ /// changes arrive per ticket change, so this batches them to one tick.
+ const DEPENDENCY_GC_INTERVAL: Duration = Duration::from_millis(50);
++/// Re-sorting the queue and cleaning up dependencies both walk everything pending, so with many
++/// players they could take the whole thread and leave the generation pool without tasks. Each waits
++/// this many times the duration of its last run before running again.
++const MAINTENANCE_SPACING: u32 = 4;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+ pub(crate) struct TaskPriority {
+@@ -90,6 +94,9 @@ pub struct GenerationSchedule {
+     running_gen_count: u16,
+     max_in_flight: u16,
+     queue_dirty: bool,
++    last_sort: Instant,
++    last_sort_cost: Duration,
++    last_dependency_gc_cost: Duration,
+     /// A level change lowered a target stage, so some dependencies may no longer be needed.
+     dependency_gc_pending: bool,
+     last_dependency_gc: Instant,
+@@ -185,6 +192,9 @@ impl GenerationSchedule {
+                     running_gen_count: 0,
+                     max_in_flight,
+                     queue_dirty: false,
++                    last_sort: Instant::now(),
++                    last_sort_cost: Duration::ZERO,
++                    last_dependency_gc_cost: Duration::ZERO,
+                     dependency_gc_pending: false,
+                     last_dependency_gc: Instant::now(),
+                     recv_chunk,
+@@ -298,6 +308,23 @@ impl GenerationSchedule {
+         }
+     }
+ 
++    fn sort_queue_if_due(&mut self) {
++        if !self.queue_dirty || self.last_sort.elapsed() < self.last_sort_cost * MAINTENANCE_SPACING {
++            return;
++        }
++        let started = Instant::now();
++        self.sort_queue();
++        self.last_sort = Instant::now();
++        self.last_sort_cost = started.elapsed();
++        self.queue_dirty = false;
++    }
++
++    fn dependency_gc_due(&self) -> bool {
++        self.dependency_gc_pending
++            && self.last_dependency_gc.elapsed()
++                >= DEPENDENCY_GC_INTERVAL.max(self.last_dependency_gc_cost * MAINTENANCE_SPACING)
++    }
++
+     fn sort_queue(&mut self) {
+         if self.queue.is_empty() {
+             return;
+@@ -950,6 +977,9 @@ impl GenerationSchedule {
+                 holder.occupied_by = EdgeKey::null();
+             }
+         }
++        // `last_dependency_gc` marks the end of the run: the spacing starts from there.
++        self.last_dependency_gc_cost = self.last_dependency_gc.elapsed();
++        self.last_dependency_gc = Instant::now();
+     }
+ 
+     fn process_unload_queue(&mut self, level: &Level) {
+@@ -1591,9 +1621,7 @@ impl GenerationSchedule {
+             if self.resort_work(self.send_level.get()) {
+                 self.check_waiting_tasks();
+             }
+-            if self.dependency_gc_pending
+-                && self.last_dependency_gc.elapsed() >= DEPENDENCY_GC_INTERVAL
+-            {
++            if self.dependency_gc_due() {
+                 self.garbage_collect_dependencies();
+                 self.check_waiting_tasks();
+             }
+@@ -1616,10 +1644,7 @@ impl GenerationSchedule {
+             }
+ 
+             // 3. Re-sort if world state changed or new tasks added
+-            if self.queue_dirty {
+-                self.sort_queue();
+-                self.queue_dirty = false;
+-            }
++            self.sort_queue_if_due();
+ 
+             // 4. Process ready tasks in the queue (up to max_in_flight)
+             let mut io_batch = Vec::with_capacity(16);
+@@ -1926,10 +1951,7 @@ impl GenerationSchedule {
+                                 "Restored {restored} stranded ready chunk tasks to generation queue"
+                             );
+                         }
+-                        if self.queue_dirty {
+-                            self.sort_queue();
+-                            self.queue_dirty = false;
+-                        }
++                        self.sort_queue_if_due();
+                         continue;
+                     }
+                     if self.blocked_stages.is_empty() {
+@@ -1944,10 +1966,7 @@ impl GenerationSchedule {
+                         self.check_waiting_tasks();
+                     }
+                 }
+-                if self.queue_dirty {
+-                    self.sort_queue();
+-                    self.queue_dirty = false;
+-                }
++                self.sort_queue_if_due();
+             } else if self.running_gen_count >= self.max_in_flight
+                 || self.running_task_count >= self.max_in_flight + 64
+             {
+@@ -1967,10 +1986,7 @@ impl GenerationSchedule {
+                     }
+                     Err(crossbeam::channel::RecvTimeoutError::Disconnected) => break,
+                 }
+-                if self.queue_dirty {
+-                    self.sort_queue();
+-                    self.queue_dirty = false;
+-                }
++                self.sort_queue_if_due();
+             }
+         }
+         info!(

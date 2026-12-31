@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:43:51 -0300
+Subject: [PATCH 122/142] feat(hooks): a death message can read differently for
+ each player
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ crates/pumpkin-core/src/entity/living.rs | 14 +++++++++++---
+ crates/pumpkin-core/src/hooks.rs         | 13 +++++++++++++
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/entity/living.rs b/crates/pumpkin-core/src/entity/living.rs
+index 651bceba2..e849a5f6e 100644
+--- a/crates/pumpkin-core/src/entity/living.rs
++++ b/crates/pumpkin-core/src/entity/living.rs
+@@ -14,6 +14,7 @@ use pumpkin_util::GameMode;
+ use pumpkin_util::Hand;
+ use pumpkin_util::math::position::BlockPos;
+ use rustc_hash::FxHashMap;
++use std::borrow::Cow;
+ use std::sync::Arc;
+ use std::sync::atomic::Ordering;
+ use std::sync::atomic::{
+@@ -3595,13 +3596,20 @@ impl LivingEntity {
+                     }
+                     final_death_message = event.death_message;
+                 }
+-
+-                player.handle_killed(&final_death_message);
+             }
+ 
++            let words = crate::hooks::death_words(&final_death_message);
++            let told = |reader: &crate::entity::player::Player| {
++                words.as_ref().map_or(Cow::Borrowed(&final_death_message), |words| {
++                    Cow::Owned(words(reader))
++                })
++            };
++            if let Some(player) = dyn_self.get_player() {
++                player.handle_killed(&told(player));
++            }
+             if show_death_messages && let Some(server) = world.server.upgrade() {
+                 for player in server.get_all_players() {
+-                    player.send_system_message(&final_death_message);
++                    player.send_system_message(&told(&player));
+                 }
+             }
+             return;
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index dbab7adfb..4b2e49b17 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -11,6 +11,7 @@ use pumpkin_data::{Block, BlockStateId};
+ use pumpkin_data::item::Item;
+ use pumpkin_util::math::position::BlockPos;
+ use pumpkin_util::math::vector3::Vector3;
++use pumpkin_util::text::TextComponent;
+ use pumpkin_world::chunk::ChunkData;
+ use pumpkin_world::chunk::format::LightContainer;
+ use pumpkin_world::chunk::palette::BlockPalette;
+@@ -52,6 +53,12 @@ pub type SavedEntity = dyn Fn(&dyn EntityBase) -> bool + Send + Sync;
+ /// about itself (`from` is `to`) before it pulses.
+ pub type RedstoneGate = dyn Fn(&World, &BlockPos, &Block, &BlockPos) -> bool + Send + Sync;
+ 
++/// Asked once per death of a player with the message about to be sent; answers how each player
++/// reads it, or `None` when it is the same for everyone.
++pub type DeathWords = dyn Fn(&TextComponent) -> Option<ReaderWords> + Send + Sync;
++/// A message as one player reads it.
++pub type ReaderWords = Box<dyn Fn(&Player) -> TextComponent>;
++
+ /// What a use of an item was aimed at.
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ pub enum ClickedOn {
+@@ -179,6 +186,7 @@ pub fn redstone_passes(world: &World, from: &BlockPos, block: &Block, to: &Block
+         .with(|hook| hook(world, from, block, to))
+         .unwrap_or(true)
+ }
++pub static DEATH_WORDS: Slot<DeathWords> = Slot::new();
+ pub static MAKE: Slot<MayMake> = Slot::new();
+ 
+ #[must_use]
+@@ -191,6 +199,11 @@ pub fn entity_saved(entity: &dyn EntityBase) -> bool {
+     SAVED_ENTITY.with(|hook| hook(entity)).unwrap_or(true)
+ }
+ 
++#[must_use]
++pub fn death_words(message: &TextComponent) -> Option<ReaderWords> {
++    DEATH_WORDS.with(|hook| hook(message)).flatten()
++}
++
+ #[must_use]
+ pub fn advancements_everything(player: &Arc<Player>, grant: bool) -> i32 {
+     ADVANCEMENTS_EVERYTHING

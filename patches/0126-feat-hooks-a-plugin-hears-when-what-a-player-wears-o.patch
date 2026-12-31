@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:05:18 +0000
+Subject: [PATCH 126/142] feat(hooks): a plugin hears when what a player wears
+ or holds changes
+
+Told from where the server sends the change to the clients, once per slot that
+really changed, so every way an item reaches a slot is covered and nobody has to
+read the inventory of every player on a timer.
+---
+ crates/pumpkin-core/src/entity/living.rs |  8 ++++++++
+ crates/pumpkin-core/src/hooks.rs         | 16 +++++++++++++++-
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/crates/pumpkin-core/src/entity/living.rs b/crates/pumpkin-core/src/entity/living.rs
+index e849a5f6e..eb7b06777 100644
+--- a/crates/pumpkin-core/src/entity/living.rs
++++ b/crates/pumpkin-core/src/entity/living.rs
+@@ -755,6 +755,7 @@ impl LivingEntity {
+         if equipment.is_empty() {
+             return;
+         }
++        let mut told = Vec::new();
+         let (changed, replaced): (Vec<bool>, Vec<bool>) = {
+             let mut reported = self
+                 .reported_equipment
+@@ -765,6 +766,9 @@ impl LivingEntity {
+                 .map(|(slot, stack)| {
+                     let previous = reported.insert(slot.clone(), stack.clone());
+                     let previous = previous.as_ref().unwrap_or(ItemStack::EMPTY);
++                    if !stack.are_equal(previous) {
++                        told.push((slot.clone(), previous.clone(), stack.clone()));
++                    }
+                     let replaced = stack.is_empty()
+                         || stack.is_broken() != previous.is_broken()
+                         || previous.item.id != stack.item.id
+@@ -774,6 +778,10 @@ impl LivingEntity {
+                 })
+                 .unzip()
+         };
++        // The hook is told with the lock released.
++        for (slot, old, new) in &told {
++            crate::hooks::equipment_changed(&self.entity, slot, old, new);
++        }
+         let any_changed = changed.contains(&true);
+         let nested = any_changed && self.refreshing_location_effects.swap(true, Relaxed);
+         self.apply_and_send_equipment_attribute_modifiers(equipment);
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index b7437e779..47b67374b 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -16,7 +16,9 @@ use pumpkin_world::chunk::ChunkData;
+ use pumpkin_world::chunk::format::LightContainer;
+ use pumpkin_world::chunk::palette::BlockPalette;
+ 
+-use crate::entity::EntityBase;
++use crate::entity::{Entity, EntityBase};
++use pumpkin_data::data_component_impl::EquipmentSlot;
++use pumpkin_data::item_stack::ItemStack;
+ use crate::entity::player::Player;
+ use crate::world::World;
+ 
+@@ -173,7 +175,19 @@ impl<T: ?Sized> Default for Slot<T> {
+ /// Called with no tracker lock held, so it may ask about the entity; keep it short.
+ pub type EntityTracked = dyn Fn(&Arc<Player>, &Arc<dyn EntityBase>, bool) + Send + Sync;
+ 
++/// Told when what a living entity wears or holds in a slot changes: the entity, the slot, what was
++/// there and what is now. It is told from where the server sends the change to the clients, so
++/// every way an item reaches the slot (a click, a command, a dispenser, a plugin) is told. It runs
++/// on the thread that ticks the entity; keep it short and do not change the entity's equipment.
++pub type EquipmentChanged = dyn Fn(&Entity, &EquipmentSlot, &ItemStack, &ItemStack) + Send + Sync;
++
+ pub static TRACK: Slot<EntityTracked> = Slot::new();
++pub static EQUIPMENT: Slot<EquipmentChanged> = Slot::new();
++
++/// Tells the equipment hook, if one is installed, of a change.
++pub fn equipment_changed(entity: &Entity, slot: &EquipmentSlot, old: &ItemStack, new: &ItemStack) {
++    EQUIPMENT.with(|hook| hook(entity, slot, old, new));
++}
+ pub static SECTION: Slot<SectionRewrite> = Slot::new();
+ pub static BLOCK_LIGHT: Slot<BlockLightRewrite> = Slot::new();
+ pub static BLOCK_ENTITY: Slot<BlockEntityGate> = Slot::new();

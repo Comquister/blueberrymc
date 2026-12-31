@@ -1,0 +1,493 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 13:45:51 -0300
+Subject: [PATCH 025/142] feat(block): server-voiced sounds for custom
+ note_block states
+
+The server resource pack can silence the vanilla block.wood.* events; with a
+clone namespace configured the server then gives every one of them back
+(clones for wood, a configured surface for custom states): break, mining
+hit (including the first one, on the dig start), step, fall and, on request,
+place. Off until configured.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../pumpkin-core/src/block/custom_sounds.rs   | 276 ++++++++++++++++++
+ crates/pumpkin-core/src/block/mod.rs          |   1 +
+ crates/pumpkin-core/src/entity/living.rs      |   2 +-
+ crates/pumpkin-core/src/entity/mod.rs         |   2 +-
+ crates/pumpkin-core/src/entity/player.rs      |   2 +-
+ .../src/net/java/play/player_action.rs        |   1 +
+ crates/pumpkin-core/src/world/mod.rs          |  78 ++++-
+ 7 files changed, 357 insertions(+), 5 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/block/custom_sounds.rs
+
+diff --git a/crates/pumpkin-core/src/block/custom_sounds.rs b/crates/pumpkin-core/src/block/custom_sounds.rs
+new file mode 100644
+index 000000000..fd4126e02
+--- /dev/null
++++ b/crates/pumpkin-core/src/block/custom_sounds.rs
+@@ -0,0 +1,276 @@
++//! Sounds of custom blocks on `note_block` states. The server resource pack silences the five
++//! vanilla `block.wood.*` events, so the server gives every one of them back: wooden blocks as
++//! clones under the pack namespace, custom blocks as the surface they were given. Nothing changes
++//! until [`set`] names a namespace.
++
++use std::collections::HashMap;
++use std::sync::{Arc, LazyLock};
++
++use arc_swap::ArcSwap;
++use pumpkin_data::BlockState;
++use pumpkin_data::block_properties::SOUND_TYPES;
++use pumpkin_data::block_state::SoundType;
++use pumpkin_data::sound::Sound;
++use pumpkin_protocol::{IdOr, SoundEvent};
++
++/// What a custom block sounds like instead of the wooden `note_block` under it.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Surface {
++    Stone,
++    Deepslate,
++    Metal,
++}
++
++impl Surface {
++    #[must_use]
++    pub fn from_name(name: &str) -> Option<Self> {
++        match name {
++            "stone" => Some(Self::Stone),
++            "deepslate" => Some(Self::Deepslate),
++            "metal" => Some(Self::Metal),
++            _ => None,
++        }
++    }
++
++    const fn sound_type_name(self) -> &'static str {
++        match self {
++            Self::Stone => "minecraft:stone",
++            Self::Deepslate => "minecraft:deepslate",
++            Self::Metal => "minecraft:metal",
++        }
++    }
++}
++
++/// A block sound the client computes on its own, which the server has to send back.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Action {
++    Break,
++    Hit,
++    Place,
++}
++
++#[derive(Default)]
++struct Table {
++    /// Namespace of the wooden clones; `None` while the pack leaves the sounds alone.
++    namespace: Option<String>,
++    surfaces: HashMap<u16, Surface>,
++}
++
++static TABLE: LazyLock<ArcSwap<Table>> = LazyLock::new(|| ArcSwap::from_pointee(Table::default()));
++
++#[cfg(test)]
++pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
++
++/// Atomically replaces the configuration. `clone_namespace` of `None` turns everything off.
++pub fn set(clone_namespace: Option<&str>, surfaces: &[(u16, Surface)]) {
++    TABLE.store(Arc::new(Table {
++        namespace: clone_namespace.map(str::to_string),
++        surfaces: surfaces.iter().copied().collect(),
++    }));
++}
++
++/// The sound type of `state`: its surface for a custom block, the vanilla one otherwise.
++#[must_use]
++pub fn sound_type(state: &BlockState) -> &'static SoundType {
++    let table = TABLE.load();
++    if table.namespace.is_some()
++        && let Some(surface) = table.surfaces.get(&state.id.as_u16())
++        && let Some(found) = SOUND_TYPES
++            .iter()
++            .find(|t| t.name == surface.sound_type_name())
++    {
++        return found;
++    }
++    state.get_sound_type()
++}
++
++/// Identifier of the clone to send instead of the wooden sound `sound_id`.
++#[must_use]
++pub fn replacement(sound_id: u16) -> Option<String> {
++    let table = TABLE.load();
++    let namespace = table.namespace.as_deref()?;
++    let event = [
++        (Sound::BlockWoodBreak, "break"),
++        (Sound::BlockWoodFall, "fall"),
++        (Sound::BlockWoodHit, "hit"),
++        (Sound::BlockWoodPlace, "place"),
++        (Sound::BlockWoodStep, "step"),
++    ]
++    .into_iter()
++    .find(|(sound, _)| *sound as u16 == sound_id)?
++    .1;
++    Some(format!("{namespace}:block.wood.{event}"))
++}
++
++/// What goes in the sound packet for `sound_id`: the clone for a silenced wooden sound.
++#[must_use]
++pub fn packet_sound(sound_id: u16) -> IdOr<SoundEvent> {
++    replacement(sound_id).map_or(IdOr::Id(sound_id), |name| {
++        IdOr::Value(SoundEvent {
++            sound_name: name.into(),
++            range: None,
++        })
++    })
++}
++
++/// Sound, volume and pitch (vanilla formulas) the server owes for `action` on `state`. `None`
++/// when the client still plays that block itself.
++#[must_use]
++pub fn cue(state: &BlockState, action: Action) -> Option<(Sound, f32, f32)> {
++    TABLE.load().namespace.as_ref()?;
++    if state.is_air() {
++        return None;
++    }
++    let kind = sound_type(state);
++    // Silent on the client: a wooden sound type, or a custom state (a wooden `note_block` there).
++    if state.get_sound_type().name != "minecraft:wood" {
++        return None;
++    }
++    Some(match action {
++        Action::Break => (
++            kind.break_sound?,
++            (kind.volume + 1.0) / 2.0,
++            kind.pitch * 0.8,
++        ),
++        Action::Place => (
++            kind.place_sound?,
++            (kind.volume + 1.0) / 2.0,
++            kind.pitch * 0.8,
++        ),
++        Action::Hit => (kind.hit_sound?, (kind.volume + 1.0) / 8.0, kind.pitch * 0.5),
++    })
++}
++
++/// Packet sound, volume and pitch of the first hit owed to a player who starts digging `state`.
++/// Vanilla leaves that one to their own client; `None` when it still plays the block itself.
++#[must_use]
++pub fn dig_start(state: &BlockState) -> Option<(IdOr<SoundEvent>, f32, f32)> {
++    let (sound, volume, pitch) = cue(state, Action::Hit)?;
++    Some((packet_sound(sound as u16), volume, pitch))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pumpkin_data::{Block, sound::Sound};
++    use pumpkin_protocol::IdOr;
++
++    const WOOD_SOUNDS: [(Sound, &str); 5] = [
++        (Sound::BlockWoodBreak, "ns:block.wood.break"),
++        (Sound::BlockWoodFall, "ns:block.wood.fall"),
++        (Sound::BlockWoodHit, "ns:block.wood.hit"),
++        (Sound::BlockWoodPlace, "ns:block.wood.place"),
++        (Sound::BlockWoodStep, "ns:block.wood.step"),
++    ];
++
++    fn note_state() -> &'static BlockState {
++        Block::NOTE_BLOCK.states.get(3).expect("note block states")
++    }
++
++    #[test]
++    fn nothing_changes_until_configured() {
++        let _lock = TEST_LOCK
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        set(None, &[(note_state().id.as_u16(), Surface::Stone)]);
++        assert_eq!(sound_type(note_state()).name, "minecraft:wood");
++        for (sound, _) in WOOD_SOUNDS {
++            assert_eq!(replacement(sound as u16), None);
++        }
++        assert!(cue(note_state(), Action::Break).is_none());
++        assert!(matches!(
++            packet_sound(Sound::BlockWoodBreak as u16),
++            IdOr::Id(_)
++        ));
++    }
++
++    #[test]
++    fn wooden_sounds_are_sent_as_the_clones() {
++        let _lock = TEST_LOCK
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        set(Some("ns"), &[]);
++        for (sound, name) in WOOD_SOUNDS {
++            assert_eq!(replacement(sound as u16).as_deref(), Some(name));
++        }
++        assert_eq!(replacement(Sound::BlockStoneBreak as u16), None);
++        assert!(matches!(
++            packet_sound(Sound::BlockWoodStep as u16),
++            IdOr::Value(event) if event.sound_name == "ns:block.wood.step"
++        ));
++        set(None, &[]);
++    }
++
++    #[test]
++    fn overridden_states_take_the_sound_of_their_surface() {
++        let _lock = TEST_LOCK
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        for (surface, name) in [
++            (Surface::Stone, "minecraft:stone"),
++            (Surface::Deepslate, "minecraft:deepslate"),
++            (Surface::Metal, "minecraft:metal"),
++        ] {
++            set(Some("ns"), &[(note_state().id.as_u16(), surface)]);
++            assert_eq!(sound_type(note_state()).name, name);
++            assert_eq!(sound_type(Block::OAK_PLANKS.default_state).name, "minecraft:wood");
++        }
++        set(None, &[]);
++    }
++
++    #[test]
++    fn the_first_hit_is_sent_for_blocks_the_miners_client_leaves_silent() {
++        let _lock = TEST_LOCK
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        set(Some("ns"), &[(note_state().id.as_u16(), Surface::Metal)]);
++        assert!(matches!(
++            dig_start(note_state()),
++            Some((IdOr::Id(id), volume, pitch))
++                if id == Sound::BlockMetalHit as u16 && volume == 0.25 && pitch == 0.75
++        ));
++        assert!(matches!(
++            dig_start(Block::OAK_PLANKS.default_state),
++            Some((IdOr::Value(event), ..)) if event.sound_name == "ns:block.wood.hit"
++        ));
++        assert!(dig_start(Block::STONE.default_state).is_none());
++        set(None, &[]);
++        assert!(dig_start(note_state()).is_none());
++    }
++
++    #[test]
++    fn surface_names_are_parsed() {
++        assert_eq!(Surface::from_name("stone"), Some(Surface::Stone));
++        assert_eq!(Surface::from_name("deepslate"), Some(Surface::Deepslate));
++        assert_eq!(Surface::from_name("metal"), Some(Surface::Metal));
++        assert_eq!(Surface::from_name("wood"), None);
++    }
++
++    #[test]
++    fn cues_cover_wooden_and_overridden_blocks_with_vanilla_volume_and_pitch() {
++        let _lock = TEST_LOCK
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        set(Some("ns"), &[(note_state().id.as_u16(), Surface::Metal)]);
++        // Metal: volume 1.0, pitch 1.5.
++        assert_eq!(
++            cue(note_state(), Action::Break),
++            Some((Sound::BlockMetalBreak, 1.0, 1.2))
++        );
++        assert_eq!(
++            cue(note_state(), Action::Place),
++            Some((Sound::BlockMetalPlace, 1.0, 1.2))
++        );
++        assert_eq!(
++            cue(note_state(), Action::Hit),
++            Some((Sound::BlockMetalHit, 0.25, 0.75))
++        );
++        assert_eq!(
++            cue(Block::OAK_PLANKS.default_state, Action::Break),
++            Some((Sound::BlockWoodBreak, 1.0, 0.8))
++        );
++        assert!(cue(Block::STONE.default_state, Action::Break).is_none());
++        assert!(cue(Block::AIR.default_state, Action::Place).is_none());
++        set(None, &[]);
++    }
++}
+diff --git a/crates/pumpkin-core/src/block/mod.rs b/crates/pumpkin-core/src/block/mod.rs
+index e925feba3..1646edad5 100644
+--- a/crates/pumpkin-core/src/block/mod.rs
++++ b/crates/pumpkin-core/src/block/mod.rs
+@@ -12,6 +12,7 @@ use crate::world::loot::LootContextParameters;
+ use std::sync::Arc;
+ 
+ pub mod blocks;
++pub mod custom_sounds;
+ pub mod entities;
+ pub mod fluid;
+ pub mod placement;
+diff --git a/crates/pumpkin-core/src/entity/living.rs b/crates/pumpkin-core/src/entity/living.rs
+index f1d0c41ac..3318ec3f9 100644
+--- a/crates/pumpkin-core/src/entity/living.rs
++++ b/crates/pumpkin-core/src/entity/living.rs
+@@ -3213,7 +3213,7 @@ impl LivingEntity {
+         );
+         let state = self.entity.world.load().get_block_state(&block_pos);
+         if !state.is_air() {
+-            let sound_type = state.get_sound_type();
++            let sound_type = crate::block::custom_sounds::sound_type(state);
+             if let Some(fall_sound) = sound_type.fall_sound {
+                 caller.play_entity_sound(
+                     fall_sound,
+diff --git a/crates/pumpkin-core/src/entity/mod.rs b/crates/pumpkin-core/src/entity/mod.rs
+index a7d097352..acd4a6fab 100644
+--- a/crates/pumpkin-core/src/entity/mod.rs
++++ b/crates/pumpkin-core/src/entity/mod.rs
+@@ -1032,7 +1032,7 @@ pub trait EntityBase: Send + Sync + std::any::Any {
+ 
+     /// The base `Entity.playStepSound`: the step sound of the block walked on.
+     fn play_block_step_sound(&self, state: &BlockState) {
+-        let sound_type = state.get_sound_type();
++        let sound_type = crate::block::custom_sounds::sound_type(state);
+         if let Some(step_sound) = sound_type.step_sound {
+             self.play_entity_sound(step_sound, sound_type.volume * 0.15, sound_type.pitch);
+         }
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index 48f412025..fa2975fd1 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -4420,7 +4420,7 @@ impl Player {
+ 
+     /// Vanilla `playMuffledStepSound`: the block under a carpet or under water, quieter and lower.
+     fn play_muffled_step_sound(&self, state: &BlockState) {
+-        let sound_type = state.get_sound_type();
++        let sound_type = crate::block::custom_sounds::sound_type(state);
+         if let Some(step_sound) = sound_type.step_sound {
+             self.play_entity_sound(step_sound, sound_type.volume * 0.05, sound_type.pitch * 0.8);
+         }
+diff --git a/crates/pumpkin-core/src/net/java/play/player_action.rs b/crates/pumpkin-core/src/net/java/play/player_action.rs
+index 0836e9a94..75b669e0f 100644
+--- a/crates/pumpkin-core/src/net/java/play/player_action.rs
++++ b/crates/pumpkin-core/src/net/java/play/player_action.rs
+@@ -134,6 +134,7 @@ impl JavaClient {
+                             player
+                                 .current_block_destroy_stage
+                                 .store(progress, Ordering::Relaxed);
++                            world.play_dig_start_sound(player, position, state.id);
+                         }
+                     }
+                     self.update_sequence(player_action.sequence.0);
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index dc1ee42e0..325a4791a 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -2652,7 +2652,8 @@ impl World {
+         pitch: f32,
+         seed: i64,
+     ) {
+-        let packet = CSoundEffect::new(IdOr::Id(sound_id), category, position, volume, pitch, seed);
++        let sound = crate::block::custom_sounds::packet_sound(sound_id);
++        let packet = CSoundEffect::new(sound, category, position, volume, pitch, seed);
+ 
+         // Calculate the number of chunks the sound can be heard from based on its volume.
+         let audible_chunks = f64::from(volume.max(1.0)).ceil() as i32;
+@@ -2678,7 +2679,8 @@ impl World {
+         pitch: f32,
+     ) {
+         let seed = rand::rng().random::<i64>();
+-        let packet = CSoundEffect::new(IdOr::Id(sound_id), category, position, volume, pitch, seed);
++        let sound = crate::block::custom_sounds::packet_sound(sound_id);
++        let packet = CSoundEffect::new(sound, category, position, volume, pitch, seed);
+ 
+         let audible_chunks = f64::from(volume.max(1.0)).ceil() as i32;
+         let chunk_pos = BlockPos::floored_v(*position).chunk_position();
+@@ -2712,6 +2714,56 @@ impl World {
+         );
+     }
+ 
++    /// Sends the sound of `action` on `state_id` to everyone near, including who caused it, when
++    /// their own client cannot play it (see [`crate::block::custom_sounds`]).
++    fn play_block_cue(
++        &self,
++        position: BlockPos,
++        state_id: BlockStateId,
++        action: crate::block::custom_sounds::Action,
++    ) {
++        let state = pumpkin_data::BlockState::from_id(state_id);
++        if let Some((sound, volume, pitch)) = crate::block::custom_sounds::cue(state, action) {
++            self.play_sound_fine(
++                sound,
++                SoundCategory::Blocks,
++                &position.to_centered_f64(),
++                volume,
++                pitch,
++            );
++        }
++    }
++
++    /// The first mining hit, for the miner alone: the server's own hits only start on the fourth
++    /// tick of digging, too late for a tap.
++    pub(crate) fn play_dig_start_sound(
++        &self,
++        player: &Player,
++        position: BlockPos,
++        state_id: BlockStateId,
++    ) {
++        let state = pumpkin_data::BlockState::from_id(state_id);
++        if let Some((sound, volume, pitch)) = crate::block::custom_sounds::dig_start(state) {
++            player.try_send_client_packet(&CSoundEffect::new(
++                sound,
++                SoundCategory::Blocks,
++                &position.to_centered_f64(),
++                volume,
++                pitch,
++                rand::rng().random::<i64>(),
++            ));
++        }
++    }
++
++    /// The placing sound of the block now at `position`, for placements a plugin reports.
++    pub fn play_placed_block_sound(&self, position: BlockPos) {
++        self.play_block_cue(
++            position,
++            self.get_block_state_id(&position),
++            crate::block::custom_sounds::Action::Place,
++        );
++    }
++
+     pub fn play_block_sound(&self, sound: Sound, category: SoundCategory, position: BlockPos) {
+         let new_vec = Vector3::new(
+             f64::from(position.0.x) + 0.5,
+@@ -8418,6 +8470,11 @@ impl World {
+             } else {
+                 Self::destroy_particles_event(broken_block)
+             };
++            self.play_block_cue(
++                *position,
++                broken_state_id,
++                crate::block::custom_sounds::Action::Break,
++            );
+             // Java predicts its own break effect; Bedrock needs the server event.
+             self.sync_world_event_from(
+                 cause.map(AsRef::as_ref),
+@@ -8538,6 +8595,11 @@ impl World {
+         }
+         let broken_block = Block::from_state_id(broken_state_id);
+         if trigger_effect && !broken_block.is_air() && broken_state_id != new_state_id {
++            self.play_block_cue(
++                *position,
++                broken_state_id,
++                crate::block::custom_sounds::Action::Break,
++            );
+             let je_packet = CWorldEvent::new(
+                 Self::destroy_particles_event(broken_block) as i32,
+                 *position,
+@@ -9002,6 +9064,18 @@ impl World {
+     /* End ItemScatterer.java */
+ 
+     pub fn sync_world_event(&self, world_event: WorldEvent, position: BlockPos, data: i32) {
++        use crate::block::custom_sounds::Action;
++        match world_event {
++            WorldEvent::ParticlesDestroyBlock => {
++                if let Some(id) = u16::try_from(data).ok().and_then(BlockStateId::new) {
++                    self.play_block_cue(position, id, Action::Break);
++                }
++            }
++            WorldEvent::ParticlesAndSoundDestroyProgress => {
++                self.play_block_cue(position, self.get_block_state_id(&position), Action::Hit);
++            }
++            _ => {}
++        }
+         self.sync_world_event_from(None, world_event, position, data);
+     }
+ 

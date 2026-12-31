@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:00:47 -0300
+Subject: [PATCH 113/142] fix(player): what a death left to the player is still
+ there after the respawn
+
+Every world has its own game rules. Dying followed the rule of the world of the death, but the
+respawn read keep_inventory from the main world's level data: with it on in one world and off in
+the main one, items and levels were still there on the death screen and were wiped on coming back.
+
+- the death notes what it left to the player and the respawn goes by that;
+- the level goes to the client again after a respawn that keeps it;
+- who keeps the levels leaves no experience orbs behind.
+
+A plugin cannot do this: the rule is read inside the respawn and the inventory is wiped after
+PlayerRespawnEvent, the last event a plugin gets.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+ crates/pumpkin-core/src/entity/player.rs      |   9 +
+ crates/pumpkin-core/src/world/mod.rs          |  13 +-
+ .../src/world/tests/keep_inventory_tests.rs   | 194 ++++++++++++++++++
+ crates/pumpkin-core/src/world/tests/mod.rs    |   1 +
+ 4 files changed, 214 insertions(+), 3 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/world/tests/keep_inventory_tests.rs
+
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index e5747eb92..0820cd3d7 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -721,6 +721,9 @@ pub struct Player {
+     pub respawn_point: std::sync::Mutex<Option<RespawnPoint>>,
+     /// The player's last death location (vanilla `ServerPlayer.lastDeathLocation`).
+     pub last_death_location: std::sync::Mutex<Option<(ResourceLocation, BlockPos)>>,
++    /// Whether the last death left the player what they carried, by the rules of the world they
++    /// died in. The respawn takes it; `None` for who joined already dead.
++    pub kept_inventory_on_death: AtomicCell<Option<bool>>,
+     /// The player's sleep status
+     pub sleeping_since: AtomicCell<Option<u8>>,
+     /// Head position of the bed the player is currently sleeping in.
+@@ -1146,6 +1149,7 @@ impl Player {
+             // TODO: Send the CPlayerSpawnPosition packet when the client connects with proper values
+             respawn_point: std::sync::Mutex::new(None),
+             last_death_location: std::sync::Mutex::new(None),
++            kept_inventory_on_death: AtomicCell::new(None),
+             sleeping_since: AtomicCell::new(None),
+             sleeping_bed_pos: AtomicCell::new(None),
+             sleeping_ignored: AtomicBool::new(false),
+@@ -7297,6 +7301,7 @@ impl Player {
+         ));
+ 
+         let keep_inventory = { self.world().level_info.load().game_rules.keep_inventory };
++        self.kept_inventory_on_death.store(Some(keep_inventory));
+ 
+         if !keep_inventory {
+             let (main_inv, equipment) = {
+@@ -10153,6 +10158,10 @@ impl EntityBase for Player {
+     }
+ 
+     fn get_experience_reward(&self, _killer: Option<&dyn EntityBase>) -> u32 {
++        // Who keeps the levels leaves none behind.
++        if self.world().level_info.load().game_rules.keep_inventory {
++            return 0;
++        }
+         // vanilla: min(level * 7, 100)
+         let level = self.experience_level.load(Ordering::Relaxed);
+         level.saturating_mul(7).clamp(0, 100) as u32
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 05cb7ff82..1721f9353 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -6524,7 +6524,7 @@ impl World {
+             .map_or_else(|| self.clone(), |s| s.find_respawn_dimension());
+ 
+         // Copy spawn info from default world level_info to avoid holding lock across await
+-        let (spawn_x, spawn_y, spawn_z, spawn_yaw, spawn_pitch, keep_inventory) = {
++        let (spawn_x, spawn_y, spawn_z, spawn_yaw, spawn_pitch) = {
+             let info = default_world.level_info.load();
+             (
+                 info.spawn_x,
+@@ -6532,7 +6532,6 @@ impl World {
+                 info.spawn_z,
+                 info.spawn_yaw,
+                 info.spawn_pitch,
+-                info.game_rules.keep_inventory,
+             )
+         };
+ 
+@@ -6766,7 +6765,15 @@ impl World {
+ 
+         // Vanilla `restartClientLoadTimerAfterRespawn`: invulnerable and still until loaded
+         player.set_client_loaded(false);
+-        if !keep_inventory {
++        // Every world has its own rules: the one of the death decides, not the one of the respawn.
++        let keep_inventory = player
++            .kept_inventory_on_death
++            .take()
++            .unwrap_or_else(|| self.level_info.load().game_rules.keep_inventory);
++        if keep_inventory {
++            // The client's bar starts from zero: its experience goes out again once it has loaded.
++            player.last_sent_xp.store(-1, Ordering::Relaxed);
++        } else {
+             player.set_experience(0, 0.0, 0);
+             player.inventory.clear();
+         }
+diff --git a/crates/pumpkin-core/src/world/tests/keep_inventory_tests.rs b/crates/pumpkin-core/src/world/tests/keep_inventory_tests.rs
+new file mode 100644
+index 000000000..c858c5b5c
+--- /dev/null
++++ b/crates/pumpkin-core/src/world/tests/keep_inventory_tests.rs
+@@ -0,0 +1,194 @@
++//! Every world has its own game rules. What a player keeps on death goes by the world they died in,
++//! and coming back must not look at another world's rule.
++
++use std::sync::{Arc, atomic::Ordering::Relaxed};
++
++use pumpkin_data::{
++    data_component_impl::EquipmentSlot, dimension::Dimension, entity::EntityType, item::Item,
++    item_stack::ItemStack,
++};
++use pumpkin_inventory::Inventory;
++use pumpkin_util::{
++    GameMode,
++    math::{vector2::Vector2, vector3::Vector3},
++    text::TextComponent,
++};
++
++use crate::{
++    entity::{EntityBase, player::Player},
++    server::Server,
++    world::World,
++};
++
++use super::tnt_bench::test_server;
++
++const LEVEL: i32 = 30;
++// Half of the 112 points level 30 takes to fill: more would turn into levels.
++const POINTS: i32 = 56;
++
++fn set_keep_inventory(world: &World, keep: bool) {
++    let mut info = (**world.level_info.load()).clone();
++    info.game_rules.keep_inventory = keep;
++    world.level_info.store(Arc::new(info));
++}
++
++fn load_empty_chunks(world: &World) {
++    let spawn = Vector2::new(
++        world.level_info.load().spawn_x >> 4,
++        world.level_info.load().spawn_z >> 4,
++    );
++    for center in [Vector2::new(0, 0), spawn] {
++        for x in -1..=1 {
++            for z in -1..=1 {
++                let chunk = center.add_raw(x, z);
++                world.level.loaded_chunks.insert(
++                    chunk,
++                    pumpkin_world::chunk::ChunkData::empty_sync(chunk.x, chunk.y),
++                );
++            }
++        }
++    }
++}
++
++/// A server whose main world and second world disagree about `keep_inventory`.
++async fn two_worlds(
++    folder: &tempfile::TempDir,
++    main_keeps: bool,
++    other_keeps: bool,
++) -> (Arc<Server>, Arc<World>, Arc<World>) {
++    let server = test_server(&folder.path().join("world")).await;
++    let main = server.get_world_from_dimension(&Dimension::OVERWORLD);
++    let other = server.create_world("other".to_string(), Dimension::OVERWORLD);
++    assert!(!Arc::ptr_eq(&main.level_info, &other.level_info));
++    set_keep_inventory(&main, main_keeps);
++    set_keep_inventory(&other, other_keeps);
++    load_empty_chunks(&main);
++    load_empty_chunks(&other);
++    (server, main, other)
++}
++
++/// Somebody with diamonds, a helmet and thirty levels.
++async fn equipped_player(server: &Arc<Server>, world: &Arc<World>) -> Arc<Player> {
++    let simulated = server
++        .spawn_simulated_player(
++            world,
++            "Miner",
++            Vector3::new(8.5, 64.0, 8.5),
++            GameMode::Survival,
++        )
++        .await
++        .expect("the player must join");
++    let player = simulated.player().clone();
++    player
++        .inventory
++        .set_stack(0, ItemStack::new(5, &Item::DIAMOND));
++    player
++        .inventory
++        .entity_equipment
++        .lock()
++        .unwrap()
++        .put(&EquipmentSlot::HEAD, ItemStack::new(1, &Item::IRON_HELMET));
++    player.set_experience(LEVEL, 0.5, POINTS);
++    player
++}
++
++fn die(player: &Player) {
++    player.living_entity.set_health(0.0);
++    player.handle_killed(&TextComponent::text("Miner died"));
++}
++
++fn assert_carries_everything(player: &Player) {
++    let diamonds = player.inventory.get_stack(0);
++    assert_eq!(
++        (diamonds.item.id, diamonds.item_count),
++        (Item::DIAMOND.id, 5)
++    );
++    let helmet = player
++        .inventory
++        .entity_equipment
++        .lock()
++        .unwrap()
++        .get(&EquipmentSlot::HEAD);
++    assert_eq!(helmet.item.id, Item::IRON_HELMET.id);
++    assert_eq!(player.experience_level.load(Relaxed), LEVEL);
++    assert_eq!(player.experience_points.load(Relaxed), POINTS);
++}
++
++fn assert_carries_nothing(player: &Player) {
++    assert!(player.inventory.is_empty());
++    assert_eq!(player.experience_level.load(Relaxed), 0);
++    assert_eq!(player.experience_points.load(Relaxed), 0);
++}
++
++fn dropped_items(world: &World) -> usize {
++    world
++        .entities
++        .load()
++        .iter()
++        .filter(|entity| entity.get_entity().entity_type.id == EntityType::ITEM.id)
++        .count()
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn what_the_world_of_the_death_kept_is_there_after_the_respawn() {
++    let folder = tempfile::tempdir().unwrap();
++    let (server, _main, other) = two_worlds(&folder, false, true).await;
++    let player = equipped_player(&server, &other).await;
++
++    die(&player);
++    assert_carries_everything(&player);
++    assert_eq!(dropped_items(&other), 0);
++
++    player.respawn().await;
++    assert_carries_everything(&player);
++    // The client starts from zero after a respawn: the level has to go out again.
++    assert_eq!(player.last_sent_xp.load(Relaxed), -1);
++    server.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn what_the_world_of_the_death_dropped_does_not_come_back() {
++    let folder = tempfile::tempdir().unwrap();
++    let (server, _main, other) = two_worlds(&folder, true, false).await;
++    let player = equipped_player(&server, &other).await;
++
++    die(&player);
++    assert_eq!(dropped_items(&other), 2);
++
++    player.respawn().await;
++    assert_carries_nothing(&player);
++    assert_eq!(dropped_items(&other), 2);
++    server.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn the_rule_of_the_moment_of_the_death_is_the_one_that_counts() {
++    let folder = tempfile::tempdir().unwrap();
++    let (server, main, other) = two_worlds(&folder, false, true).await;
++    let player = equipped_player(&server, &other).await;
++
++    die(&player);
++    set_keep_inventory(&other, false);
++    player.respawn().await;
++    assert_carries_everything(&player);
++
++    // The next death is judged on its own.
++    set_keep_inventory(&main, true);
++    die(&player);
++    player.respawn().await;
++    assert_carries_nothing(&player);
++    server.shutdown().await;
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn who_keeps_the_levels_leaves_no_experience_behind() {
++    let folder = tempfile::tempdir().unwrap();
++    let (server, main, other) = two_worlds(&folder, false, true).await;
++    let keeper = equipped_player(&server, &other).await;
++    assert_eq!(keeper.get_experience_reward(None), 0);
++
++    set_keep_inventory(&other, false);
++    set_keep_inventory(&main, true);
++    assert_eq!(keeper.get_experience_reward(None), 100);
++    server.shutdown().await;
++}
+diff --git a/crates/pumpkin-core/src/world/tests/mod.rs b/crates/pumpkin-core/src/world/tests/mod.rs
+index 9ebd9ca1f..049624682 100644
+--- a/crates/pumpkin-core/src/world/tests/mod.rs
++++ b/crates/pumpkin-core/src/world/tests/mod.rs
+@@ -1,3 +1,4 @@
++mod keep_inventory_tests;
+ mod late_peaceful_tests;
+ mod tnt_bench;
+ 

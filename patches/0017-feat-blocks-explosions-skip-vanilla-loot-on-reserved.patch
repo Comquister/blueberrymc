@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 17:30:19 -0300
+Subject: [PATCH 017/142] feat(blocks): explosions skip vanilla loot on
+ reserved states
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../pumpkin-core/src/block/reserved_states.rs  | 18 ++++++++++++++++++
+ crates/pumpkin-core/src/world/explosion.rs     |  7 ++++++-
+ 2 files changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/crates/pumpkin-core/src/block/reserved_states.rs b/crates/pumpkin-core/src/block/reserved_states.rs
+index 0931c3547..b1123115e 100644
+--- a/crates/pumpkin-core/src/block/reserved_states.rs
++++ b/crates/pumpkin-core/src/block/reserved_states.rs
+@@ -51,6 +51,14 @@ pub fn is_reserved(state_id: u16) -> bool {
+         .is_some_and(|word| word & (1 << (state_id % 64)) != 0)
+ }
+ 
++/// Whether an explosion should roll the vanilla loot of `state_id`. Reserved states carry a
++/// custom block whose drops (item, machine contents) are the plugin's job; the vanilla
++/// `note_block` loot would hand out a plain note block on top of them.
++#[must_use]
++pub fn explosion_drops_vanilla_loot(state_id: u16) -> bool {
++    !is_reserved(state_id)
++}
++
+ /// `Harp` if `instrument` is sacrificed, otherwise `instrument` itself.
+ #[must_use]
+ pub fn playable(instrument: NoteblockInstrument) -> NoteblockInstrument {
+@@ -109,4 +117,14 @@ mod tests {
+         );
+         set(&[], &[]);
+     }
++
++    #[test]
++    fn reserved_states_skip_vanilla_explosion_loot() {
++        let _guard = lock();
++        set(&[700], &[]);
++        assert!(!explosion_drops_vanilla_loot(700));
++        assert!(explosion_drops_vanilla_loot(701));
++        set(&[], &[]);
++        assert!(explosion_drops_vanilla_loot(700));
++    }
+ }
+diff --git a/crates/pumpkin-core/src/world/explosion.rs b/crates/pumpkin-core/src/world/explosion.rs
+index 76333047c..49b860aa6 100644
+--- a/crates/pumpkin-core/src/world/explosion.rs
++++ b/crates/pumpkin-core/src/world/explosion.rs
+@@ -1065,8 +1065,13 @@ impl<'a> Explosion<'a> {
+                     let pumpkin_block = world.block_registry.get_pumpkin_block(block.id);
+ 
+                     // TODO vanilla `onExplosionHit`: blocks drop XP (`spawnAfterBreak`) when the indirect source is a player.
++                    // Custom blocks on reserved note_block states drop through the plugin
++                    // (it sees the blast in BlockExplodeEvent), never the note_block loot.
+                     let drop_items =
+-                        pumpkin_block.is_none_or(|s| s.should_drop_items_on_explosion());
++                        pumpkin_block.is_none_or(|s| s.should_drop_items_on_explosion())
++                            && crate::block::reserved_states::explosion_drops_vanilla_loot(
++                                state.id.as_u16(),
++                            );
+                     if drop_items
+                         && !BeehiveBlock::evacuate_for_drop(world, pos, state.id, self.source, None)
+                     {

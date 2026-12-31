@@ -1,0 +1,619 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:39:25 +0000
+Subject: [PATCH 127/142] feat(hooks): a plugin can say how each player sees an
+ item
+
+The server asks when it encodes an item into a packet for a player, and when the
+client sends one back (creative inventory). Without a view installed items are
+written as they are.
+---
+ crates/pumpkin-core/src/entity/mod.rs         |  70 ++++++++--
+ crates/pumpkin-core/src/net/java/mod.rs       |  15 ++-
+ .../src/net/java/play/set_creative_slot.rs    |  10 +-
+ .../src/world/entities/entity_tracker.rs      |  24 +++-
+ crates/pumpkin-core/src/world/mod.rs          |  39 ++++--
+ .../src/codec/item_stack_seralizer.rs         |  31 +++--
+ .../pumpkin-protocol/src/codec/item_view.rs   | 125 ++++++++++++++++++
+ crates/pumpkin-protocol/src/codec/mod.rs      |   1 +
+ crates/pumpkin-util/src/text/marked.rs        |  33 +++++
+ crates/pumpkin-util/src/text/mod.rs           |  45 +++++++
+ 10 files changed, 351 insertions(+), 42 deletions(-)
+ create mode 100644 crates/pumpkin-protocol/src/codec/item_view.rs
+ create mode 100644 crates/pumpkin-util/src/text/marked.rs
+
+diff --git a/crates/pumpkin-core/src/entity/mod.rs b/crates/pumpkin-core/src/entity/mod.rs
+index 6ef9a7134..19331eeb4 100644
+--- a/crates/pumpkin-core/src/entity/mod.rs
++++ b/crates/pumpkin-core/src/entity/mod.rs
+@@ -5319,6 +5319,60 @@ impl Entity {
+         }
+     }
+ 
++    /// Sends what `pack` makes to this entity's viewers. When an item in it looks different to
++    /// different players ([`pumpkin_protocol::codec::item_view`]), it is packed again for each.
++    fn send_synced_values(&self, world: &World, pack: impl Fn() -> Option<Box<[u8]>>) {
++        use pumpkin_protocol::codec::item_view;
++        let (buf, differs) = item_view::with_viewer(uuid::Uuid::nil(), &pack);
++        let Some(buf) = buf else {
++            return;
++        };
++        if !differs {
++            let packet = CSetEntityMetadata::new(self.entity_id.into(), buf);
++            self.send_java_metadata_packet(world, &packet);
++            return;
++        }
++        for player in self.metadata_viewers(world) {
++            let (buf, _) = item_view::with_viewer(player.gameprofile.id, &pack);
++            if let Some(buf) = buf {
++                player.try_send_client_packet(&CSetEntityMetadata::new(self.entity_id.into(), buf));
++            }
++        }
++    }
++
++    /// The players [`Self::send_java_metadata_packet`] sends to.
++    fn metadata_viewers(&self, world: &World) -> Vec<Arc<player::Player>> {
++        let own = |players: &mut Vec<Arc<player::Player>>| {
++            if self.entity_type == &EntityType::PLAYER
++                && !players.iter().any(|p| p.entity_id() == self.entity_id)
++                && let Some(player) = world.get_player_by_id(self.entity_id)
++            {
++                players.push(player);
++            }
++        };
++        if let Some(tracked) = world.entity_tracker.get_tracked_entity(self.entity_id) {
++            let mut players = tracked.viewers();
++            own(&mut players);
++            players
++        } else {
++            let chunk_pos = self.chunk_pos.load();
++            let mut players: Vec<_> = world
++                .players
++                .load()
++                .iter()
++                .filter(|player| {
++                    player
++                        .watched_section
++                        .load()
++                        .is_within_distance(chunk_pos.x, chunk_pos.y)
++                })
++                .cloned()
++                .collect();
++            own(&mut players);
++            players
++        }
++    }
++
+     /// Sends the synced values that changed since the last call to this entity's
+     /// viewers, and does nothing when none did.
+     pub fn send_dirty_entity_data(&self) {
+@@ -5340,10 +5394,7 @@ impl Entity {
+         }
+ 
+         let version = CURRENT_MC_VERSION;
+-        if let Some(buf) = self.synched_data.pack_dirty_for_version(&version) {
+-            let packet = CSetEntityMetadata::new(self.entity_id.into(), buf);
+-            self.send_java_metadata_packet(&world, &packet);
+-        }
++        self.send_synced_values(&world, || self.synched_data.pack_dirty_for_version(&version));
+         self.synched_data.clear_dirty();
+     }
+ 
+@@ -5357,13 +5408,10 @@ impl Entity {
+     pub fn refresh_synced_data(&self) {
+         let world = self.world.load();
+         let version = CURRENT_MC_VERSION;
+-        if let Some(buf) = self
+-            .synched_data
+-            .get_non_default_values_for_version(&version)
+-        {
+-            let packet = CSetEntityMetadata::new(self.entity_id.into(), buf);
+-            self.send_java_metadata_packet(&world, &packet);
+-        }
++        self.send_synced_values(&world, || {
++            self.synched_data
++                .get_non_default_values_for_version(&version)
++        });
+         self.synched_data.clear_dirty();
+     }
+ 
+diff --git a/crates/pumpkin-core/src/net/java/mod.rs b/crates/pumpkin-core/src/net/java/mod.rs
+index 2ca1b16c9..c7f33e4a9 100644
+--- a/crates/pumpkin-core/src/net/java/mod.rs
++++ b/crates/pumpkin-core/src/net/java/mod.rs
+@@ -1272,7 +1272,14 @@ impl JavaClient {
+ 
+     /// [`Self::encode_packet`] as a method.
+     pub fn serialize_packet<P: ClientPacket>(&self, packet: &P) -> Result<Bytes, WritingError> {
+-        Self::encode_packet(packet)
++        if pumpkin_protocol::codec::item_view::installed().is_none() {
++            return Self::encode_packet(packet);
++        }
++        // The items in the packet are written as this player sees them.
++        pumpkin_protocol::codec::item_view::with_viewer(self.gameprofile.id, || {
++            Self::encode_packet(packet)
++        })
++        .0
+     }
+ 
+     /// `false` when serialization or enqueueing fails (closed, buffer full). A
+@@ -1640,7 +1647,11 @@ impl JavaClient {
+                 self.handle_play_ping_request(&SPlayPingRequest::read(&mut payload, &version)?);
+             }
+             id if id == SClickSlot::to_id(version) => {
+-                player.on_slot_click(SClickSlot::read(&mut payload, &version)?, server);
++                let click = SClickSlot::read(&mut payload, &version)?;
++                // The client's hashes are of the items as it sees them.
++                pumpkin_protocol::codec::item_view::with_viewer(self.gameprofile.id, || {
++                    player.on_slot_click(click, server);
++                });
+             }
+             id if id == SContainerButtonClick::to_id(version) => {
+                 player.on_container_button_click(&SContainerButtonClick::read(
+diff --git a/crates/pumpkin-core/src/net/java/play/set_creative_slot.rs b/crates/pumpkin-core/src/net/java/play/set_creative_slot.rs
+index 9ef3d57ea..9a9872580 100644
+--- a/crates/pumpkin-core/src/net/java/play/set_creative_slot.rs
++++ b/crates/pumpkin-core/src/net/java/play/set_creative_slot.rs
+@@ -16,9 +16,13 @@ impl JavaClient {
+         }
+         let is_negative = packet.slot < 0;
+         let valid_slot = packet.slot >= 1 && packet.slot as usize <= 45;
+-        let item_stack = packet
+-            .clicked_item
+-            .to_stack_for_version(&pumpkin_data::packet::CURRENT_MC_VERSION);
++        // What the creative inventory sends back is the item as this player sees it.
++        let item_stack = pumpkin_protocol::codec::item_view::unviewed(
++            player.gameprofile.id,
++            packet
++                .clicked_item
++                .to_stack_for_version(&pumpkin_data::packet::CURRENT_MC_VERSION),
++        );
+         let mut creative_event =
+             crate::plugin::api::events::inventory::inventory_creative::InventoryCreativeEvent::new(
+                 player.clone(),
+diff --git a/crates/pumpkin-core/src/world/entities/entity_tracker.rs b/crates/pumpkin-core/src/world/entities/entity_tracker.rs
+index 3b5a09465..72520b488 100644
+--- a/crates/pumpkin-core/src/world/entities/entity_tracker.rs
++++ b/crates/pumpkin-core/src/world/entities/entity_tracker.rs
+@@ -1151,11 +1151,14 @@ impl TrackedEntity {
+         }
+ 
+         if let Some(client) = player.client.java()
+-            && let Some(non_default) = self
+-                .entity
+-                .get_entity()
+-                .synched_data
+-                .get_non_default_values_for_version(&CURRENT_MC_VERSION)
++            && let Some(non_default) =
++                pumpkin_protocol::codec::item_view::with_viewer(player.gameprofile.id, || {
++                    self.entity
++                        .get_entity()
++                        .synched_data
++                        .get_non_default_values_for_version(&CURRENT_MC_VERSION)
++                })
++                .0
+         {
+             let packet = CSetEntityMetadata::new(self.entity_id.into(), non_default);
+             if let Ok(packet_data) = client.serialize_packet(&packet) {
+@@ -1880,6 +1883,17 @@ impl TrackedEntity {
+         .then_some(seen_by)
+     }
+ 
++    /// The players who see the entity.
++    #[must_use]
++    pub fn viewers(&self) -> Vec<Arc<Player>> {
++        self.seen_by
++            .read()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .values()
++            .map(|viewer| viewer.player.clone())
++            .collect()
++    }
++
+     pub fn send_to_tracking_players<P: ClientPacket + Sync>(&self, packet: &P, _world: &World) {
+         if self.viewer_count.load(Ordering::Acquire) == 0 {
+             return;
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index fd438ae96..7038b3ea7 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -84,7 +84,7 @@ use crate::{
+ };
+ use arc_swap::ArcSwap;
+ use border::Worldborder;
+-use bytes::BufMut;
++use bytes::{BufMut, Bytes};
+ use chunks::active_chunks::{ActiveChunkTracker, ActivePlayerArea};
+ pub use explosion::{
+     BlockInteraction, DefaultExplosionDamageCalculator, Explosion, ExplosionDamageCalculator,
+@@ -2285,12 +2285,35 @@ impl World {
+         packet: &P,
+         recipients: impl Iterator<Item = &'a JavaClient>,
+     ) {
+-        let mut packet_data = None;
++        use pumpkin_protocol::codec::item_view;
++        let view = item_view::installed();
++        // Bytes good for everyone (no item in the packet is seen differently), and the bytes
++        // for each group of players that see the items the same way.
++        let mut common: Option<Bytes> = None;
++        let mut grouped: Vec<(u32, Bytes)> = Vec::new();
+         for recipient in recipients {
+-            let data = match &packet_data {
+-                Some(data) => data,
+-                None => match JavaClient::encode_packet(packet) {
+-                    Ok(data) => packet_data.insert(data),
++            let group = view.map(|view| view.group(recipient.gameprofile.id));
++            let cached = common.as_ref().or_else(|| {
++                let group = group?;
++                grouped.iter().find(|(g, _)| *g == group).map(|(_, data)| data)
++            });
++            let data = if let Some(data) = cached {
++                data.clone()
++            } else {
++                let (encoded, changed) = match group {
++                    Some(_) => item_view::with_viewer(recipient.gameprofile.id, || {
++                        JavaClient::encode_packet(packet)
++                    }),
++                    None => (JavaClient::encode_packet(packet), false),
++                };
++                match encoded {
++                    Ok(data) => {
++                        match group {
++                            Some(group) if changed => grouped.push((group, data.clone())),
++                            _ => common = Some(data.clone()),
++                        }
++                        data
++                    }
+                     Err(pumpkin_protocol::ser::WritingError::UnsupportedVersion(_)) => return,
+                     Err(err) => {
+                         error!(
+@@ -2300,9 +2323,9 @@ impl World {
+                         );
+                         return;
+                     }
+-                },
++                }
+             };
+-            recipient.try_enqueue_packet(data.clone());
++            recipient.try_enqueue_packet(data);
+         }
+     }
+ 
+diff --git a/crates/pumpkin-protocol/src/codec/item_stack_seralizer.rs b/crates/pumpkin-protocol/src/codec/item_stack_seralizer.rs
+index 047186e85..157e1dbf8 100644
+--- a/crates/pumpkin-protocol/src/codec/item_stack_seralizer.rs
++++ b/crates/pumpkin-protocol/src/codec/item_stack_seralizer.rs
+@@ -580,7 +580,10 @@ impl ItemStackSerializer<'_> {
+         write: &mut impl NetworkWriteExt,
+         version: &JavaMinecraftVersion,
+     ) -> Result<(), WritingError> {
+-        serialize_item_stack_with_id(self.0.as_ref(), self.0.item.id, *version, write)
++        {
++            let stack = crate::codec::item_view::viewed(self.0.as_ref());
++            serialize_item_stack_with_id(stack.as_ref(), stack.item.id, *version, write)
++        }
+     }
+ 
+     pub fn write_length_prefixed_with_version(
+@@ -588,12 +591,8 @@ impl ItemStackSerializer<'_> {
+         write: &mut impl NetworkWriteExt,
+         version: &JavaMinecraftVersion,
+     ) -> Result<(), WritingError> {
+-        serialize_length_prefixed_item_stack_with_id(
+-            self.0.as_ref(),
+-            self.0.item.id,
+-            *version,
+-            write,
+-        )
++        let stack = crate::codec::item_view::viewed(self.0.as_ref());
++        serialize_length_prefixed_item_stack_with_id(stack.as_ref(), stack.item.id, *version, write)
+     }
+ 
+     pub fn write_item_cost_with_version(
+@@ -601,7 +600,10 @@ impl ItemStackSerializer<'_> {
+         write: &mut impl NetworkWriteExt,
+         version: &JavaMinecraftVersion,
+     ) -> Result<(), WritingError> {
+-        serialize_item_cost_with_id(self.0.as_ref(), self.0.item.id, *version, write)
++        {
++            let stack = crate::codec::item_view::viewed(self.0.as_ref());
++            serialize_item_cost_with_id(stack.as_ref(), stack.item.id, *version, write)
++        }
+     }
+ 
+     pub fn write_untrusted_with_version(
+@@ -653,20 +655,21 @@ impl ItemStackSerializer<'_> {
+                 "Can't write empty item stack template".into(),
+             ));
+         }
+-        let (to_add, to_remove) = item_component_counts(self.0.as_ref())?;
+-        write.put_var_int(&VarInt::from(self.0.item.id))?;
+-        write.put_var_int(&VarInt::from(self.0.item_count))?;
++        let stack = crate::codec::item_view::viewed(self.0.as_ref());
++        let (to_add, to_remove) = item_component_counts(stack.as_ref())?;
++        write.put_var_int(&VarInt::from(stack.item.id))?;
++        write.put_var_int(&VarInt::from(stack.item_count))?;
+         write.put_var_int(&to_add)?;
+         write.put_var_int(&to_remove)?;
+ 
+-        for (id, data) in &self.0.patch {
++        for (id, data) in &stack.patch {
+             if let Some(data) = data {
+                 write.put_var_int(&VarInt(i32::from(id.to_id())))?;
+                 serialize(*id, data.as_ref(), write)?;
+             }
+         }
+ 
+-        for (id, data) in &self.0.patch {
++        for (id, data) in &stack.patch {
+             if data.is_none() {
+                 write.put_var_int(&VarInt(i32::from(id.to_id())))?;
+             }
+@@ -805,6 +808,8 @@ impl OptionalItemStackHash {
+ 
+     #[must_use]
+     pub fn hash_equals(&self, other: &ItemStack) -> bool {
++        let other = crate::codec::item_view::viewed(other);
++        let other = other.as_ref();
+         if let Some(hash) = &self.0 {
+             if hash.item_id != other.item.id.into() || hash.count != other.item_count.into() {
+                 return false;
+diff --git a/crates/pumpkin-protocol/src/codec/item_view.rs b/crates/pumpkin-protocol/src/codec/item_view.rs
+new file mode 100644
+index 000000000..543fc67de
+--- /dev/null
++++ b/crates/pumpkin-protocol/src/codec/item_view.rs
+@@ -0,0 +1,125 @@
++//! What a player sees of an item can differ from what the server keeps: a plugin may translate
++//! its name and description for the language of who reads them. The server only asks; the rules
++//! live in the plugin. With no view installed every item is written as it is, at the cost of
++//! one atomic load per item.
++//!
++//! The viewer is the player whose packet is being encoded: the caller opens a scope with
++//! [`with_viewer`] around the encoding and every item written inside it goes through the view.
++//! Outside a scope (bytes made once for several players) the viewer is the nil UUID, nobody in
++//! particular, so a client is never sent what only the server should keep.
++
++use std::borrow::Cow;
++use std::cell::Cell;
++use std::sync::{Arc, OnceLock};
++
++use pumpkin_data::item_stack::ItemStack;
++use pumpkin_util::text::{TextComponentBase, marked};
++use uuid::Uuid;
++
++/// The rule for how a player sees items.
++pub trait ItemView: Send + Sync {
++    /// The group of `viewer`: two players of the same group see every item the same way, so a
++    /// packet encoded for one is valid for the other.
++    fn group(&self, viewer: Uuid) -> u32;
++
++    /// `stack` as `viewer` sees it, or `None` when it looks the same to everyone.
++    fn view(&self, viewer: Uuid, stack: &ItemStack) -> Option<ItemStack>;
++
++    /// `stack`, which `viewer`'s client sent back (the creative inventory, a book), as the
++    /// server keeps it, or `None` when it needs no change.
++    fn unview(&self, viewer: Uuid, stack: &ItemStack) -> Option<ItemStack>;
++
++    /// The same marked text outside an item (a chat message that names one), as `viewer`
++    /// reads it, or `None` when `translate` is not marked.
++    fn text(
++        &self,
++        viewer: Uuid,
++        translate: &str,
++        with: &[TextComponentBase],
++    ) -> Option<TextComponentBase>;
++}
++
++static VIEW: OnceLock<Arc<dyn ItemView>> = OnceLock::new();
++
++/// Installs the view. Only the first call has effect.
++pub fn install(view: Arc<dyn ItemView>) {
++    let _ = VIEW.set(view);
++    marked::install(text_for_viewer);
++}
++
++/// A packet is only resolved inside a viewer scope, so that nothing serialized elsewhere (a save
++/// file) keeps a language; plain text read by the server uses the nil viewer.
++fn text_for_viewer(
++    translate: &str,
++    with: &[TextComponentBase],
++    for_client: bool,
++) -> Option<TextComponentBase> {
++    let viewer = current_viewer();
++    if for_client && viewer.is_none() {
++        return None;
++    }
++    let seen = VIEW.get()?.text(viewer.unwrap_or_default(), translate, with)?;
++    if for_client {
++        CHANGED.with(|c| c.set(true));
++    }
++    Some(seen)
++}
++
++/// The installed view, if any.
++#[must_use]
++pub fn installed() -> Option<&'static Arc<dyn ItemView>> {
++    VIEW.get()
++}
++
++thread_local! {
++    static VIEWER: Cell<Option<Uuid>> = const { Cell::new(None) };
++    static CHANGED: Cell<bool> = const { Cell::new(false) };
++}
++
++/// Runs `f` with `viewer` as the player the items are written for. Returns its result and
++/// whether any item was written differently from how the server keeps it (when not, the bytes
++/// are good for everyone).
++pub fn with_viewer<R>(viewer: Uuid, f: impl FnOnce() -> R) -> (R, bool) {
++    let before = VIEWER.with(|v| v.replace(Some(viewer)));
++    let changed_before = CHANGED.with(|c| c.replace(false));
++    let result = f();
++    let changed = CHANGED.with(|c| c.replace(changed_before));
++    VIEWER.with(|v| v.set(before));
++    (result, changed)
++}
++
++/// The player the items being written are for, if a scope is open.
++#[must_use]
++pub fn current_viewer() -> Option<Uuid> {
++    VIEWER.with(Cell::get)
++}
++
++/// `stack` as the viewer of the open scope sees it.
++#[must_use]
++pub fn viewed(stack: &ItemStack) -> Cow<'_, ItemStack> {
++    if stack.patch.is_empty() {
++        return Cow::Borrowed(stack);
++    }
++    let Some(view) = VIEW.get() else {
++        return Cow::Borrowed(stack);
++    };
++    let viewer = current_viewer().unwrap_or_default();
++    match view.view(viewer, stack) {
++        Some(seen) => {
++            CHANGED.with(|c| c.set(true));
++            Cow::Owned(seen)
++        }
++        None => Cow::Borrowed(stack),
++    }
++}
++
++/// `stack` that the client of `viewer` sent, as the server keeps it.
++#[must_use]
++pub fn unviewed(viewer: Uuid, stack: ItemStack) -> ItemStack {
++    if stack.patch.is_empty() {
++        return stack;
++    }
++    VIEW.get()
++        .and_then(|view| view.unview(viewer, &stack))
++        .unwrap_or(stack)
++}
+diff --git a/crates/pumpkin-protocol/src/codec/mod.rs b/crates/pumpkin-protocol/src/codec/mod.rs
+index 712272c80..6df33755c 100644
+--- a/crates/pumpkin-protocol/src/codec/mod.rs
++++ b/crates/pumpkin-protocol/src/codec/mod.rs
+@@ -2,6 +2,7 @@ pub mod bit_set;
+ pub mod bitset;
+ pub mod data_component;
+ pub mod item_stack_seralizer;
++pub mod item_view;
+ pub mod little_endian;
+ pub mod lp_vector_3d;
+ pub mod optional_int;
+diff --git a/crates/pumpkin-util/src/text/marked.rs b/crates/pumpkin-util/src/text/marked.rs
+new file mode 100644
+index 000000000..2ee9a52b5
+--- /dev/null
++++ b/crates/pumpkin-util/src/text/marked.rs
+@@ -0,0 +1,33 @@
++//! Text a plugin keeps without a language (a translation key of its own), put into words only
++//! when it is shown: in a chat message as well as on the console. The server only asks; which
++//! keys are marked and what they say live in the plugin.
++
++use std::sync::OnceLock;
++
++use super::TextComponentBase;
++
++/// What `translate` with `with` says, or `None` when it is not marked text. `for_client` is true
++/// when the component is being encoded to be sent, false when the server reads it as plain text.
++pub type Resolver =
++    fn(translate: &str, with: &[TextComponentBase], for_client: bool) -> Option<TextComponentBase>;
++
++static RESOLVER: OnceLock<Resolver> = OnceLock::new();
++
++/// Installs the resolver. Only the first call has effect.
++pub fn install(resolver: Resolver) {
++    let _ = RESOLVER.set(resolver);
++}
++
++pub(super) fn installed() -> bool {
++    RESOLVER.get().is_some()
++}
++
++pub(super) fn resolve(
++    translate: &str,
++    with: &[TextComponentBase],
++    for_client: bool,
++) -> Option<TextComponentBase> {
++    RESOLVER
++        .get()
++        .and_then(|resolver| resolver(translate, with, for_client))
++}
+diff --git a/crates/pumpkin-util/src/text/mod.rs b/crates/pumpkin-util/src/text/mod.rs
+index 8047222a9..479674e0e 100644
+--- a/crates/pumpkin-util/src/text/mod.rs
++++ b/crates/pumpkin-util/src/text/mod.rs
+@@ -20,6 +20,7 @@ pub mod click;
+ pub mod color;
+ pub mod hover;
+ pub mod legacy;
++pub mod marked;
+ mod nbt_de;
+ mod short_form;
+ pub mod style;
+@@ -994,6 +995,12 @@ impl TextComponentBase {
+             style
+         }
+ 
++        if marked::installed()
++            && let Some(seen) = self.resolved_mark(false)
++        {
++            return seen.to_pretty_console_inner(current_styles);
++        }
++
+         let mut text = match *self.content {
+             TextContent::Text { text } => text.into_owned(),
+             TextContent::Translate {
+@@ -1195,6 +1202,12 @@ impl TextComponentBase {
+     /// The plain text content of the component.
+     #[must_use]
+     pub fn get_text(self, locale: Locale) -> String {
++        if marked::installed()
++            && let Some(seen) = self.resolved_mark(false)
++        {
++            return seen.get_text(locale);
++        }
++
+         let mut text = match *self.content {
+             TextContent::Text { text } => text.into_owned(),
+             TextContent::Translate {
+@@ -1277,6 +1290,38 @@ impl TextComponentBase {
+     /// A new component with all translations resolved.
+     #[must_use]
+     pub fn to_translated(self) -> Self {
++        if marked::installed() {
++            if let Some(seen) = self.resolved_mark(true) {
++                return seen.to_translated();
++            }
++            if !self.extra.is_empty() {
++                let mut component = self;
++                component.extra = component.extra.into_iter().map(Self::to_translated).collect();
++                return component.to_translated_content();
++            }
++        }
++        self.to_translated_content()
++    }
++
++    /// The component a plugin's marked text stands for, keeping this component's style and
++    /// children around it. See [`marked`].
++    fn resolved_mark(&self, for_client: bool) -> Option<Self> {
++        let TextContent::Translate { translate, with, .. } = &*self.content else {
++            return None;
++        };
++        let seen = marked::resolve(translate, with, for_client)?;
++        let mut extra = vec![seen];
++        extra.extend(self.extra.iter().cloned());
++        Some(Self {
++            content: Box::new(TextContent::Text {
++                text: Cow::Borrowed(""),
++            }),
++            style: self.style.clone(),
++            extra,
++        })
++    }
++
++    fn to_translated_content(self) -> Self {
+         // NOTE: Divide the translation into slices and inserts the substitutions.
+         let component = match *self.content {
+             TextContent::Translate {

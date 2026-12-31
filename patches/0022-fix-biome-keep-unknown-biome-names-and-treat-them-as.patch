@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 13:44:26 -0300
+Subject: [PATCH 022/142] fix(biome): keep unknown biome names and treat them
+ as plains
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/pumpkin-data/src/biome_extra.rs        | 37 +++++++-
+ crates/pumpkin-wasm-host/src/world.rs         |  3 +-
+ crates/pumpkin-world/src/biome/custom.rs      | 86 ++++++++++++++++++-
+ crates/pumpkin-world/src/chunk/format/mod.rs  |  8 +-
+ crates/pumpkin-world/src/chunk/palette.rs     | 12 +++
+ .../src/chunk_system/schedule.rs              |  4 +-
+ crates/pumpkin-world/src/level.rs             | 18 ++--
+ 7 files changed, 151 insertions(+), 17 deletions(-)
+
+diff --git a/crates/pumpkin-data/src/biome_extra.rs b/crates/pumpkin-data/src/biome_extra.rs
+index d21f22a91..c6d17919a 100644
+--- a/crates/pumpkin-data/src/biome_extra.rs
++++ b/crates/pumpkin-data/src/biome_extra.rs
+@@ -71,6 +71,10 @@ impl fmt::Display for ExtraBiomeError {
+ 
+ impl std::error::Error for ExtraBiomeError {}
+ 
++/// Ids from here up are reserved for in-memory stand-ins of unknown biome
++/// names read from disk, so `assign_ids` never hands them out.
++pub const FIRST_RESERVED_ID: u8 = 192;
++
+ struct Entry {
+     def: ExtraBiome,
+     id: Option<u8>,
+@@ -164,7 +168,10 @@ pub fn assign_ids(raw_id: impl Fn(&str) -> Option<u32>) -> Result<(), ExtraBiome
+     for entry in entries.iter() {
+         let name = &entry.def.name;
+         let raw = raw_id(name).ok_or_else(|| ExtraBiomeError::MissingFromRegistry(name.clone()))?;
+-        let id = u8::try_from(raw).map_err(|_| ExtraBiomeError::IdOverflow(name.clone()))?;
++        let id = u8::try_from(raw)
++            .ok()
++            .filter(|&id| id < FIRST_RESERVED_ID)
++            .ok_or_else(|| ExtraBiomeError::IdOverflow(name.clone()))?;
+         if let Some(old) = entry.id
+             && old != id
+         {
+@@ -204,6 +211,13 @@ pub fn by_name(name: &str) -> Option<&'static Biome> {
+     Biome::from_name(vanilla).or_else(|| extras().into_iter().find(|b| b.registry_id == name))
+ }
+ 
++/// Like [`by_id`], but an id with no biome (the in-memory stand-in for an
++/// unknown name on disk) behaves as plains.
++#[must_use]
++pub fn by_id_or_plains(id: u8) -> &'static Biome {
++    by_id(id).unwrap_or(&Biome::PLAINS)
++}
++
+ /// Name used when persisting a biome: `minecraft:<id>` for vanilla biomes,
+ /// the full name for extras.
+ #[must_use]
+@@ -286,6 +300,27 @@ mod tests {
+         assert!(matches!(err, ExtraBiomeError::MissingFromRegistry(_)));
+     }
+ 
++    #[test]
++    fn unknown_ids_behave_as_plains() {
++        let _g = serial();
++        reset_for_tests();
++        assert_eq!(by_id_or_plains(255).id, Biome::PLAINS.id);
++        assert_eq!(by_id_or_plains(FIRST_RESERVED_ID).id, Biome::PLAINS.id);
++        assert_eq!(by_id_or_plains(Biome::FOREST.id).id, Biome::FOREST.id);
++    }
++
++    #[test]
++    fn ids_in_the_reserved_range_are_refused() {
++        let _g = serial();
++        reset_for_tests();
++        register(sample("blueberry:beta_forest", &Biome::FOREST)).unwrap();
++        assert!(matches!(
++            assign_ids(|_| Some(u32::from(FIRST_RESERVED_ID))),
++            Err(ExtraBiomeError::IdOverflow(_))
++        ));
++        assign_ids(|_| Some(u32::from(FIRST_RESERVED_ID) - 1)).unwrap();
++    }
++
+     #[test]
+     fn changing_an_assigned_id_is_refused_and_old_id_kept() {
+         let _g = serial();
+diff --git a/crates/pumpkin-wasm-host/src/world.rs b/crates/pumpkin-wasm-host/src/world.rs
+index 4d81154bc..e0b67dfe3 100644
+--- a/crates/pumpkin-wasm-host/src/world.rs
++++ b/crates/pumpkin-wasm-host/src/world.rs
+@@ -2606,8 +2606,7 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
+             .section
+             .get_rough_biome_absolute_y(pos.x as usize, pos.y, pos.z as usize)
+             .unwrap_or(0);
+-        let biome = pumpkin_data::biome_extra::by_id(id)
+-            .unwrap_or(&pumpkin_data::biome::Biome::THE_VOID);
++        let biome = pumpkin_data::biome_extra::by_id_or_plains(id);
+ 
+         Self::get_wit_biome(biome)
+     }
+diff --git a/crates/pumpkin-world/src/biome/custom.rs b/crates/pumpkin-world/src/biome/custom.rs
+index 312c78c6d..57221affe 100644
+--- a/crates/pumpkin-world/src/biome/custom.rs
++++ b/crates/pumpkin-world/src/biome/custom.rs
+@@ -5,7 +5,10 @@
+ //! order they were registered in.
+ 
+ use std::collections::HashMap;
+-use std::sync::{LazyLock, RwLock};
++use std::sync::{
++    LazyLock, Mutex, RwLock,
++    atomic::{AtomicBool, Ordering},
++};
+ 
+ #[derive(Default)]
+ struct CustomBiomes {
+@@ -80,3 +83,84 @@ pub fn id(name: &str) -> Option<u8> {
+         .get(name)
+         .copied()
+ }
++
++/// Whether chunks load with stand-in ids for biome names nobody registered.
++static KEEP_UNKNOWN: AtomicBool = AtomicBool::new(false);
++
++/// Unregistered names found on disk, in order of first sight. Entry `i` lives in memory as id
++/// `255 - i`, so the next save writes the original name back.
++static UNKNOWN_NAMES: Mutex<Vec<Box<str>>> = Mutex::new(Vec::new());
++
++/// Stand-ins stay above the ids `biome_extra` hands out. A name that does not fit leaves its
++/// chunks waiting, because saving them as plains would erase it.
++const MAX_UNKNOWN_NAMES: usize = 256 - pumpkin_data::biome_extra::FIRST_RESERVED_ID as usize;
++
++/// Loads chunks holding a biome nobody registered as plains, keeping its name for the next save,
++/// instead of holding them back until it appears. For servers that register every biome before
++/// opening a level: there, a missing name belongs to a biome that was removed.
++pub fn keep_unknown_names() {
++    KEEP_UNKNOWN.store(true, Ordering::Release);
++}
++
++/// The raw ID for a name read from disk, standing in for unknown ones when that is enabled.
++pub(crate) fn id_from_disk(name: &str) -> Option<u8> {
++    id(name).or_else(|| {
++        KEEP_UNKNOWN
++            .load(Ordering::Acquire)
++            .then(|| stand_in_id(name))
++            .flatten()
++    })
++}
++
++fn stand_in_id(wanted: &str) -> Option<u8> {
++    let mut names = UNKNOWN_NAMES
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner);
++    let index = if let Some(index) = names.iter().position(|known| &**known == wanted) {
++        index
++    } else {
++        if names.len() >= MAX_UNKNOWN_NAMES {
++            return None;
++        }
++        tracing::error!("Unknown biome {wanted} in chunk data, keeping its name for the next save");
++        names.push(wanted.into());
++        names.len() - 1
++    };
++    Some(u8::MAX - index as u8)
++}
++
++/// The name to save for a raw ID, including stand-ins.
++pub(crate) fn name_for_disk(id: u8) -> Option<Box<str>> {
++    name(id).or_else(|| {
++        UNKNOWN_NAMES
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .get(usize::from(u8::MAX - id))
++            .cloned()
++    })
++}
++
++/// Whether `id` only stands in for an unknown name. Clients never hear of these.
++pub(crate) fn is_stand_in(id: u8) -> bool {
++    id >= pumpkin_data::biome_extra::FIRST_RESERVED_ID
++        && pumpkin_data::biome_extra::by_id(id).is_none()
++        && name(id).is_none()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{MAX_UNKNOWN_NAMES, is_stand_in, name_for_disk, stand_in_id};
++
++    #[test]
++    fn unknown_names_keep_their_id_and_name_until_the_room_runs_out() {
++        for i in 0..MAX_UNKNOWN_NAMES {
++            let name = format!("blueberry:gone_{i}");
++            let id = stand_in_id(&name).expect("fits");
++            assert_eq!(stand_in_id(&name), Some(id));
++            assert_eq!(name_for_disk(id).as_deref(), Some(name.as_str()));
++        }
++        assert_eq!(stand_in_id("blueberry:one_too_many"), None);
++        assert!(is_stand_in(255));
++        assert!(!is_stand_in(pumpkin_data::biome::Biome::PLAINS.id));
++    }
++}
+diff --git a/crates/pumpkin-world/src/chunk/format/mod.rs b/crates/pumpkin-world/src/chunk/format/mod.rs
+index 99ac763da..33c8af587 100644
+--- a/crates/pumpkin-world/src/chunk/format/mod.rs
++++ b/crates/pumpkin-world/src/chunk/format/mod.rs
+@@ -254,7 +254,7 @@ fn extract_u8_array(
+                         let name = s.strip_prefix("minecraft:").unwrap_or(s);
+                         if let Some(biome) = pumpkin_data::biome::Biome::from_name(name) {
+                             biome.id
+-                        } else if let Some(custom) = crate::biome::custom::id(s) {
++                        } else if let Some(custom) = crate::biome::custom::id_from_disk(s) {
+                             custom
+                         } else if s.contains(':') {
+                             return Err(ChunkParsingError::MissingCustomBiome(Box::from(
+@@ -899,7 +899,7 @@ impl ChunkData {
+     }
+ 
+     pub fn internal_to_bytes(&self) -> Bytes {
+-        self.to_anvil_bytes(crate::biome::custom::name)
++        self.to_anvil_bytes(crate::biome::custom::name_for_disk)
+     }
+ 
+     #[allow(clippy::too_many_lines)]
+@@ -1138,7 +1138,7 @@ impl ChunkData {
+     }
+ 
+     pub fn internal_to_pump_bytes(&self) -> Result<Bytes, ChunkSerializingError> {
+-        self.to_pump_bytes_with_custom_biomes(crate::biome::custom::name)
++        self.to_pump_bytes_with_custom_biomes(crate::biome::custom::name_for_disk)
+     }
+ 
+     #[allow(clippy::too_many_lines)]
+@@ -1395,7 +1395,7 @@ impl ChunkData {
+         position: Vector2<i32>,
+     ) -> Result<Self, ChunkParsingError> {
+         Self::decode_pump(chunk_data, position, |_, name| {
+-            crate::biome::custom::id(name)
++            crate::biome::custom::id_from_disk(name)
+         })
+     }
+ 
+diff --git a/crates/pumpkin-world/src/chunk/palette.rs b/crates/pumpkin-world/src/chunk/palette.rs
+index 75f76113d..9050f111a 100644
+--- a/crates/pumpkin-world/src/chunk/palette.rs
++++ b/crates/pumpkin-world/src/chunk/palette.rs
+@@ -626,6 +626,18 @@ impl<V: Default + Hash + Eq + Copy, const DIM: usize> Default for PalettedContai
+ impl BiomePalette {
+     #[must_use]
+     pub fn convert_network(&self) -> NetworkSerialization<u8> {
++        if self.contains_matching(crate::biome::custom::is_stand_in) {
++            // Clients only know registry ids, so show unknown biomes as plains.
++            return Self::from_fn(|x, y, z| {
++                let id = self.get(x, y, z);
++                if crate::biome::custom::is_stand_in(id) {
++                    pumpkin_data::biome::Biome::PLAINS.id
++                } else {
++                    id
++                }
++            })
++            .convert_network();
++        }
+         match self {
+             Self::Homogeneous(registry_id) => NetworkSerialization {
+                 bits_per_entry: 0,
+diff --git a/crates/pumpkin-world/src/chunk_system/schedule.rs b/crates/pumpkin-world/src/chunk_system/schedule.rs
+index 9d1ffd61d..07ad1dece 100644
+--- a/crates/pumpkin-world/src/chunk_system/schedule.rs
++++ b/crates/pumpkin-world/src/chunk_system/schedule.rs
+@@ -1140,7 +1140,9 @@ impl GenerationSchedule {
+                 return false;
+             };
+             let blocked = match reason {
+-                BlockedStage::MissingBiome(name) => crate::biome::custom::id(name).is_none(),
++                BlockedStage::MissingBiome(name) => {
++                    crate::biome::custom::id_from_disk(name).is_none()
++                }
+                 BlockedStage::FailedNoise(generator) => {
+                     std::ptr::eq(generator.as_ptr(), Arc::as_ptr(&level.world_gen.load()))
+                 }
+diff --git a/crates/pumpkin-world/src/level.rs b/crates/pumpkin-world/src/level.rs
+index 5ddb3ca0a..9265f821b 100644
+--- a/crates/pumpkin-world/src/level.rs
++++ b/crates/pumpkin-world/src/level.rs
+@@ -1532,7 +1532,7 @@ impl Level {
+     pub fn get_rough_biome(&self, position: &BlockPos) -> &'static Biome {
+         self.get_rough_biome_id(position)
+             .map_or(&Biome::THE_VOID, |id| {
+-                pumpkin_data::biome_extra::by_id(id).unwrap_or(&Biome::PLAINS)
++                pumpkin_data::biome_extra::by_id_or_plains(id)
+             })
+     }
+ 
+@@ -1565,21 +1565,23 @@ impl Level {
+         if target != origin
+             && let Some(neighbor) = self.read_chunk_sync(&target, Arc::clone)
+         {
+-            return pumpkin_data::biome_extra::by_id(
++            return Some(pumpkin_data::biome_extra::by_id_or_plains(
+                 neighbor
+                     .section
+                     .get_noise_biome_quart(quart.x, quart.y, quart.z)?,
+-            );
++            ));
+         }
+ 
+         // CachedChunkBiomeResolver extends the nearest edge for unloaded neighbors.
+         let x = origin.x << 2;
+         let z = origin.y << 2;
+-        pumpkin_data::biome_extra::by_id(chunk.section.get_noise_biome_quart(
+-            quart.x.clamp(x, x + 3),
+-            quart.y,
+-            quart.z.clamp(z, z + 3),
+-        )?)
++        Some(pumpkin_data::biome_extra::by_id_or_plains(
++            chunk.section.get_noise_biome_quart(
++                quart.x.clamp(x, x + 3),
++                quart.y,
++                quart.z.clamp(z, z + 3),
++            )?,
++        ))
+     }
+ 
+     /// Resolves the biome at `position` using vanilla's Voronoi `BiomeManager.getBiome` zoom,

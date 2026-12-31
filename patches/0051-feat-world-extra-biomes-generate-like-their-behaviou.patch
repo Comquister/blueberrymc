@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:11:25 -0300
+Subject: [PATCH 051/142] feat(world): extra biomes generate like their
+ behaviour biome; layers can retexture the surface and decorate before
+ vegetation
+
+---
+ crates/pumpkin-data/src/biome_extra.rs        | 56 ++++++++++++-
+ .../src/chunk_system/generation_cache.rs      |  1 +
+ .../src/generation/feature_order.rs           |  7 ++
+ crates/pumpkin-world/src/generation/layer.rs  | 38 +++++++++
+ .../src/generation/proto_chunk.rs             | 78 +++++++++++++++++++
+ .../proto_chunk_test/stage_parity.rs          |  1 +
+ .../src/generation/structure/mod.rs           |  7 +-
+ 7 files changed, 183 insertions(+), 5 deletions(-)
+
+diff --git a/crates/pumpkin-data/src/biome_extra.rs b/crates/pumpkin-data/src/biome_extra.rs
+index a68f071da..44512a46c 100644
+--- a/crates/pumpkin-data/src/biome_extra.rs
++++ b/crates/pumpkin-data/src/biome_extra.rs
+@@ -7,7 +7,7 @@
+ use crate::biome::{Biome, SpawnGroups, Spawner};
+ use pumpkin_util::biome::Weather;
+ use std::fmt;
+-use std::sync::atomic::{AtomicPtr, Ordering};
++use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+ use std::sync::{Mutex, MutexGuard, PoisonError};
+ 
+ /// A spawner entry with owned strings, as supplied by a plugin/config.
+@@ -91,6 +91,14 @@ static ENTRIES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+ const NULL_SLOT: AtomicPtr<Biome> = AtomicPtr::new(std::ptr::null_mut());
+ static EXTRA_BY_ID: [AtomicPtr<Biome>; 256] = [NULL_SLOT; 256];
+ 
++/// Marks an id that is not an extra biome in [`BEHAVIOUR_BY_ID`]. Vanilla ids are below
++/// [`FIRST_RESERVED_ID`], so 255 never names a behaviour biome.
++const NO_BEHAVIOUR: u8 = u8::MAX;
++#[allow(clippy::declare_interior_mutable_const)]
++const NO_BEHAVIOUR_SLOT: AtomicU8 = AtomicU8::new(NO_BEHAVIOUR);
++/// The vanilla id each extra biome inherits its generation from, by extra id.
++static BEHAVIOUR_BY_ID: [AtomicU8; 256] = [NO_BEHAVIOUR_SLOT; 256];
++
+ fn entries() -> MutexGuard<'static, Vec<Entry>> {
+     ENTRIES.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+@@ -139,8 +147,10 @@ fn build_biome(id: u8, def: &ExtraBiome) -> Biome {
+         be_network_id: b.be_network_id,
+         boolean_attributes: b.boolean_attributes,
+         weather: def.weather.clone(),
+-        carvers: &[],
+-        features: &[],
++        // An extra generates like the biome it behaves as: the same caves, ores, trees and
++        // flowers. Anything of its own is added by a worldgen layer.
++        carvers: b.carvers,
++        features: b.features,
+         creature_spawn_probability: b.creature_spawn_probability,
+         spawners: SpawnGroups {
+             monster: leak_spawners(&s.monster),
+@@ -198,6 +208,7 @@ pub fn assign_ids(raw_id: impl Fn(&str) -> Option<u32>) -> Result<(), ExtraBiome
+     for (entry, id) in entries.iter_mut().zip(resolved) {
+         if entry.id.is_none() {
+             let biome = Box::leak(Box::new(build_biome(id, &entry.def)));
++            BEHAVIOUR_BY_ID[usize::from(id)].store(entry.def.behaviour.id, Ordering::Release);
+             EXTRA_BY_ID[usize::from(id)].store(biome, Ordering::Release);
+             entry.id = Some(id);
+         }
+@@ -216,6 +227,22 @@ pub fn by_id(id: u8) -> Option<&'static Biome> {
+     })
+ }
+ 
++/// The vanilla biome id an extra biome behaves as, or `None` for a vanilla id or one nobody owns.
++#[must_use]
++pub fn behaviour_id(id: u8) -> Option<u8> {
++    match BEHAVIOUR_BY_ID[usize::from(id)].load(Ordering::Acquire) {
++        NO_BEHAVIOUR => None,
++        behaviour => Some(behaviour),
++    }
++}
++
++/// The id whose generation rules apply to `id`: the vanilla biome an extra behaves as, or `id`
++/// itself. Structure biome tags and feature selection are written in vanilla ids.
++#[must_use]
++pub fn generation_id(id: u8) -> u8 {
++    behaviour_id(id).unwrap_or(id)
++}
++
+ /// Resolves `"plains"`, `"minecraft:plains"` or `"blueberry:beta_forest"`.
+ #[must_use]
+ pub fn by_name(name: &str) -> Option<&'static Biome> {
+@@ -258,6 +285,9 @@ pub fn reset_for_tests() {
+     for slot in &EXTRA_BY_ID {
+         slot.store(std::ptr::null_mut(), Ordering::Release);
+     }
++    for slot in &BEHAVIOUR_BY_ID {
++        slot.store(NO_BEHAVIOUR, Ordering::Release);
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -298,6 +328,26 @@ mod tests {
+         assert_eq!(extras().len(), 1);
+     }
+ 
++    #[test]
++    fn an_extra_generates_like_its_behaviour_biome() {
++        let _g = serial();
++        reset_for_tests();
++        register(sample("blueberry:beta_forest", &Biome::FOREST)).unwrap();
++        assign_ids(|_| Some(70)).unwrap();
++        let extra = by_id(70).unwrap();
++        assert!(std::ptr::eq(extra.features, Biome::FOREST.features));
++        assert!(std::ptr::eq(extra.carvers, Biome::FOREST.carvers));
++        assert!(!extra.features.is_empty(), "a forest has features");
++        assert_eq!(behaviour_id(70), Some(Biome::FOREST.id));
++        assert_eq!(generation_id(70), Biome::FOREST.id);
++        // Vanilla ids and ids nobody owns resolve to themselves.
++        assert_eq!(behaviour_id(Biome::PLAINS.id), None);
++        assert_eq!(generation_id(Biome::PLAINS.id), Biome::PLAINS.id);
++        assert_eq!(generation_id(71), 71);
++        reset_for_tests();
++        assert_eq!(behaviour_id(70), None);
++    }
++
+     #[test]
+     fn id_overflow_is_an_error() {
+         let _g = serial();
+diff --git a/crates/pumpkin-world/src/chunk_system/generation_cache.rs b/crates/pumpkin-world/src/chunk_system/generation_cache.rs
+index 7c9b4dab5..285e6a7a6 100644
+--- a/crates/pumpkin-world/src/chunk_system/generation_cache.rs
++++ b/crates/pumpkin-world/src/chunk_system/generation_cache.rs
+@@ -765,6 +765,7 @@ impl Cache {
+                         self,
+                         block_registry,
+                         &noise_gen.random_config,
++                        noise_gen.layer.as_deref(),
+                     );
+                 }
+                 generator::WorldGenerator::Flat(_) => {
+diff --git a/crates/pumpkin-world/src/generation/feature_order.rs b/crates/pumpkin-world/src/generation/feature_order.rs
+index 92cfcc7ea..7f57bea69 100644
+--- a/crates/pumpkin-world/src/generation/feature_order.rs
++++ b/crates/pumpkin-world/src/generation/feature_order.rs
+@@ -120,6 +120,13 @@ static END_BIOME_IDS: LazyLock<HashSet<u8>> =
+     LazyLock::new(|| END_BIOMES.iter().map(|biome| biome.id).collect());
+ 
+ pub fn select_features(biome_ids: &[u8], step: usize) -> Vec<(usize, PlacedFeature)> {
++    // An extra biome generates like the vanilla biome it behaves as, and the dimension sets
++    // below only list vanilla ids.
++    let resolved: Vec<u8> = biome_ids
++        .iter()
++        .map(|&id| pumpkin_data::biome_extra::generation_id(id))
++        .collect();
++    let biome_ids = resolved.as_slice();
+     if biome_ids.iter().any(|b| NETHER_BIOME_IDS.contains(b)) {
+         select_features_for_dimension(
+             biome_ids,
+diff --git a/crates/pumpkin-world/src/generation/layer.rs b/crates/pumpkin-world/src/generation/layer.rs
+index 5254cc3a2..9dcb07370 100644
+--- a/crates/pumpkin-world/src/generation/layer.rs
++++ b/crates/pumpkin-world/src/generation/layer.rs
+@@ -7,9 +7,37 @@
+ //! Layers run on the generation threads and must be pure functions of the chunk position and the
+ //! world seed: the same chunk has to come out the same whatever the generation order.
+ 
++use pumpkin_data::{BlockState, BlockStateId};
++
+ use super::proto_chunk::ProtoChunk;
+ pub use super::relief::TerrainShape;
+ 
++/// The blocks around the chunk a layer decorates: the chunk itself and its eight neighbours, all
++/// already carved. Reads and writes outside that square are ignored (reads give air).
++///
++/// Coordinates are world blocks.
++pub trait DecorationWorld {
++    /// The lowest block Y of the world.
++    fn min_y(&self) -> i32;
++
++    /// One past the highest block Y of the world.
++    fn max_y(&self) -> i32;
++
++    fn block(&self, x: i32, y: i32, z: i32) -> BlockStateId;
++
++    fn set_block(&mut self, x: i32, y: i32, z: i32, state: &BlockState);
++
++    /// One past the highest block that is not air, fluids included, as the terrain stood before any
++    /// feature of this step grew on it (the `WORLD_SURFACE_WG` heightmap).
++    fn surface_y(&self, x: i32, z: i32) -> i32;
++
++    /// One past the highest solid block, the floor under any water (`OCEAN_FLOOR_WG`).
++    fn floor_y(&self, x: i32, z: i32) -> i32;
++
++    /// The raw biome id at the block, as the biome stage left it.
++    fn biome_id(&self, x: i32, y: i32, z: i32) -> u8;
++}
++
+ pub trait WorldgenLayer: Send + Sync {
+     /// Reshapes the relief of the overworld (taller peaks, deeper valleys, a higher top slide).
+     /// Read once, when the generator of the world is built: it must be the same for the whole
+@@ -22,6 +50,16 @@ pub trait WorldgenLayer: Send + Sync {
+     /// Called at the end of the biome stage with the vanilla biomes already in
+     /// `chunk.flat_biome_map` (one raw biome id per 4x4x4 cell). Replace ids in place.
+     fn adjust_biomes(&self, _chunk: &mut ProtoChunk) {}
++
++    /// Called at the end of the surface stage, once the vanilla surface rules have laid the top
++    /// blocks of every column. The chunk is alone here (no neighbours): rewrite the topsoil of
++    /// the columns that belong to the layer's own biomes.
++    fn surface(&self, _chunk: &mut ProtoChunk) {}
++
++    /// Called once per chunk right before the vegetal decoration step (trees, flowers, grass), so
++    /// what the layer grows is in place when vanilla features look for room. `chunk_x`/`chunk_z`
++    /// is the chunk being decorated; blocks may land in its eight neighbours.
++    fn decorate(&self, _world: &mut dyn DecorationWorld, _chunk_x: i32, _chunk_z: i32) {}
+ }
+ 
+ /// A layer that changes nothing. Used to prove the hook costs nothing and alters nothing.
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk.rs b/crates/pumpkin-world/src/generation/proto_chunk.rs
+index f9eab930d..ab820e0c5 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk.rs
+@@ -72,6 +72,67 @@ use pumpkin_nbt::tag::NbtTag;
+ use crate::generation::structure::template::BlockPlacer;
+ use crate::tick::{ScheduledTick, TickPriority};
+ 
++/// Index of the generation step that grows trees, flowers and grass (`VEGETAL_DECORATION`).
++const VEGETAL_DECORATION_STEP: usize = 9;
++
++/// Shows the cache of a chunk being decorated to a worldgen layer.
++struct CacheDecoration<'a, T: GenerationCache> {
++    cache: &'a mut T,
++    center_x: i32,
++    center_z: i32,
++}
++
++impl<T: GenerationCache> CacheDecoration<'_, T> {
++    /// Whether the column is in the chunk being decorated or one of its eight neighbours.
++    const fn covers(&self, x: i32, z: i32) -> bool {
++        (x >> 4).abs_diff(self.center_x) <= 1 && (z >> 4).abs_diff(self.center_z) <= 1
++    }
++}
++
++impl<T: GenerationCache> crate::generation::layer::DecorationWorld for CacheDecoration<'_, T> {
++    fn min_y(&self) -> i32 {
++        i32::from(self.cache.bottom_y())
++    }
++
++    fn max_y(&self) -> i32 {
++        i32::from(self.cache.bottom_y()) + i32::from(self.cache.height())
++    }
++
++    fn block(&self, x: i32, y: i32, z: i32) -> BlockStateId {
++        GenerationCache::get_block_state(&*self.cache, &Vector3::new(x, y, z))
++    }
++
++    fn set_block(&mut self, x: i32, y: i32, z: i32, state: &BlockState) {
++        if self.covers(x, z) {
++            self.cache.set_block_state(&Vector3::new(x, y, z), state);
++        }
++    }
++
++    fn surface_y(&self, x: i32, z: i32) -> i32 {
++        if self.covers(x, z) {
++            self.cache.top_block_wg_height_exclusive(x, z)
++        } else {
++            self.min_y()
++        }
++    }
++
++    fn floor_y(&self, x: i32, z: i32) -> i32 {
++        if self.covers(x, z) {
++            self.cache.ocean_floor_wg_height_exclusive(x, z)
++        } else {
++            self.min_y()
++        }
++    }
++
++    fn biome_id(&self, x: i32, y: i32, z: i32) -> u8 {
++        if self.covers(x, z) {
++            self.cache.get_biome_for_terrain_gen(x, y, z).id
++        } else {
++            Biome::PLAINS.id
++        }
++    }
++}
++
+ pub trait GenerationCache: HeightLimitView + BlockAccessor {
+     /// A single proto chunk masks world coordinates into its local block array.
+     /// Regional caches already route accesses to the owning chunk.
+@@ -1506,6 +1567,9 @@ impl ProtoChunk {
+             &mut surface_height_estimate_sampler,
+         );
+         self.surface_height_cache = surface_height_estimate_sampler.into_cache();
++        if let Some(layer) = &generator.layer {
++            layer.surface(self);
++        }
+         self.stage = StagedChunkEnum::Surface;
+     }
+ 
+@@ -1894,6 +1958,7 @@ impl ProtoChunk {
+         cache: &mut T,
+         block_registry: &dyn WorldPortalExt,
+         random_config: &GlobalRandomConfig,
++        layer: Option<&dyn crate::generation::layer::WorldgenLayer>,
+     ) {
+         let (center_x, center_z, min_y, generation_min_y, generation_height) = {
+             let chunk = cache.get_center_chunk();
+@@ -1940,6 +2005,19 @@ impl ProtoChunk {
+         }
+ 
+         for step in 0..11 {
++            if step == VEGETAL_DECORATION_STEP
++                && let Some(layer) = layer
++            {
++                layer.decorate(
++                    &mut CacheDecoration {
++                        cache: &mut *cache,
++                        center_x,
++                        center_z,
++                    },
++                    center_x,
++                    center_z,
++                );
++            }
+             Self::generate_structure_step(
+                 cache,
+                 block_registry,
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk_test/stage_parity.rs b/crates/pumpkin-world/src/generation/proto_chunk_test/stage_parity.rs
+index 7dcf019ad..a18198e44 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk_test/stage_parity.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk_test/stage_parity.rs
+@@ -713,6 +713,7 @@ fn verify_stage_parity(seed: u64, stage_dumps: &[ChunkStageDump]) {
+             &mut grid_cache,
+             &block_registry,
+             &generator.random_config,
++            None,
+         );
+ 
+         let center = grid_cache.chunks.get(&(cx, cz)).unwrap();
+diff --git a/crates/pumpkin-world/src/generation/structure/mod.rs b/crates/pumpkin-world/src/generation/structure/mod.rs
+index 2823e08c0..59bed0a1c 100644
+--- a/crates/pumpkin-world/src/generation/structure/mod.rs
++++ b/crates/pumpkin-world/src/generation/structure/mod.rs
+@@ -221,9 +221,12 @@ pub fn try_generate_structure(
+             biome_coords::from_block(start_pos.0.x),
+             clamped_biome_y,
+             biome_coords::from_block(start_pos.0.z),
+-        ) as u16;
++        );
+ 
+-        biomes.contains(&current_biome)
++        // Biome tags list vanilla ids: an extra biome counts as the one it behaves as.
++        biomes.contains(&u16::from(pumpkin_data::biome_extra::generation_id(
++            current_biome,
++        )))
+     })
+ }
+ 

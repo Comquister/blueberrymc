@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 03:36:14 -0300
+Subject: [PATCH 118/142] feat(blocks): nothing takes the place of a state a
+ plugin holds
+
+A reserved state that the game calls replaceable (a structure_void, where the Industry's cables
+stand) no longer gives way to placed blocks, fluids, buckets, falling blocks, pistons, dispensers
+or the second half of doors, beds and tall plants. A state nobody holds behaves as in vanilla.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+ crates/pumpkin-core/src/block/blocks/bed.rs   | 14 +++++-----
+ crates/pumpkin-core/src/block/blocks/doors.rs |  7 +++--
+ .../pumpkin-core/src/block/blocks/falling.rs  |  4 ++-
+ .../src/block/blocks/piston/mod.rs            |  2 +-
+ .../src/block/blocks/piston/piston.rs         | 27 +++++++++++++++++++
+ .../src/block/blocks/plant/small_dripleaf.rs  |  2 +-
+ .../src/block/blocks/plant/tall_plant.rs      |  2 +-
+ .../src/block/blocks/redstone/dispenser.rs    |  2 +-
+ .../src/block/blocks/straw_bed.rs             | 14 +++++-----
+ crates/pumpkin-core/src/block/placement.rs    | 14 +++++++++-
+ .../pumpkin-core/src/block/reserved_states.rs | 19 +++++++++++++
+ crates/pumpkin-core/src/item/items/bucket.rs  | 13 ++++++---
+ 12 files changed, 91 insertions(+), 29 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/block/blocks/bed.rs b/crates/pumpkin-core/src/block/blocks/bed.rs
+index 180f245ac..7a04859f5 100644
+--- a/crates/pumpkin-core/src/block/blocks/bed.rs
++++ b/crates/pumpkin-core/src/block/blocks/bed.rs
+@@ -73,14 +73,12 @@ impl BlockBehaviour for BedBlock {
+     fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
+         if let Some(player) = args.player {
+             let facing = player.get_entity().get_horizontal_facing();
+-            return args
+-                .block_accessor
+-                .get_block_state(args.position)
+-                .replaceable()
+-                && args
+-                    .block_accessor
+-                    .get_block_state(&args.position.offset(facing.to_offset()))
+-                    .replaceable();
++            return crate::block::reserved_states::replaceable(
++                args.block_accessor.get_block_state(args.position),
++            ) && crate::block::reserved_states::replaceable(
++                args.block_accessor
++                    .get_block_state(&args.position.offset(facing.to_offset())),
++            );
+         }
+         true
+     }
+diff --git a/crates/pumpkin-core/src/block/blocks/doors.rs b/crates/pumpkin-core/src/block/blocks/doors.rs
+index e55d24f90..703f93de9 100644
+--- a/crates/pumpkin-core/src/block/blocks/doors.rs
++++ b/crates/pumpkin-core/src/block/blocks/doors.rs
+@@ -252,10 +252,9 @@ impl BlockBehaviour for DoorBlock {
+ 
+     fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
+         has_support(args.block_accessor, args.position)
+-            && args
+-                .block_accessor
+-                .get_block_state(&args.position.up())
+-                .replaceable()
++            && crate::block::reserved_states::replaceable(
++                args.block_accessor.get_block_state(&args.position.up()),
++            )
+     }
+ 
+     fn placed(&self, args: PlacedArgs<'_>) {
+diff --git a/crates/pumpkin-core/src/block/blocks/falling.rs b/crates/pumpkin-core/src/block/blocks/falling.rs
+index f716f6a61..d8104437d 100644
+--- a/crates/pumpkin-core/src/block/blocks/falling.rs
++++ b/crates/pumpkin-core/src/block/blocks/falling.rs
+@@ -41,7 +41,9 @@ impl FallingBlock {
+     pub fn can_fall_through(state: &BlockState, block: &Block) -> bool {
+         // Vanilla also checks liquid(), but only water, lava and bubble columns set it and
+         // those are replaceable. is_liquid() would also match waterlogged blocks.
+-        state.is_air() || block.has_tag(&tag::Block::MINECRAFT_FIRE) || state.replaceable()
++        state.is_air()
++            || block.has_tag(&tag::Block::MINECRAFT_FIRE)
++            || crate::block::reserved_states::replaceable(state)
+     }
+ 
+     #[must_use]
+diff --git a/crates/pumpkin-core/src/block/blocks/piston/mod.rs b/crates/pumpkin-core/src/block/blocks/piston/mod.rs
+index 1b6722af4..523af9996 100644
+--- a/crates/pumpkin-core/src/block/blocks/piston/mod.rs
++++ b/crates/pumpkin-core/src/block/blocks/piston/mod.rs
+@@ -90,7 +90,7 @@ impl<'a> PistonHandler<'a> {
+             false,
+             self.piston_direction,
+         ) {
+-            if self.retracted && block.piston_behavior == PistonBehavior::Destroy {
++            if self.retracted && PistonBlock::breaks_ahead(block, block_state) {
+                 self.broken_blocks.push(self.pos_to);
+                 return true;
+             }
+diff --git a/crates/pumpkin-core/src/block/blocks/piston/piston.rs b/crates/pumpkin-core/src/block/blocks/piston/piston.rs
+index ad4b95eb1..7d7a5baba 100644
+--- a/crates/pumpkin-core/src/block/blocks/piston/piston.rs
++++ b/crates/pumpkin-core/src/block/blocks/piston/piston.rs
+@@ -37,6 +37,15 @@ impl BlockMetadata for PistonBlock {
+ }
+ 
+ impl PistonBlock {
++    /// Whether an extending piston breaks the block in front of it instead of pushing it: the ones
++    /// that give way, but never a reserved state, whose data lives elsewhere (a cable standing in a
++    /// `structure_void`).
++    #[must_use]
++    pub fn breaks_ahead(block: &Block, state: &BlockState) -> bool {
++        block.piston_behavior == pumpkin_data::block_state::PistonBehavior::Destroy
++            && !reserved_states::is_reserved(state.id.as_u16())
++    }
++
+     #[must_use]
+     pub fn is_movable(
+         block: &Block,
+@@ -601,6 +610,24 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn an_extending_piston_does_not_break_a_reserved_state() {
++        let _guard = reserved_states::TEST_LOCK
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        // A structure_void gives way to a piston, unless a custom block stands in it.
++        let void = &Block::STRUCTURE_VOID;
++        let state = void.default_state;
++
++        reserved_states::set(&[], &[]);
++        assert!(PistonBlock::breaks_ahead(void, state));
++
++        reserved_states::set(&[state.id.as_u16()], &[]);
++        let broken = PistonBlock::breaks_ahead(void, state);
++        reserved_states::set(&[], &[]);
++        assert!(!broken);
++    }
++
+     #[test]
+     fn reserved_state_blocks_piston() {
+         let _guard = reserved_states::TEST_LOCK
+diff --git a/crates/pumpkin-core/src/block/blocks/plant/small_dripleaf.rs b/crates/pumpkin-core/src/block/blocks/plant/small_dripleaf.rs
+index dcc6fa794..890f2cd31 100644
+--- a/crates/pumpkin-core/src/block/blocks/plant/small_dripleaf.rs
++++ b/crates/pumpkin-core/src/block/blocks/plant/small_dripleaf.rs
+@@ -50,7 +50,7 @@ impl BlockBehaviour for SmallDripleafBlock {
+                 return false;
+             }
+             let upper_state = args.block_accessor.get_block_state(&up_pos);
+-            if !upper_state.replaceable() {
++            if !crate::block::reserved_states::replaceable(upper_state) {
+                 return false;
+             }
+         }
+diff --git a/crates/pumpkin-core/src/block/blocks/plant/tall_plant.rs b/crates/pumpkin-core/src/block/blocks/plant/tall_plant.rs
+index 8055461f5..3c9ac0a5d 100644
+--- a/crates/pumpkin-core/src/block/blocks/plant/tall_plant.rs
++++ b/crates/pumpkin-core/src/block/blocks/plant/tall_plant.rs
+@@ -51,7 +51,7 @@ impl BlockBehaviour for TallPlantBlock {
+                 return false;
+             }
+             let upper_state = args.block_accessor.get_block_state(&up_pos);
+-            if !upper_state.replaceable() {
++            if !crate::block::reserved_states::replaceable(upper_state) {
+                 return false;
+             }
+         }
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/dispenser.rs b/crates/pumpkin-core/src/block/blocks/redstone/dispenser.rs
+index b774ece4e..2cb946973 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/dispenser.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/dispenser.rs
+@@ -1386,7 +1386,7 @@ impl DispenserBlock {
+         };
+ 
+         let target = Self::target_position(ctx);
+-        if !ctx.world.get_block_state(&target).replaceable() {
++        if !crate::block::reserved_states::replaceable(ctx.world.get_block_state(&target)) {
+             return false;
+         }
+ 
+diff --git a/crates/pumpkin-core/src/block/blocks/straw_bed.rs b/crates/pumpkin-core/src/block/blocks/straw_bed.rs
+index 2de61f70c..274dafc37 100644
+--- a/crates/pumpkin-core/src/block/blocks/straw_bed.rs
++++ b/crates/pumpkin-core/src/block/blocks/straw_bed.rs
+@@ -67,14 +67,12 @@ impl BlockBehaviour for StrawBedBlock {
+     fn can_place_at(&self, args: CanPlaceAtArgs<'_>) -> bool {
+         if let Some(player) = args.player {
+             let facing = player.get_entity().get_horizontal_facing();
+-            return args
+-                .block_accessor
+-                .get_block_state(args.position)
+-                .replaceable()
+-                && args
+-                    .block_accessor
+-                    .get_block_state(&args.position.offset(facing.to_offset()))
+-                    .replaceable();
++            return crate::block::reserved_states::replaceable(
++                args.block_accessor.get_block_state(args.position),
++            ) && crate::block::reserved_states::replaceable(
++                args.block_accessor
++                    .get_block_state(&args.position.offset(facing.to_offset())),
++            );
+         }
+         true
+     }
+diff --git a/crates/pumpkin-core/src/block/placement.rs b/crates/pumpkin-core/src/block/placement.rs
+index 09f67f728..4697c203e 100644
+--- a/crates/pumpkin-core/src/block/placement.rs
++++ b/crates/pumpkin-core/src/block/placement.rs
+@@ -44,7 +44,7 @@ pub(crate) fn can_replace_with_other_block(block: &Block, state: &BlockState) ->
+         return SnowLikeProperties::from_state_id(state.id).layers == 1;
+     }
+     // Sculk veins allow replacement by another block despite their state flag.
+-    block == &Block::SCULK_VEIN || state.replaceable()
++    block == &Block::SCULK_VEIN || crate::block::reserved_states::replaceable(state)
+ }
+ 
+ fn entity_blocks_block_placement(entity: &dyn EntityBase) -> bool {
+@@ -510,4 +510,16 @@ mod replacement_tests {
+             );
+         }
+     }
++
++    #[test]
++    fn a_state_a_plugin_holds_stays_where_it_is() {
++        let _guard = crate::block::reserved_states::TEST_LOCK
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        let void = &Block::STRUCTURE_VOID;
++        crate::block::reserved_states::set(&[void.default_state.id.as_u16()], &[]);
++        assert!(!can_replace_with_other_block(void, void.default_state));
++        crate::block::reserved_states::set(&[], &[]);
++        assert!(can_replace_with_other_block(void, void.default_state));
++    }
+ }
+diff --git a/crates/pumpkin-core/src/block/reserved_states.rs b/crates/pumpkin-core/src/block/reserved_states.rs
+index b1123115e..c51ed2e36 100644
+--- a/crates/pumpkin-core/src/block/reserved_states.rs
++++ b/crates/pumpkin-core/src/block/reserved_states.rs
+@@ -4,6 +4,7 @@
+ use std::sync::{Arc, LazyLock};
+ 
+ use arc_swap::ArcSwap;
++use pumpkin_data::BlockState;
+ use pumpkin_data::block_properties::NoteblockInstrument;
+ 
+ const WORDS: usize = (u16::MAX as usize + 1) / 64;
+@@ -51,6 +52,12 @@ pub fn is_reserved(state_id: u16) -> bool {
+         .is_some_and(|word| word & (1 << (state_id % 64)) != 0)
+ }
+ 
++/// Whether something else (a placed block, a fluid, a fall) may take the place of `state`.
++#[must_use]
++pub fn replaceable(state: &BlockState) -> bool {
++    state.replaceable() && !is_reserved(state.id.as_u16())
++}
++
+ /// Whether an explosion should roll the vanilla loot of `state_id`. Reserved states carry a
+ /// custom block whose drops (item, machine contents) are the plugin's job; the vanilla
+ /// `note_block` loot would hand out a plain note block on top of them.
+@@ -118,6 +125,18 @@ mod tests {
+         set(&[], &[]);
+     }
+ 
++    #[test]
++    fn nothing_takes_the_place_of_a_held_state() {
++        let _guard = lock();
++        let void = pumpkin_data::Block::STRUCTURE_VOID.default_state;
++        set(&[], &[]);
++        assert!(replaceable(void), "free, it gives way as in vanilla");
++        set(&[void.id.as_u16()], &[]);
++        assert!(!replaceable(void));
++        set(&[], &[]);
++        assert!(replaceable(void));
++    }
++
+     #[test]
+     fn reserved_states_skip_vanilla_explosion_loot() {
+         let _guard = lock();
+diff --git a/crates/pumpkin-core/src/item/items/bucket.rs b/crates/pumpkin-core/src/item/items/bucket.rs
+index a1a8d7563..a1e075f83 100644
+--- a/crates/pumpkin-core/src/item/items/bucket.rs
++++ b/crates/pumpkin-core/src/item/items/bucket.rs
+@@ -441,6 +441,7 @@ fn can_be_replaced_by_fluid(block: &Block, state: &BlockState) -> bool {
+     block.id != Block::END_PORTAL.id
+         && block.id != Block::END_GATEWAY.id
+         && (state.replaceable() || !state.is_solid())
++        && !crate::block::reserved_states::is_reserved(state.id.as_u16())
+ }
+ 
+ fn allow_player_bucket_empty(
+@@ -476,20 +477,26 @@ fn try_place_powder_snow(
+     player: Option<&Player>,
+ ) -> Option<BlockPos> {
+     let state = world.get_block_state(&pos);
+-    let target_pos = if state.replaceable() {
++    let target_pos = if crate::block::reserved_states::replaceable(state) {
+         pos
+     } else {
+         pos.offset(direction.to_offset())
+     };
+     let target_state = world.get_block_state(&target_pos);
+-    if !target_state.is_air() && !target_state.is_liquid() && !target_state.replaceable() {
++    if !target_state.is_air()
++        && !target_state.is_liquid()
++        && !crate::block::reserved_states::replaceable(target_state)
++    {
+         return None;
+     }
+     if !allow_player_bucket_empty(world, player, pos, item) {
+         return None;
+     }
+     let target_state = world.get_block_state(&target_pos);
+-    if !target_state.is_air() && !target_state.is_liquid() && !target_state.replaceable() {
++    if !target_state.is_air()
++        && !target_state.is_liquid()
++        && !crate::block::reserved_states::replaceable(target_state)
++    {
+         return None;
+     }
+     if !target_state.is_air() && !target_state.is_liquid() {

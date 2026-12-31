@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 07:29:30 -0300
+Subject: [PATCH 013/142] feat(plugin): per-player game time hook for the
+ periodic time sync
+
+The 20-tick game time sync broadcast the real world age to everyone and
+overwrote the negative world age that shader UIs use as a per-player
+signal. A plugin hook can now supply the game time for a player; without
+a hook the sync sends exactly the same packet as before.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ crates/pumpkin-core/src/plugin/mod.rs         |  1 +
+ crates/pumpkin-core/src/plugin/time_hook.rs   | 23 +++++++++++++++++++
+ .../src/world/environment/time.rs             | 13 ++++++++++-
+ 3 files changed, 36 insertions(+), 1 deletion(-)
+ create mode 100644 crates/pumpkin-core/src/plugin/time_hook.rs
+
+diff --git a/crates/pumpkin-core/src/plugin/mod.rs b/crates/pumpkin-core/src/plugin/mod.rs
+index 8968ae8b0..c05908407 100644
+--- a/crates/pumpkin-core/src/plugin/mod.rs
++++ b/crates/pumpkin-core/src/plugin/mod.rs
+@@ -26,6 +26,7 @@ use tracing::{error, info, warn};
+ pub mod api;
+ pub mod cache;
+ pub mod loader;
++pub mod time_hook;
+ /// Constants for plugin permissions.
+ ///
+ /// Plugins can request these permissions in their metadata to access specific
+diff --git a/crates/pumpkin-core/src/plugin/time_hook.rs b/crates/pumpkin-core/src/plugin/time_hook.rs
+new file mode 100644
+index 000000000..d5039c3ca
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/time_hook.rs
+@@ -0,0 +1,23 @@
++//! Synchronous hook for the periodic game time sync (`LevelTime::send_game_time_sync`), asked
++//! once per player. A plugin that keeps a custom world age on a client (core shaders read it from
++//! the `GameTime` uniform) returns it here so the sync doesn't overwrite it.
++
++use std::sync::{Arc, OnceLock};
++
++use crate::entity::player::Player;
++
++type TimeHook = Box<dyn Fn(&Arc<Player>) -> Option<i64> + Send + Sync>;
++
++static HOOK: OnceLock<TimeHook> = OnceLock::new();
++
++/// Installs the hook (first call wins). Returns the game time to send `player` instead of the
++/// world age, or `None` for the world age.
++pub fn set_game_time_hook(
++    hook: impl Fn(&Arc<Player>) -> Option<i64> + Send + Sync + 'static,
++) -> bool {
++    HOOK.set(Box::new(hook)).is_ok()
++}
++
++pub(crate) fn game_time_for(player: &Arc<Player>) -> Option<i64> {
++    HOOK.get().and_then(|hook| hook(player))
++}
+diff --git a/crates/pumpkin-core/src/world/environment/time.rs b/crates/pumpkin-core/src/world/environment/time.rs
+index b3ebaeba6..9e7cfbbb0 100644
+--- a/crates/pumpkin-core/src/world/environment/time.rs
++++ b/crates/pumpkin-core/src/world/environment/time.rs
+@@ -154,6 +154,7 @@ impl LevelTime {
+     /// `CUpdateTime.game_time` is global, Bedrock's `CSetTime` is a day time:
+     /// the overworld's would snap a Nether or End client back to it. Runs before
+     /// any world ticks, so every `time_of_day` read here is this tick's.
++    /// A plugin game time hook (`plugin::time_hook`) may give a player another game time.
+     // TODO: multiversion plugin: < 26.1 reads day time from this packet; fill it from the
+     // client's last clock update instead of the empty list's day 0.
+     pub fn send_game_time_sync(&self, server: &crate::server::Server) {
+@@ -165,7 +166,17 @@ impl LevelTime {
+             let time_of_day = world.get_time_of_day();
+             for player in world.players.load().iter() {
+                 let bedrock = CSetTime::new(player.client_time_of_day(time_of_day) as _);
+-                player.client.try_enqueue_packet_editioned(&java, &bedrock);
++                if let Some(game_time) = crate::plugin::time_hook::game_time_for(player) {
++                    let hooked = CUpdateTime {
++                        game_time,
++                        clock_updates: Vec::new(),
++                    };
++                    player
++                        .client
++                        .try_enqueue_packet_editioned(&hooked, &bedrock);
++                } else {
++                    player.client.try_enqueue_packet_editioned(&java, &bedrock);
++                }
+             }
+         }
+     }

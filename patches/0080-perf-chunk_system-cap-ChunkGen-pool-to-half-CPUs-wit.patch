@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:08:17 -0300
+Subject: [PATCH 080/142] perf(chunk_system): cap ChunkGen pool to half CPUs
+ with BLUEBERRY_CHUNKGEN_THREADS override
+
+---
+ crates/pumpkin-world/src/chunk_system/schedule.rs | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/crates/pumpkin-world/src/chunk_system/schedule.rs b/crates/pumpkin-world/src/chunk_system/schedule.rs
+index 8f8f677b5..cb50b5a1b 100644
+--- a/crates/pumpkin-world/src/chunk_system/schedule.rs
++++ b/crates/pumpkin-world/src/chunk_system/schedule.rs
+@@ -46,8 +46,12 @@ fn shared_generation_pool() -> Arc<rayon::ThreadPool> {
+                 .filter(|&v| v >= 1)
+                 .map_or(detected_cpus, |cap| detected_cpus.min(cap));
+             // Single shared pool across all dimensions: sleeps at 0% CPU on pre-generated worlds
+-            // and gives a flying player full-core throughput when generating new terrain.
+-            let gen_threads = cpus.clamp(2, 16);
++            // and leaves half the CPU cores free for Simulation, Tokio network, and the tick thread.
++            let gen_threads = std::env::var("BLUEBERRY_CHUNKGEN_THREADS")
++                .ok()
++                .and_then(|v| v.parse::<usize>().ok())
++                .filter(|&v| v >= 1)
++                .map_or_else(|| (cpus / 2).clamp(2, 8), |v| v.clamp(1, 16));
+             Arc::new(
+                 rayon::ThreadPoolBuilder::new()
+                     .num_threads(gen_threads)

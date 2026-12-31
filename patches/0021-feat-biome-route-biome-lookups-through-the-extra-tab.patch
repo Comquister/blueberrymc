@@ -1,0 +1,359 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 13:43:40 -0300
+Subject: [PATCH 021/142] feat(biome): route biome lookups through the extra
+ table and save by name
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../src/argument_types/resource_or_tag.rs                | 7 +++----
+ .../src/command/argument_types/resource_key.rs           | 3 +--
+ crates/pumpkin-core/src/command/commands/locate.rs       | 5 ++---
+ crates/pumpkin-data/Cargo.toml                           | 2 ++
+ crates/pumpkin-data/src/biome_extra.rs                   | 3 ++-
+ crates/pumpkin-wasm-host/src/world.rs                    | 4 ++--
+ crates/pumpkin-world/Cargo.toml                          | 1 +
+ crates/pumpkin-world/src/biome/mod.rs                    | 3 +--
+ crates/pumpkin-world/src/chunk/palette.rs                | 4 ++--
+ .../pumpkin-world/src/chunk_system/generation_cache.rs   | 2 +-
+ crates/pumpkin-world/src/generation/feature_order.rs     | 3 ++-
+ .../src/generation/generator/biome_finder.rs             | 3 +--
+ crates/pumpkin-world/src/generation/generator/flat.rs    | 3 +--
+ crates/pumpkin-world/src/generation/generator/mod.rs     | 9 +++------
+ crates/pumpkin-world/src/generation/proto_chunk.rs       | 7 ++++---
+ crates/pumpkin-world/src/generation/surface/mod.rs       | 4 ++--
+ crates/pumpkin-world/src/level.rs                        | 6 +++---
+ 17 files changed, 33 insertions(+), 36 deletions(-)
+
+diff --git a/crates/pumpkin-command/src/argument_types/resource_or_tag.rs b/crates/pumpkin-command/src/argument_types/resource_or_tag.rs
+index 2e0d99a76..ef1c82ad3 100644
+--- a/crates/pumpkin-command/src/argument_types/resource_or_tag.rs
++++ b/crates/pumpkin-command/src/argument_types/resource_or_tag.rs
+@@ -51,16 +51,15 @@ impl ResourceOrTag {
+     /// The ids of the biomes this names: the entry itself or the tag's members.
+     #[must_use]
+     pub fn biome_ids(&self) -> Vec<u8> {
+-        use pumpkin_data::biome::Biome;
+         match self {
+-            Self::Resource(id) => Biome::from_name(id.path())
++            Self::Resource(id) => pumpkin_data::biome_extra::by_name(&id.to_string())
+                 .map(|b| b.id)
+                 .into_iter()
+                 .collect(),
+             Self::Tag(id) => tag::get_tag_values(RegistryKey::WorldgenBiome, &id.to_string())
+                 .into_iter()
+                 .flatten()
+-                .filter_map(|name| Biome::from_name(name))
++                .filter_map(|name| pumpkin_data::biome_extra::by_name(name))
+                 .map(|b| b.id)
+                 .collect(),
+         }
+@@ -204,7 +203,7 @@ impl<S: crate::source::CommandSource> ArgumentType<S> for ResourceOrTagArgument
+         match &value {
+             ResourceOrTag::Resource(id) => {
+                 let known = if self.0 == BIOME_REGISTRY {
+-                    id.is_vanilla() && pumpkin_data::biome::Biome::from_name(id.path()).is_some()
++                    pumpkin_data::biome_extra::by_name(&id.to_string()).is_some()
+                 } else if self.0 == MOB_EFFECT_REGISTRY {
+                     find_mob_effect(id).is_some()
+                 } else {
+diff --git a/crates/pumpkin-core/src/command/argument_types/resource_key.rs b/crates/pumpkin-core/src/command/argument_types/resource_key.rs
+index 0f5d711e2..7843a8357 100644
+--- a/crates/pumpkin-core/src/command/argument_types/resource_key.rs
++++ b/crates/pumpkin-core/src/command/argument_types/resource_key.rs
+@@ -124,8 +124,7 @@ impl ResourceKeyArgument {
+     ) -> Result<&'static pumpkin_data::biome::Biome, CommandSyntaxError> {
+         let resource_key: &ResourceKey =
+             Self::get_registry_key(context, name, BIOME_REGISTRY, &ERROR_INVALID_BIOME)?;
+-        let path = resource_key.identifier.path();
+-        pumpkin_data::biome::Biome::from_name(path).ok_or_else(|| {
++        pumpkin_data::biome_extra::by_name(&resource_key.identifier.to_string()).ok_or_else(|| {
+             ERROR_INVALID_BIOME
+                 .create_without_context(TextComponent::text(resource_key.identifier.to_string()))
+         })
+diff --git a/crates/pumpkin-core/src/command/commands/locate.rs b/crates/pumpkin-core/src/command/commands/locate.rs
+index 24bf0894a..fa280dedb 100644
+--- a/crates/pumpkin-core/src/command/commands/locate.rs
++++ b/crates/pumpkin-core/src/command/commands/locate.rs
+@@ -1,6 +1,5 @@
+ use std::borrow::Cow;
+ 
+-use pumpkin_data::biome::Biome;
+ use pumpkin_data::structures::{StructureKeys, StructurePlacementType, StructureSet};
+ use pumpkin_data::tag::{self, RegistryKey};
+ use pumpkin_data::translation;
+@@ -290,7 +289,7 @@ impl CommandExecutor for LocateBiomeExecutor {
+         let searched = context.get_argument::<ResourceOrTag>(ARG_BIOME)?.clone();
+ 
+         let targets: FxHashSet<u8> = match &searched {
+-            ResourceOrTag::Resource(id) => Biome::from_name(id.path())
++            ResourceOrTag::Resource(id) => pumpkin_data::biome_extra::by_name(&id.to_string())
+                 .map(|biome| biome.id)
+                 .into_iter()
+                 .collect(),
+@@ -298,7 +297,7 @@ impl CommandExecutor for LocateBiomeExecutor {
+                 tag::get_tag_values(RegistryKey::WorldgenBiome, &id.to_string())
+                     .into_iter()
+                     .flatten()
+-                    .filter_map(|name| Biome::from_name(name))
++                    .filter_map(|name| pumpkin_data::biome_extra::by_name(name))
+                     .map(|biome| biome.id)
+                     .collect()
+             }
+diff --git a/crates/pumpkin-data/Cargo.toml b/crates/pumpkin-data/Cargo.toml
+index 006aa29bc..bde3eba34 100644
+--- a/crates/pumpkin-data/Cargo.toml
++++ b/crates/pumpkin-data/Cargo.toml
+@@ -169,6 +169,8 @@ slot_ranges = []
+ 
+ noise_parameter = []
+ biome = ["carver"]
++# Exposes `biome_extra::reset_for_tests` to other crates' tests.
++test-util = ["biome"]
+ chunk_status = []
+ entity_pose = []
+ entity_status = []
+diff --git a/crates/pumpkin-data/src/biome_extra.rs b/crates/pumpkin-data/src/biome_extra.rs
+index 8711ea612..d21f22a91 100644
+--- a/crates/pumpkin-data/src/biome_extra.rs
++++ b/crates/pumpkin-data/src/biome_extra.rs
+@@ -225,7 +225,8 @@ pub fn extras() -> Vec<&'static Biome> {
+         .collect()
+ }
+ 
+-#[cfg(test)]
++#[cfg(any(test, feature = "test-util"))]
++#[doc(hidden)]
+ pub fn reset_for_tests() {
+     entries().clear();
+     for slot in &EXTRA_BY_ID {
+diff --git a/crates/pumpkin-wasm-host/src/world.rs b/crates/pumpkin-wasm-host/src/world.rs
+index 7efcc50e8..4d81154bc 100644
+--- a/crates/pumpkin-wasm-host/src/world.rs
++++ b/crates/pumpkin-wasm-host/src/world.rs
+@@ -2606,8 +2606,8 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
+             .section
+             .get_rough_biome_absolute_y(pos.x as usize, pos.y, pos.z as usize)
+             .unwrap_or(0);
+-        let biome =
+-            pumpkin_data::biome::Biome::from_id(id).unwrap_or(&pumpkin_data::biome::Biome::PLAINS);
++        let biome = pumpkin_data::biome_extra::by_id(id)
++            .unwrap_or(&pumpkin_data::biome::Biome::THE_VOID);
+ 
+         Self::get_wit_biome(biome)
+     }
+diff --git a/crates/pumpkin-world/Cargo.toml b/crates/pumpkin-world/Cargo.toml
+index feabd36ae..4be7a6c45 100644
+--- a/crates/pumpkin-world/Cargo.toml
++++ b/crates/pumpkin-world/Cargo.toml
+@@ -54,6 +54,7 @@ rustc-hash.workspace = true
+ slotmap.workspace = true
+ 
+ [dev-dependencies]
++pumpkin-data = { workspace = true, features = ["test-util"] }
+ tempfile.workspace = true
+ criterion = { workspace = true, features = ["html_reports", "async_tokio"] }
+ 
+diff --git a/crates/pumpkin-world/src/biome/mod.rs b/crates/pumpkin-world/src/biome/mod.rs
+index 59114f30a..7162b570d 100644
+--- a/crates/pumpkin-world/src/biome/mod.rs
++++ b/crates/pumpkin-world/src/biome/mod.rs
+@@ -351,8 +351,7 @@ impl ActiveBiomeSupplier {
+     ) -> Self {
+         match source {
+             Some(crate::world_info::BiomeSource::Fixed { biome, .. }) => {
+-                let clean = biome.strip_prefix("minecraft:").unwrap_or(biome);
+-                let resolved = pumpkin_data::biome::Biome::from_name(clean)
++                let resolved = pumpkin_data::biome_extra::by_name(biome)
+                     .unwrap_or(&pumpkin_data::biome::Biome::PLAINS);
+                 Self::Fixed(FixedBiomeSupplier::new(resolved))
+             }
+diff --git a/crates/pumpkin-world/src/chunk/palette.rs b/crates/pumpkin-world/src/chunk/palette.rs
+index e007cee47..75f76113d 100644
+--- a/crates/pumpkin-world/src/chunk/palette.rs
++++ b/crates/pumpkin-world/src/chunk/palette.rs
+@@ -681,7 +681,7 @@ impl BiomePalette {
+             Self::Homogeneous(registry_id) => BeNetworkSerialization {
+                 bits_per_entry: 0,
+                 palette: NetworkPalette::Single(
+-                    pumpkin_data::biome::Biome::from_id(*registry_id)
++                    pumpkin_data::biome_extra::by_id(*registry_id)
+                         .map_or(1, |b| b.be_network_id),
+                 ),
+                 packed_data: Box::new([]),
+@@ -735,7 +735,7 @@ impl BiomePalette {
+                         data.palette
+                             .iter()
+                             .map(|&id| {
+-                                pumpkin_data::biome::Biome::from_id(id)
++                                pumpkin_data::biome_extra::by_id(id)
+                                     .map_or(1, |b| b.be_network_id)
+                             })
+                             .collect::<Vec<_>>()
+diff --git a/crates/pumpkin-world/src/chunk_system/generation_cache.rs b/crates/pumpkin-world/src/chunk_system/generation_cache.rs
+index 2c42d91a2..7c9b4dab5 100644
+--- a/crates/pumpkin-world/src/chunk_system/generation_cache.rs
++++ b/crates/pumpkin-world/src/chunk_system/generation_cache.rs
+@@ -471,7 +471,7 @@ impl GenerationCache for Cache {
+         match &self.chunks[(dx * self.size + dz) as usize] {
+             Chunk::Level(data) => {
+                 // Could this happen?
+-                Biome::from_id(
++                pumpkin_data::biome_extra::by_id(
+                     data.section
+                         .get_rough_biome_absolute_y(
+                             (biome_coords::to_block(biome_pos.x) & 15) as usize,
+diff --git a/crates/pumpkin-world/src/generation/feature_order.rs b/crates/pumpkin-world/src/generation/feature_order.rs
+index 1c556d5f9..92cfcc7ea 100644
+--- a/crates/pumpkin-world/src/generation/feature_order.rs
++++ b/crates/pumpkin-world/src/generation/feature_order.rs
+@@ -151,7 +151,8 @@ fn select_features_for_dimension(
+         if !allowed_biomes.contains(biome_id) {
+             continue;
+         }
+-        if let Some(features) = Biome::from_id(*biome_id).and_then(|biome| biome.features.get(step))
++        if let Some(features) =
++            pumpkin_data::biome_extra::by_id(*biome_id).and_then(|biome| biome.features.get(step))
+         {
+             selected.extend(features.iter().copied());
+         }
+diff --git a/crates/pumpkin-world/src/generation/generator/biome_finder.rs b/crates/pumpkin-world/src/generation/generator/biome_finder.rs
+index 50d157d23..85a86d0fb 100644
+--- a/crates/pumpkin-world/src/generation/generator/biome_finder.rs
++++ b/crates/pumpkin-world/src/generation/generator/biome_finder.rs
+@@ -33,8 +33,7 @@ pub fn find_closest_biome_3d(
+         WorldGenerator::Flat(flat) => {
+             // Superflat worlds use a single fixed biome everywhere, matching
+             // the resolution in `FlatGenerator::step_to_biomes`.
+-            let name = flat.biome.strip_prefix("minecraft:").unwrap_or(&flat.biome);
+-            let biome = Biome::from_name(name).unwrap_or(&Biome::PLAINS);
++            let biome = pumpkin_data::biome_extra::by_name(&flat.biome).unwrap_or(&Biome::PLAINS);
+             targets.contains(&biome.id).then_some((origin, biome))
+         }
+         WorldGenerator::Noise(generator) => find_in_noise_world(
+diff --git a/crates/pumpkin-world/src/generation/generator/flat.rs b/crates/pumpkin-world/src/generation/generator/flat.rs
+index 370532afb..990f00c08 100644
+--- a/crates/pumpkin-world/src/generation/generator/flat.rs
++++ b/crates/pumpkin-world/src/generation/generator/flat.rs
+@@ -30,8 +30,7 @@ impl FlatGenerator {
+     }
+ 
+     pub fn step_to_biomes(&self, chunk: &mut ProtoChunk) {
+-        let clean_biome = self.biome.strip_prefix("minecraft:").unwrap_or(&self.biome);
+-        let biome_id = pumpkin_data::chunk::Biome::from_name(clean_biome)
++        let biome_id = pumpkin_data::biome_extra::by_name(&self.biome)
+             .map_or(pumpkin_data::chunk::Biome::PLAINS.id, |b| b.id);
+         chunk.flat_biome_map.fill(biome_id);
+         chunk.stage = StagedChunkEnum::Biomes;
+diff --git a/crates/pumpkin-world/src/generation/generator/mod.rs b/crates/pumpkin-world/src/generation/generator/mod.rs
+index 2bb80333f..83ee8e56b 100644
+--- a/crates/pumpkin-world/src/generation/generator/mod.rs
++++ b/crates/pumpkin-world/src/generation/generator/mod.rs
+@@ -777,11 +777,8 @@ impl WorldGenerator {
+                 }
+             }
+             Self::Flat(flat_gen) => {
+-                let name = flat_gen
+-                    .biome
+-                    .strip_prefix("minecraft:")
+-                    .unwrap_or(&flat_gen.biome);
+-                let id = Biome::from_name(name).map_or(Biome::PLAINS.id, |b| b.id);
++                let id = pumpkin_data::biome_extra::by_name(&flat_gen.biome)
++                    .map_or(Biome::PLAINS.id, |b| b.id);
+                 out.fill(id);
+             }
+             Self::Custom(_) => out.fill(Biome::PLAINS.id),
+@@ -1021,7 +1018,7 @@ impl VanillaGenerator {
+         let uniform_carvers = {
+             let mut iter = possible_biomes
+                 .iter()
+-                .filter_map(|&id| pumpkin_data::chunk::Biome::from_id(id as u8).map(|b| b.carvers));
++                .filter_map(|&id| pumpkin_data::biome_extra::by_id(id as u8).map(|b| b.carvers));
+             iter.next().map_or(Some(&[][..]), |first| {
+                 iter.all(|carvers| {
+                     std::ptr::eq(first, carvers)
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk.rs b/crates/pumpkin-world/src/generation/proto_chunk.rs
+index b7a879e76..f2f40030b 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk.rs
+@@ -1266,7 +1266,7 @@ impl ProtoChunk {
+     #[inline]
+     #[must_use]
+     pub fn get_biome(&self, x: i32, y: i32, z: i32) -> &'static Biome {
+-        Biome::from_id(self.get_biome_id(x, y, z)).unwrap_or(&Biome::PLAINS)
++        pumpkin_data::biome_extra::by_id(self.get_biome_id(x, y, z)).unwrap_or(&Biome::PLAINS)
+     }
+ 
+     #[inline]
+@@ -1672,7 +1672,8 @@ impl ProtoChunk {
+ 
+     #[must_use]
+     pub fn get_terrain_gen_biome(&self, x: i32, y: i32, z: i32) -> &'static Biome {
+-        Biome::from_id(self.get_terrain_gen_biome_id(x, y, z)).unwrap_or(&Biome::PLAINS)
++        pumpkin_data::biome_extra::by_id(self.get_terrain_gen_biome_id(x, y, z))
++            .unwrap_or(&Biome::PLAINS)
+     }
+ 
+     #[expect(clippy::too_many_lines)]
+@@ -1830,7 +1831,7 @@ impl ProtoChunk {
+ 
+                     terrain_cache.terrain_builder.place_iceberg(
+                         self,
+-                        Biome::from_id(this_biome).unwrap_or(&Biome::PLAINS),
++                        pumpkin_data::biome_extra::by_id(this_biome).unwrap_or(&Biome::PLAINS),
+                         x,
+                         z,
+                         surface_estimate,
+diff --git a/crates/pumpkin-world/src/generation/surface/mod.rs b/crates/pumpkin-world/src/generation/surface/mod.rs
+index 7d5b30d96..7dc998dc6 100644
+--- a/crates/pumpkin-world/src/generation/surface/mod.rs
++++ b/crates/pumpkin-world/src/generation/surface/mod.rs
+@@ -265,7 +265,7 @@ impl<'a> MaterialRuleContext<'a> {
+         }
+         let biome = if let Some(surface_biomes) = self.surface_biomes {
+             if let Some(single_id) = surface_biomes.single_biome() {
+-                Biome::from_id(single_id).unwrap_or(&Biome::PLAINS)
++                pumpkin_data::biome_extra::by_id(single_id).unwrap_or(&Biome::PLAINS)
+             } else {
+                 let Some(biome_id) = chunk.get_terrain_gen_biome_id_from_neighborhood(
+                     surface_biomes,
+@@ -275,7 +275,7 @@ impl<'a> MaterialRuleContext<'a> {
+                 ) else {
+                     panic!("surface biome neighborhood must cover fuzzy biome lookup");
+                 };
+-                Biome::from_id(biome_id).unwrap_or(&Biome::PLAINS)
++                pumpkin_data::biome_extra::by_id(biome_id).unwrap_or(&Biome::PLAINS)
+             }
+         } else {
+             chunk.get_terrain_gen_biome(self.block_pos_x, self.block_pos_y, self.block_pos_z)
+diff --git a/crates/pumpkin-world/src/level.rs b/crates/pumpkin-world/src/level.rs
+index 9e374de15..5ddb3ca0a 100644
+--- a/crates/pumpkin-world/src/level.rs
++++ b/crates/pumpkin-world/src/level.rs
+@@ -1532,7 +1532,7 @@ impl Level {
+     pub fn get_rough_biome(&self, position: &BlockPos) -> &'static Biome {
+         self.get_rough_biome_id(position)
+             .map_or(&Biome::THE_VOID, |id| {
+-                Biome::from_id(id).unwrap_or(&Biome::PLAINS)
++                pumpkin_data::biome_extra::by_id(id).unwrap_or(&Biome::PLAINS)
+             })
+     }
+ 
+@@ -1565,7 +1565,7 @@ impl Level {
+         if target != origin
+             && let Some(neighbor) = self.read_chunk_sync(&target, Arc::clone)
+         {
+-            return Biome::from_id(
++            return pumpkin_data::biome_extra::by_id(
+                 neighbor
+                     .section
+                     .get_noise_biome_quart(quart.x, quart.y, quart.z)?,
+@@ -1575,7 +1575,7 @@ impl Level {
+         // CachedChunkBiomeResolver extends the nearest edge for unloaded neighbors.
+         let x = origin.x << 2;
+         let z = origin.y << 2;
+-        Biome::from_id(chunk.section.get_noise_biome_quart(
++        pumpkin_data::biome_extra::by_id(chunk.section.get_noise_biome_quart(
+             quart.x.clamp(x, x + 3),
+             quart.y,
+             quart.z.clamp(z, z + 3),
