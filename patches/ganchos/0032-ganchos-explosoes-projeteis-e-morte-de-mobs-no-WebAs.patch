@@ -274,7 +274,7 @@ index f1db11a8c..4a2dd8756 100644
      fn cleanup_event(&self, state: &mut PluginHostState) {
          cleanup_player(state, &self.player);
 diff --git a/crates/pumpkin-wasm-host/src/events/entity.rs b/crates/pumpkin-wasm-host/src/events/entity.rs
-index 6dece2d05..4039c5c53 100644
+index 3d907dfcf..3320268e1 100644
 --- a/crates/pumpkin-wasm-host/src/events/entity.rs
 +++ b/crates/pumpkin-wasm-host/src/events/entity.rs
 @@ -26,6 +26,7 @@ use crate::{
@@ -285,7 +285,7 @@ index 6dece2d05..4039c5c53 100644
          EntityDismountEvent as EntityDismountEventData,
          EntityDropItemEvent as EntityDropItemEventData, EntityDyeEvent as EntityDyeEventData,
          EntityEnterBlockEvent as EntityEnterBlockEventData,
-@@ -95,6 +96,7 @@ use pumpkin_core::plugin::entity::{
+@@ -96,6 +97,7 @@ use pumpkin_core::plugin::entity::{
      entity_damage_by_block::EntityDamageByBlockEvent,
      entity_damage_by_entity::EntityDamageByEntityEvent,
      entity_death::{EntityDeathEvent, PlayerDeathEvent},
@@ -293,7 +293,7 @@ index 6dece2d05..4039c5c53 100644
      entity_drop_item::EntityDropItemEvent,
      entity_enter_block::EntityEnterBlockEvent,
      entity_exhaustion::EntityExhaustionEvent,
-@@ -178,11 +180,52 @@ impl ToFromWasmEvent for EntityDeathEvent {
+@@ -179,11 +181,52 @@ impl ToFromWasmEvent for EntityDeathEvent {
          Self::Wit {
              entity_id: self.entity_id,
              dropped_exp: self.dropped_exp,

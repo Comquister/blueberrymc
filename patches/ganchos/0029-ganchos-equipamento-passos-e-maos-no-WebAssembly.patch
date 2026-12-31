@@ -21,11 +21,11 @@ Claude-Session: https://claude.ai/code/session_01DXommRB2TZC17voKWsTofg
  crates/pumpkin-wasm-host/src/context.rs       |   4 +
  .../pumpkin-wasm-host/src/events/cleanup.rs   |  14 +++
  .../src/events/enchantment.rs                 |  15 +--
- crates/pumpkin-wasm-host/src/events/entity.rs |  68 ++++++++++-
+ crates/pumpkin-wasm-host/src/events/entity.rs |  69 ++++++++++-
  crates/pumpkin-wasm-host/src/events/mod.rs    |  24 ++++
  crates/pumpkin-wasm-host/src/living_entity.rs |  17 +++
  crates/pumpkin-wasm-host/src/player.rs        |   9 ++
- 15 files changed, 361 insertions(+), 20 deletions(-)
+ 15 files changed, 362 insertions(+), 20 deletions(-)
  create mode 100644 crates/pumpkin-core/src/plugin/api/events/entity/entity_equipment_change.rs
  create mode 100644 crates/pumpkin-core/src/plugin/api/events/entity/entity_step.rs
 
@@ -521,7 +521,7 @@ index 64399932d..47c6631d7 100644
      type Wit = PrepareItemEnchantEventData;
  
 diff --git a/crates/pumpkin-wasm-host/src/events/entity.rs b/crates/pumpkin-wasm-host/src/events/entity.rs
-index f49db8ff3..6dece2d05 100644
+index f49db8ff3..3d907dfcf 100644
 --- a/crates/pumpkin-wasm-host/src/events/entity.rs
 +++ b/crates/pumpkin-wasm-host/src/events/entity.rs
 @@ -4,10 +4,13 @@ use tokio::sync::Mutex;
@@ -541,15 +541,17 @@ index f49db8ff3..6dece2d05 100644
      pumpkin::plugin::event::{
          AreaEffectCloudApplyEvent as AreaEffectCloudApplyEventData,
          ArrowBodyCountChangeEvent as ArrowBodyCountChangeEventData,
-@@ -27,6 +30,7 @@ use crate::{
+@@ -27,7 +30,9 @@ use crate::{
          EntityDropItemEvent as EntityDropItemEventData, EntityDyeEvent as EntityDyeEventData,
          EntityEnterBlockEvent as EntityEnterBlockEventData,
          EntityEnterLoveModeEvent as EntityEnterLoveModeEventData,
 +        EntityEquipmentChangeEvent as EntityEquipmentChangeEventData,
          EntityExhaustionEvent as EntityExhaustionEventData,
++        EntityStepEvent as EntityStepEventData,
          EntityExplodeEvent as EntityExplodeEventData,
          EntityInteractEvent as EntityInteractEventData,
-@@ -1041,6 +1045,64 @@ impl ToFromWasmEvent for EntityDropItemEvent {
+         EntityKnockbackByEntityEvent as EntityKnockbackByEntityEventData,
+@@ -1041,6 +1046,64 @@ impl ToFromWasmEvent for EntityDropItemEvent {
      }
  }
  
