@@ -8,8 +8,16 @@ git -C Pumpkin merge-base --is-ancestor "$base" HEAD || {
   echo "Pumpkin/ is not based on $base." >&2
   exit 1
 }
-rm -f patches/*.patch
-git -C Pumpkin -c core.autocrlf=false format-patch -q --zero-commit --no-signature "$base"..HEAD -o "$root/patches"
+rm -rf patches
+tmp=$(mktemp -d)
+git -C Pumpkin -c core.autocrlf=false format-patch -q --zero-commit --no-signature "$base"..HEAD -o "$tmp"
+# Sort into category folders by the word after the number (0003-ganchos-...).
+for f in "$tmp"/*.patch; do
+  b=$(basename "$f"); c=$(echo "$b" | cut -d- -f2)
+  case $c in ganchos | desempenho | motor | correcoes) ;; *) c=outros ;; esac
+  mkdir -p "patches/$c"; mv "$f" "patches/$c/$b"
+done
+rmdir "$tmp"
 # PATCHES.md: one section per category, listing what each patch contains.
 {
   printf '# Patches\n\nGerado por `scripts/rebuild.sh`; não edite à mão.\n'
@@ -26,4 +34,4 @@ git -C Pumpkin -c core.autocrlf=false format-patch -q --zero-commit --no-signatu
   done
 } > PATCHES.md
 
-echo "Wrote $(ls patches | wc -l) patches"
+echo "Wrote $(find patches -name "*.patch" | wc -l) patches"
