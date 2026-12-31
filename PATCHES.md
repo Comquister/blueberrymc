@@ -68,6 +68,14 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: copiar texto, remetente console e tipo Item no WebAssembly
+
+- feat(wasm): text-component clone, also as Clone in the plugin API
+- feat(wasm): CommandSender::console(), the console as a command sender
+- feat(wasm): Item registry data (get-item, get-item-by-id, Item::from_registry_key and from_id)
+
+Claude-Session: https://claude.ai/code/session_01DXommQU3NCQSm35ooA57Hb
+
 ## desempenho
 
 ### desempenho: chunks e mundo
