@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Comquister <77806985+Comquister@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 14:02:16 -0300
-Subject: [PATCH 06/17] desempenho: entidades e geracao
+Subject: [PATCH 06/16] desempenho: entidades e geracao
 
 - perf(entity): search the entities of the wanted type when that list is shorter
 - perf(entity): swap the entity list and its index together
