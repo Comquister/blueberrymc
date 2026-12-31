@@ -60,6 +60,14 @@ Gerado por `scripts/rebuild.sh`; não edite à mão.
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: cliente pronto, skin e regras no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hears when a player's client has finished loading
+- feat(wasm): a WebAssembly plugin hears the steps of a change of a player's skin
+- feat(wasm): a WebAssembly plugin hears when the game rules of a world change
+
+Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
+
 ## desempenho
 
 ### desempenho: chunks e mundo
