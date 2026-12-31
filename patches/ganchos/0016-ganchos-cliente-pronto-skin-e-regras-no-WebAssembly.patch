@@ -1,0 +1,486 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Comquister <77806985+Comquister@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:55:51 +0000
+Subject: [PATCH 16/16] ganchos: cliente pronto, skin e regras no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hears when a player's client has finished loading
+- feat(wasm): a WebAssembly plugin hears the steps of a change of a player's skin
+- feat(wasm): a WebAssembly plugin hears when the game rules of a world change
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
+---
+ crates/pumpkin-core/src/hooks.rs              | 61 +++++++++++++++++++
+ .../src/plugin/api/events/player/mod.rs       |  4 ++
+ .../events/player/player_profile_change.rs    | 26 ++++++++
+ .../plugin/api/events/player/player_ready.rs  | 21 +++++++
+ .../api/events/world/game_rules_change.rs     | 11 ++++
+ .../src/plugin/api/events/world/mod.rs        |  2 +
+ crates/pumpkin-plugin-api/src/events/kinds.rs |  3 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      | 37 +++++++++++
+ crates/pumpkin-wasm-host/src/context.rs       |  6 ++
+ .../pumpkin-wasm-host/src/events/cleanup.rs   | 18 ++++++
+ crates/pumpkin-wasm-host/src/events/mod.rs    | 15 +++++
+ crates/pumpkin-wasm-host/src/events/player.rs | 52 ++++++++++++++++
+ crates/pumpkin-wasm-host/src/events/world.rs  | 18 ++++++
+ 13 files changed, 274 insertions(+)
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/player/player_profile_change.rs
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/player/player_ready.rs
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/world/game_rules_change.rs
+
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index caa6ba795..269b60aac 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -240,11 +240,61 @@ pub static GAME_RULES: Slot<GameRulesChanged> = Slot::new();
+ /// Tells the game rule hook, if one is installed, of a change in `world`.
+ pub fn game_rules_changed(world: &World) {
+     GAME_RULES.with(|hook| hook(world));
++    let Some(server) = world.server.upgrade() else {
++        return;
++    };
++    if !server
++        .plugin_manager
++        .has_handlers::<crate::plugin::world::GameRulesChangeEvent>()
++    {
++        return;
++    }
++    // The dispatch is queued: this runs on whatever thread made the change, with its locks held.
++    let Some(world) = server
++        .worlds
++        .load()
++        .iter()
++        .find(|candidate| candidate.uuid == world.uuid)
++        .cloned()
++    else {
++        return;
++    };
++    queue_event(&server, crate::plugin::world::GameRulesChangeEvent { world });
++}
++
++/// Hands `event` to the plugins from a task of the server, so the caller never waits for them.
++fn queue_event<E: crate::plugin::Payload + 'static>(server: &Arc<crate::server::Server>, event: E) {
++    let server = server.clone();
++    let runtime = server.runtime.clone();
++    runtime.spawn(async move {
++        server.plugin_manager.fire(&server, event).await;
++    });
++}
++
++/// `player` as the `Arc` the world holds, with the server it plays on, when a plugin handles `E`.
++fn player_to_tell<E: crate::plugin::Payload + 'static>(
++    player: &Player,
++) -> Option<(Arc<crate::server::Server>, Arc<Player>)> {
++    let world = player.world();
++    let server = world.server.upgrade()?;
++    if !server.plugin_manager.has_handlers::<E>() {
++        return None;
++    }
++    // Right after a reconnect this can be the new connection's player.
++    let player = world
++        .get_player_by_uuid(player.gameprofile.id)
++        .filter(|found| std::ptr::eq(Arc::as_ptr(found), player))?;
++    Some((server, player))
+ }
+ 
+ /// Tells the ready hook, if one is installed, that `player` finished loading.
+ pub fn player_ready(player: &Player) {
+     READY.with(|hook| hook(player));
++    if let Some((server, player)) =
++        player_to_tell::<crate::plugin::player::PlayerReadyEvent>(player)
++    {
++        queue_event(&server, crate::plugin::player::PlayerReadyEvent { player });
++    }
+ }
+ 
+ pub static PROFILE: Slot<ProfileChanged> = Slot::new();
+@@ -253,6 +303,17 @@ pub static OWN_REBUILD: Slot<OwnRebuild> = Slot::new();
+ /// Tells the profile hook, if one is installed, of a step of a profile change.
+ pub fn profile_changed(player: &Arc<Player>, step: ProfileStep) {
+     PROFILE.with(|hook| hook(player, step));
++    if let Some((server, _)) =
++        player_to_tell::<crate::plugin::player::PlayerProfileChangeEvent>(player)
++    {
++        queue_event(
++            &server,
++            crate::plugin::player::PlayerProfileChangeEvent {
++                player: player.clone(),
++                step,
++            },
++        );
++    }
+ }
+ 
+ #[must_use]
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+index 61c24ffd5..628d4d0b7 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+@@ -54,6 +54,8 @@ pub mod player_pick_block;
+ pub mod player_pickup_arrow;
+ pub mod player_portal;
+ pub mod player_pre_login;
++pub mod player_profile_change;
++pub mod player_ready;
+ pub mod player_recipe_book_click;
+ pub mod player_recipe_book_settings_change;
+ pub mod player_recipe_discover;
+@@ -133,6 +135,8 @@ pub use player_pick_block::*;
+ pub use player_pickup_arrow::*;
+ pub use player_portal::*;
+ pub use player_pre_login::*;
++pub use player_profile_change::*;
++pub use player_ready::*;
+ pub use player_recipe_book_click::*;
+ pub use player_recipe_book_settings_change::*;
+ pub use player_recipe_discover::*;
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/player_profile_change.rs b/crates/pumpkin-core/src/plugin/api/events/player/player_profile_change.rs
+new file mode 100644
+index 000000000..1d3aced59
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/player/player_profile_change.rs
+@@ -0,0 +1,26 @@
++use pumpkin_macros::Event;
++use std::sync::Arc;
++
++use super::PlayerEvent;
++use crate::entity::player::Player;
++use crate::hooks::ProfileStep;
++
++/// A step of a change of the player's profile properties (their skin).
++///
++/// A change that shows to the other players comes as [`ProfileStep::Changed`]; when the player's
++/// own client has to build its player again it comes as [`ProfileStep::Rebuilding`] and then as
++/// [`ProfileStep::Rebuilt`].
++#[derive(Event, Clone)]
++pub struct PlayerProfileChangeEvent {
++    /// The player whose profile changes.
++    pub player: Arc<Player>,
++
++    /// Where the change stands.
++    pub step: ProfileStep,
++}
++
++impl PlayerEvent for PlayerProfileChangeEvent {
++    fn get_player(&self) -> &Arc<Player> {
++        &self.player
++    }
++}
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/player_ready.rs b/crates/pumpkin-core/src/plugin/api/events/player/player_ready.rs
+new file mode 100644
+index 000000000..926ef279d
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/player/player_ready.rs
+@@ -0,0 +1,21 @@
++use pumpkin_macros::Event;
++use std::sync::Arc;
++
++use super::PlayerEvent;
++use crate::entity::player::Player;
++
++/// Fired once per session, when the player's client has said it finished loading the world.
++///
++/// What the join event cannot say: a client that has not loaded yet misses what it is sent, so
++/// anything meant for the screen waits for this.
++#[derive(Event, Clone)]
++pub struct PlayerReadyEvent {
++    /// The player whose client is ready.
++    pub player: Arc<Player>,
++}
++
++impl PlayerEvent for PlayerReadyEvent {
++    fn get_player(&self) -> &Arc<Player> {
++        &self.player
++    }
++}
+diff --git a/crates/pumpkin-core/src/plugin/api/events/world/game_rules_change.rs b/crates/pumpkin-core/src/plugin/api/events/world/game_rules_change.rs
+new file mode 100644
+index 000000000..e79758745
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/world/game_rules_change.rs
+@@ -0,0 +1,11 @@
++use crate::world::World;
++use pumpkin_macros::Event;
++use std::sync::Arc;
++
++/// Fired after the game rules of a world changed (`/gamerule`, the client's game rule screen, the
++/// management server or a plugin). The dimensions that share the level data changed with it.
++#[derive(Event, Clone)]
++pub struct GameRulesChangeEvent {
++    /// The world the change was made in.
++    pub world: Arc<World>,
++}
+diff --git a/crates/pumpkin-core/src/plugin/api/events/world/mod.rs b/crates/pumpkin-core/src/plugin/api/events/world/mod.rs
+index 403d721bb..1a15e1863 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/world/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/world/mod.rs
+@@ -1,6 +1,7 @@
+ pub mod async_structure_generate;
+ pub mod async_structure_spawn;
+ pub mod chunk_load;
++pub mod game_rules_change;
+ pub mod chunk_populate;
+ pub mod chunk_save;
+ pub mod chunk_send;
+@@ -22,6 +23,7 @@ pub mod world_save;
+ pub use async_structure_generate::*;
+ pub use async_structure_spawn::*;
+ pub use chunk_load::*;
++pub use game_rules_change::*;
+ pub use chunk_populate::*;
+ pub use chunk_save::*;
+ pub use chunk_send::*;
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index e49df05f5..d73ee7e0a 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -108,6 +108,9 @@ event_kinds! {
+         EntitiesLoadEvent => EntitiesLoad, get_entities_load, set_entities_load;
+         EntitiesUnloadEvent => EntitiesUnload, get_entities_unload, set_entities_unload;
+         TimeSkipEvent => TimeSkip, get_time_skip, set_time_skip;
++        PlayerReadyEvent => PlayerReady, get_player_ready, set_player_ready;
++        PlayerProfileChangeEvent => PlayerProfileChange, get_player_profile_change, set_player_profile_change;
++        GameRulesChangeEvent => GameRulesChange, get_game_rules_change, set_game_rules_change;
+         WorldInitEvent => WorldInit, get_world_init, set_world_init;
+         InventoryOpenEvent => InventoryOpen, get_inventory_open, set_inventory_open;
+         InventoryDragEvent => InventoryDrag, get_inventory_drag, set_inventory_drag;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index d4587d1f1..24a944348 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -1849,6 +1849,31 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// The player's client has said it finished loading the world, once per session.
++    record player-ready-event {
++        player: player
++    }
++
++    /// Where a change of a player's profile properties (their skin) stands.
++    enum profile-step {
++        /// The properties changed and the other players were shown the new ones.
++        changed,
++        /// The player's own client is about to be told to build its player again.
++        rebuilding,
++        /// It was told: what rode the old model, and what the client forgets on a respawn, is gone.
++        rebuilt,
++    }
++
++    record player-profile-change-event {
++        player: player,
++        step: profile-step
++    }
++
++    /// The game rules of a world changed; the dimensions that share its level data changed with it.
++    record game-rules-change-event {
++        target-world: %world
++    }
++
+     record world-init-event {
+         target-world: %world
+     }
+@@ -2203,6 +2228,9 @@ interface event {
+         structure-grow,
+         time-skip,
+         world-init,
++        player-ready,
++        player-profile-change,
++        game-rules-change,
+         world-save,
+         inventory-open,
+         inventory-drag,
+@@ -2725,6 +2753,15 @@ interface event {
+         get-time-skip: func() -> result<time-skip-event>;
+         set-time-skip: func(data: time-skip-event) -> result;
+ 
++        get-player-ready: func() -> result<player-ready-event>;
++        set-player-ready: func(data: player-ready-event) -> result;
++
++        get-player-profile-change: func() -> result<player-profile-change-event>;
++        set-player-profile-change: func(data: player-profile-change-event) -> result;
++
++        get-game-rules-change: func() -> result<game-rules-change-event>;
++        set-game-rules-change: func(data: game-rules-change-event) -> result;
++
+         get-world-init: func() -> result<world-init-event>;
+         set-world-init: func(data: world-init-event) -> result;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index a256ef630..d981209d2 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -225,6 +225,8 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+             player_pickup_arrow::PlayerPickupArrowEvent,
+             player_portal::PlayerPortalEvent,
+             player_pre_login::PlayerPreLoginEvent,
++            player_profile_change::PlayerProfileChangeEvent,
++            player_ready::PlayerReadyEvent,
+             player_recipe_book_click::PlayerRecipeBookClickEvent,
+             player_recipe_book_settings_change::PlayerRecipeBookSettingsChangeEvent,
+             player_recipe_discover::PlayerRecipeDiscoverEvent,
+@@ -298,6 +300,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+             structure_grow::StructureGrowEvent,
+             time_skip::TimeSkipEvent,
+             weather_change::{ThunderChangeEvent, WeatherChangeEvent},
++            game_rules_change::GameRulesChangeEvent,
+             world_init::WorldInitEvent,
+             world_load::{WorldLoadEvent, WorldUnloadEvent},
+             world_save::WorldSaveEvent,
+@@ -618,6 +621,9 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         EventType::TimeSkip => TimeSkipEvent::get_name_static(),
+         EventType::ThunderChange => ThunderChangeEvent::get_name_static(),
+         EventType::WeatherChange => WeatherChangeEvent::get_name_static(),
++        EventType::PlayerReady => PlayerReadyEvent::get_name_static(),
++        EventType::PlayerProfileChange => PlayerProfileChangeEvent::get_name_static(),
++        EventType::GameRulesChange => GameRulesChangeEvent::get_name_static(),
+         EventType::WorldInit => WorldInitEvent::get_name_static(),
+         EventType::WorldLoad => WorldLoadEvent::get_name_static(),
+         EventType::WorldUnload => WorldUnloadEvent::get_name_static(),
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index b0bdb0ea9..ab819b00c 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -709,6 +709,24 @@ impl CleanupEvent for wit_event::TimeSkipEvent {
+     fn cleanup_event(&self, _state: &mut PluginHostState) {}
+ }
+ 
++impl CleanupEvent for wit_event::PlayerReadyEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_player(state, &self.player);
++    }
++}
++
++impl CleanupEvent for wit_event::PlayerProfileChangeEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_player(state, &self.player);
++    }
++}
++
++impl CleanupEvent for wit_event::GameRulesChangeEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_world(state, &self.target_world);
++    }
++}
++
+ impl CleanupEvent for wit_event::WorldInitEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_world(state, &self.target_world);
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index 67f92db8d..1f5cd881b 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -755,6 +755,21 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_time_skip,
+         set_time_skip
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::player::PlayerReadyEvent,
++        get_player_ready,
++        set_player_ready
++    );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::player::PlayerProfileChangeEvent,
++        get_player_profile_change,
++        set_player_profile_change
++    );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::world::GameRulesChangeEvent,
++        get_game_rules_change,
++        set_game_rules_change
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::world::WorldInitEvent,
+         get_world_init,
+diff --git a/crates/pumpkin-wasm-host/src/events/player.rs b/crates/pumpkin-wasm-host/src/events/player.rs
+index 7541e620a..83637f921 100644
+--- a/crates/pumpkin-wasm-host/src/events/player.rs
++++ b/crates/pumpkin-wasm-host/src/events/player.rs
+@@ -2087,6 +2087,58 @@ impl ToFromWasmEvent for PlayerChunkWatchEvent {
+     }
+ }
+ 
++impl ToFromWasmEvent for pumpkin_core::plugin::events::player::PlayerReadyEvent {
++    type Wit = crate::pumpkin::plugin::event::PlayerReadyEvent;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let player = state
++            .add(self.player.clone())
++            .expect("failed to add player resource");
++        Self::Wit { player }
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            player: consume_player(state, &data.player),
++        }
++    }
++}
++
++impl ToFromWasmEvent for pumpkin_core::plugin::events::player::PlayerProfileChangeEvent {
++    type Wit = crate::pumpkin::plugin::event::PlayerProfileChangeEvent;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        use crate::pumpkin::plugin::event::ProfileStep as Wasm;
++        use pumpkin_core::hooks::ProfileStep;
++
++        let player = state
++            .add(self.player.clone())
++            .expect("failed to add player resource");
++        Self::Wit {
++            player,
++            step: match self.step {
++                ProfileStep::Changed => Wasm::Changed,
++                ProfileStep::Rebuilding => Wasm::Rebuilding,
++                ProfileStep::Rebuilt => Wasm::Rebuilt,
++            },
++        }
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        use crate::pumpkin::plugin::event::ProfileStep as Wasm;
++        use pumpkin_core::hooks::ProfileStep;
++
++        Self {
++            player: consume_player(state, &data.player),
++            step: match data.step {
++                Wasm::Changed => ProfileStep::Changed,
++                Wasm::Rebuilding => ProfileStep::Rebuilding,
++                Wasm::Rebuilt => ProfileStep::Rebuilt,
++            },
++        }
++    }
++}
++
+ impl ToFromWasmEvent for PlayerShowEntityEvent {
+     type Wit = PlayerShowEntityEventData;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/events/world.rs b/crates/pumpkin-wasm-host/src/events/world.rs
+index fdcd9540c..080c67f54 100644
+--- a/crates/pumpkin-wasm-host/src/events/world.rs
++++ b/crates/pumpkin-wasm-host/src/events/world.rs
+@@ -612,6 +612,24 @@ impl ToFromWasmEvent for pumpkin_core::plugin::api::events::world::time_skip::Ti
+     }
+ }
+ 
++impl ToFromWasmEvent for pumpkin_core::plugin::api::events::world::GameRulesChangeEvent {
++    type Wit = crate::pumpkin::plugin::event::GameRulesChangeEvent;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let target_world = state
++            .add(self.world.clone())
++            .expect("failed to add world resource");
++
++        Self::Wit { target_world }
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            world: consume_world(state, &data.target_world),
++        }
++    }
++}
++
+ impl ToFromWasmEvent for pumpkin_core::plugin::api::events::world::world_init::WorldInitEvent {
+     type Wit = crate::pumpkin::plugin::event::WorldInitEvent;
+ 
