@@ -1,0 +1,332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:19:23 +0000
+Subject: [PATCH 17/17] ganchos: inventario inteiro no WebAssembly
+
+- feat(wasm): a WebAssembly plugin copies a player's whole inventory and puts it back
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommTZQQV6VtTPxaqG9xy
+---
+ .../src/player/inventory_state.rs             | 102 ++++++++++++++++++
+ crates/pumpkin-inventory/src/player/mod.rs    |   1 +
+ crates/pumpkin-plugin-wit/v0.2/inventory.wit  |  12 +++
+ crates/pumpkin-wasm-host/src/bindings.rs      |   1 +
+ crates/pumpkin-wasm-host/src/inventory.rs     | 100 ++++++++++++++---
+ crates/pumpkin-wasm-host/src/lib.rs           |   3 +
+ 6 files changed, 202 insertions(+), 17 deletions(-)
+ create mode 100644 crates/pumpkin-inventory/src/player/inventory_state.rs
+
+diff --git a/crates/pumpkin-inventory/src/player/inventory_state.rs b/crates/pumpkin-inventory/src/player/inventory_state.rs
+new file mode 100644
+index 000000000..ddd402ee3
+--- /dev/null
++++ b/crates/pumpkin-inventory/src/player/inventory_state.rs
+@@ -0,0 +1,102 @@
++//! A copy of everything a player holds, to put back later.
++
++use super::player_inventory::PlayerInventory;
++use pumpkin_data::item_stack::ItemStack;
++
++/// Every slot of a [`PlayerInventory`] (main, armor, off hand) and the item on the cursor.
++///
++/// The stacks are kept as they are, not serialized, so no component is lost. The
++/// crafting grid and the selected hotbar slot are not part of it.
++#[derive(Clone)]
++pub struct InventoryState {
++    slots: [ItemStack; Self::SLOTS],
++    cursor: ItemStack,
++}
++
++impl InventoryState {
++    /// The 36 main slots, the four armor slots and the off hand.
++    const SLOTS: usize = PlayerInventory::OFF_HAND_SLOT + 1;
++
++    #[must_use]
++    pub fn capture(inventory: &PlayerInventory, cursor: ItemStack) -> Self {
++        Self {
++            slots: std::array::from_fn(|slot| inventory.get_slot(slot)),
++            cursor,
++        }
++    }
++
++    /// Writes every slot back, empty ones included, and returns the cursor's item for
++    /// the caller to put on the screen. Nothing is sent to the client.
++    #[must_use]
++    pub fn restore(&self, inventory: &PlayerInventory) -> ItemStack {
++        for (slot, stack) in self.slots.iter().enumerate() {
++            inventory.set_slot(slot, stack.clone());
++        }
++        self.cursor.clone()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::build_equipment_slots;
++    use crate::entity_equipment::EntityEquipment;
++    use pumpkin_data::item::Item;
++    use std::sync::{Arc, Mutex};
++
++    fn inventory() -> PlayerInventory {
++        PlayerInventory::new(
++            Arc::new(Mutex::new(EntityEquipment::new())),
++            Arc::new(build_equipment_slots()),
++        )
++    }
++
++    fn named(item: &'static Item, count: u8, name: &str) -> ItemStack {
++        let mut stack = ItemStack::new(count, item);
++        stack.set_custom_name(name.to_string());
++        stack.set_custom_data("plugin", "key", pumpkin_nbt::tag::NbtTag::Int(7));
++        stack
++    }
++
++    fn same(a: &ItemStack, b: &ItemStack) -> bool {
++        a.item_count == b.item_count && a.are_items_and_components_equal(b)
++    }
++
++    #[test]
++    fn restore_puts_back_every_slot_and_the_cursor_with_components() {
++        let inv = inventory();
++        let slots = [0, 35, 36, 37, 38, 39, PlayerInventory::OFF_HAND_SLOT];
++        for slot in slots {
++            inv.set_slot(slot, named(&Item::ARROW, slot as u8 + 1, "kept"));
++        }
++        let cursor = named(&Item::APPLE, 3, "held");
++        let state = InventoryState::capture(&inv, cursor.clone());
++
++        for slot in slots {
++            inv.set_slot(slot, ItemStack::EMPTY.clone());
++        }
++        let restored_cursor = state.restore(&inv);
++
++        for slot in slots {
++            let expected = named(&Item::ARROW, slot as u8 + 1, "kept");
++            assert!(same(&inv.get_slot(slot), &expected), "slot {slot}");
++        }
++        assert!(same(&restored_cursor, &cursor));
++    }
++
++    #[test]
++    fn restore_empties_slots_that_were_empty() {
++        let inv = inventory();
++        let state = InventoryState::capture(&inv, ItemStack::EMPTY.clone());
++        for slot in [5, 39, PlayerInventory::OFF_HAND_SLOT] {
++            inv.set_slot(slot, ItemStack::new(1, &Item::APPLE));
++        }
++
++        let cursor = state.restore(&inv);
++
++        for slot in [5, 39, PlayerInventory::OFF_HAND_SLOT] {
++            assert!(inv.get_slot(slot).is_empty(), "slot {slot}");
++        }
++        assert!(cursor.is_empty());
++    }
++}
+diff --git a/crates/pumpkin-inventory/src/player/mod.rs b/crates/pumpkin-inventory/src/player/mod.rs
+index 3cc945d5e..b3ee4cece 100644
+--- a/crates/pumpkin-inventory/src/player/mod.rs
++++ b/crates/pumpkin-inventory/src/player/mod.rs
+@@ -6,5 +6,6 @@
+ //! - [`EnderChestInventory`] - The ender chest storage
+ 
+ pub mod ender_chest_inventory;
++pub mod inventory_state;
+ pub mod player_inventory;
+ pub mod player_screen_handler;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/inventory.wit b/crates/pumpkin-plugin-wit/v0.2/inventory.wit
+index 79b104999..0ef5bb768 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/inventory.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/inventory.wit
+@@ -95,6 +95,10 @@ interface inventory {
+         has-space-for: async func(item: item-stack) -> bool;
+     }
+ 
++    /// A copy of everything a player held at one moment, kept by the server so that no
++    /// component is lost. It lasts until the plugin drops it.
++    resource inventory-state {}
++
+     /// Specialized player inventory handle providing access to main inventory, armor, offhand, and hotbar.
+     resource player-inventory {
+         /// Returns the generic 36-slot inventory handle (hotbar + main storage).
+@@ -115,6 +119,14 @@ interface inventory {
+         /// Synchronizes the full player inventory and open container slots to the client.
+         sync: func();
+ 
++        /// Copies the main inventory, armor, offhand and cursor item. The crafting grid and
++        /// the selected hotbar slot are not part of the copy.
++        save-state: func() -> inventory-state;
++
++        /// Puts a copy back, emptying the slots that were empty, and syncs the client.
++        /// The copy stays usable and may be restored again, to this player or another.
++        restore-state: async func(state: borrow<inventory-state>);
++
+         /// Returns the 36 main storage slots of the player inventory.
+         get-storage-contents: func() -> list<option<item-stack>>;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/bindings.rs b/crates/pumpkin-wasm-host/src/bindings.rs
+index d070bbc8c..0c0fc181e 100644
+--- a/crates/pumpkin-wasm-host/src/bindings.rs
++++ b/crates/pumpkin-wasm-host/src/bindings.rs
+@@ -135,6 +135,7 @@ define_bindings! {
+         "pumpkin:plugin/inventory@0.2.1.[method]player-inventory.clear-all": async | trappable,
+         "pumpkin:plugin/inventory@0.2.1.[method]player-inventory.clear-armor": async | trappable,
+         "pumpkin:plugin/inventory@0.2.1.[method]player-inventory.clear-main": async | trappable,
++        "pumpkin:plugin/inventory@0.2.1.[method]player-inventory.restore-state": async | trappable,
+         "pumpkin:plugin/inventory@0.2.1.[method]player-inventory.set-boots": async | trappable,
+         "pumpkin:plugin/inventory@0.2.1.[method]player-inventory.set-chestplate": async | trappable,
+         "pumpkin:plugin/inventory@0.2.1.[method]player-inventory.set-helmet": async | trappable,
+diff --git a/crates/pumpkin-wasm-host/src/inventory.rs b/crates/pumpkin-wasm-host/src/inventory.rs
+index b396b5beb..9f1f351a1 100644
+--- a/crates/pumpkin-wasm-host/src/inventory.rs
++++ b/crates/pumpkin-wasm-host/src/inventory.rs
+@@ -8,12 +8,15 @@ use wasmtime::component::{Accessor, HasSelf, Resource};
+ use crate::pumpkin::plugin::{
+     common::Hand as WitHand,
+     inventory::{
+-        Host as InventoryHost, HostInventory, HostPlayerInventory, Inventory as WitInventory,
++        Host as InventoryHost, HostInventory, HostInventoryState, HostPlayerInventory,
++        Inventory as WitInventory, InventoryState as WitInventoryState,
+         PlayerInventory as WitPlayerInventory,
+     },
+     item_stack::ItemStack as WitHostItemStack,
+ };
+ use crate::state::{InventoryProvider, PluginHostState};
++use pumpkin_data::data_component_impl::EquipmentSlot;
++use pumpkin_inventory::player::inventory_state::InventoryState;
+ use pumpkin_inventory::player::player_inventory::PlayerInventory;
+ use pumpkin_inventory::{Clearable, Inventory};
+ use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
+@@ -741,7 +744,41 @@ impl HostInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
+     }
+ }
+ 
++impl HostInventoryState for PluginHostState {
++    fn drop(&mut self, rep: Resource<WitInventoryState>) -> wasmtime::Result<()> {
++        self.drop(rep)
++    }
++}
++
++fn cursor_stack(
++    player: &pumpkin_core::entity::player::Player,
++) -> pumpkin_data::item_stack::ItemStack {
++    let screen_handler_arc = player
++        .current_screen_handler
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner)
++        .clone();
++    let handler = screen_handler_arc
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner);
++    handler
++        .get_behaviour()
++        .cursor_stack
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner)
++        .clone()
++}
++
+ impl HostPlayerInventory for PluginHostState {
++    fn save_state(
++        &mut self,
++        res: Resource<WitPlayerInventory>,
++    ) -> wasmtime::Result<Resource<WitInventoryState>> {
++        let player = self.get(&res)?;
++        let state = InventoryState::capture(player.inventory(), cursor_stack(player));
++        self.add(state)
++    }
++
+     fn as_inventory(
+         &mut self,
+         res: Resource<WitPlayerInventory>,
+@@ -754,22 +791,7 @@ impl HostPlayerInventory for PluginHostState {
+         &mut self,
+         res: Resource<WitPlayerInventory>,
+     ) -> wasmtime::Result<Option<Resource<WitHostItemStack>>> {
+-        let player = self.get(&res)?;
+-        let screen_handler_arc = player
+-            .current_screen_handler
+-            .lock()
+-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+-            .clone();
+-        let handler = screen_handler_arc
+-            .lock()
+-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+-        let cursor = handler
+-            .get_behaviour()
+-            .cursor_stack
+-            .lock()
+-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+-            .clone();
+-        drop(handler);
++        let cursor = cursor_stack(self.get(&res)?);
+         if cursor.is_empty() {
+             Ok(None)
+         } else {
+@@ -963,6 +985,50 @@ fn update_cursor_stack(
+ }
+ 
+ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
++    async fn restore_state(
++        accessor: &Accessor<PluginHostState, Self>,
++        res: Resource<WitPlayerInventory>,
++        state: Resource<WitInventoryState>,
++    ) -> wasmtime::Result<()> {
++        let state = accessor.get_res(&state)?;
++        let player = accessor.get_res(&res)?;
++
++        let cursor = state.restore(player.inventory());
++        update_cursor_stack(&player, &cursor);
++        player.sync_inventory_to_client();
++
++        // What others see the player wear and hold.
++        let equipment: Vec<_> = [
++            EquipmentSlot::MAIN_HAND,
++            EquipmentSlot::OFF_HAND,
++            EquipmentSlot::HEAD,
++            EquipmentSlot::CHEST,
++            EquipmentSlot::LEGS,
++            EquipmentSlot::FEET,
++        ]
++        .into_iter()
++        .map(|slot| {
++            let stack = if slot == EquipmentSlot::MAIN_HAND {
++                player.inventory().held_item()
++            } else {
++                player
++                    .inventory()
++                    .entity_equipment
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner)
++                    .get(&slot)
++            };
++            (slot, stack)
++        })
++        .collect();
++        player.living_entity.send_equipment_changes(&equipment);
++
++        let serializer = ItemStackSerializer::from(cursor);
++        let packet = pumpkin_protocol::java::client::play::CSetCursorItem::new(&serializer);
++        player.send_client_packet(&packet).await;
++        Ok(())
++    }
++
+     async fn give_item(
+         accessor: &Accessor<PluginHostState, Self>,
+         res: Resource<WitPlayerInventory>,
+diff --git a/crates/pumpkin-wasm-host/src/lib.rs b/crates/pumpkin-wasm-host/src/lib.rs
+index 5113cdf2e..ca16b517d 100644
+--- a/crates/pumpkin-wasm-host/src/lib.rs
++++ b/crates/pumpkin-wasm-host/src/lib.rs
+@@ -1051,6 +1051,9 @@ mod resource_with {
+     impl FromResource for plugin::inventory::Inventory {
+         type Internal = InventoryProvider;
+     }
++    impl FromResource for plugin::inventory::InventoryState {
++        type Internal = pumpkin_inventory::player::inventory_state::InventoryState;
++    }
+     impl FromResource for plugin::inventory::PlayerInventory {
+         type Internal = Arc<Player>;
+     }

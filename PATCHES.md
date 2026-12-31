@@ -68,6 +68,12 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: inventario inteiro no WebAssembly
+
+- feat(wasm): a WebAssembly plugin copies a player's whole inventory and puts it back
+
+Claude-Session: https://claude.ai/code/session_01DXommTZQQV6VtTPxaqG9xy
+
 ## desempenho
 
 ### desempenho: chunks e mundo
