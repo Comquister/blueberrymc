@@ -68,6 +68,14 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: equipamento, passos e maos no WebAssembly
+
+- feat(wasm): a WebAssembly plugin hears when what an entity wears or holds changes
+- feat(wasm): a WebAssembly plugin hears when an entity enters another block
+- feat(wasm): a WebAssembly plugin can hide what a player holds from their own screen
+
+Claude-Session: https://claude.ai/code/session_01DXommRB2TZC17voKWsTofg
+
 ## desempenho
 
 ### desempenho: chunks e mundo
