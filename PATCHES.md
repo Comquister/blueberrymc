@@ -68,6 +68,12 @@ Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
 Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
 
+### ganchos: protecao de construcao no WebAssembly
+
+- feat(wasm): a plugin asks whether a player may build at a place, and whoever protects land answers
+
+Claude-Session: https://claude.ai/code/session_01DXommQNksCVuMDmZ1p4D1E
+
 ## desempenho
 
 ### desempenho: chunks e mundo
