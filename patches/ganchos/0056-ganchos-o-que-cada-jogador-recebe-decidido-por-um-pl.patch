@@ -1,0 +1,853 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 20:47:47 +0000
+Subject: [PATCH 56/56] ganchos: o que cada jogador recebe, decidido por um
+ plugin
+
+- feat(wasm): mascaras de chunk e portao de entidades aplicados pelo servidor
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  24 +
+ crates/pumpkin-core/src/world/mod.rs          |   5 +
+ .../pumpkin-plugin-wit/v0.2/client-view.wit   |  53 ++
+ crates/pumpkin-wasm-host/src/client_view.rs   | 154 ++++++
+ crates/pumpkin-wasm-host/src/lib.rs           |   1 +
+ crates/pumpkin-wasm-host/src/state.rs         |   3 +
+ crates/pumpkin-wasm-host/src/view.rs          | 475 ++++++++++++++++++
+ 7 files changed, 715 insertions(+)
+ create mode 100644 crates/pumpkin-wasm-host/src/view.rs
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 461be2879..bea870690 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -40,6 +40,7 @@ impl Plugin for Fixture {
+         let _ = context.get_config_folder();
+         let server = context.get_server();
+         use_extensions(&server);
++        use_masks(&server);
+         context.register_packet_event_handler(
+             MenuInput,
+             &["use-item-on"],
+@@ -73,6 +74,29 @@ async fn offline_inventory(server: &Server) {
+     }
+ }
+ 
++/// Calls every function that decides what players are shown, so the host ABI is checked.
++fn use_masks(server: &Server) {
++    let _ = client_view::set_entity_gate(None);
++    for world in server.get_all_worlds() {
++        let section = client_view::SectionMask {
++            section_y: -4,
++            fill: Some(1),
++            blocks: vec![client_view::MaskedBlock { index: 0, state: 0 }],
++            dark: true,
++        };
++        let _ = client_view::set_chunk_mask(&world, 0, 0, &[section]);
++        let _ = client_view::has_chunk_mask(&world, 0, 0);
++        let _ = client_view::take_masked_changes(&world);
++    }
++    for player in server.get_all_players() {
++        client_view::resend_chunk(&player, 0, 0);
++        client_view::reveal_blocks(&player, &[]);
++        client_view::conceal_blocks(&player, &[]);
++        client_view::set_entity_shown(&player, &player.as_entity(), true);
++        client_view::set_sees_all_entities(&player, false);
++    }
++}
++
+ fn use_extensions(server: &Server) {
+     let _ = server.reserve_note_block_states(&[], &[]);
+     server.set_join_resource_pack(None);
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 4e9071367..baf229799 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -1938,6 +1938,11 @@ impl World {
+         self.encoded_chunk_cache.clear();
+     }
+ 
++    /// [`Self::forget_encoded_chunks`] for one chunk.
++    pub fn forget_encoded_chunk(&self, chunk_pos: Vector2<i32>) {
++        self.encoded_chunk_cache.remove(&chunk_pos);
++    }
++
+     /// Evicts a chunk and its 8 neighbors (block edits can affect neighbor lighting/anti-xray).
+     pub(crate) fn invalidate_encoded_chunk_and_neighbors(&self, chunk_pos: Vector2<i32>) {
+         for dx in -1..=1 {
+diff --git a/crates/pumpkin-plugin-wit/v0.2/client-view.wit b/crates/pumpkin-plugin-wit/v0.2/client-view.wit
+index 68b67d752..e1e0a46f9 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/client-view.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/client-view.wit
+@@ -10,6 +10,7 @@ interface client-view {
+     use text.{text-component};
+     use item-stack.{item-stack};
+     use player.{player};
++    use %world.{%world, entity};
+     use advancement.{frame-type};
+     use display.{billboard-mode, item-display-mode, text-alignment, display-transformation};
+ 
+@@ -250,4 +251,56 @@ interface client-view {
+     /// Sends the viewers their real state again. `effects` re-adds the real ones but cannot
+     /// know which fake ones to take away: use `remove-effect` for those.
+     restore-state: func(viewers: list<borrow<player>>, kinds: list<override-kind>);
++
++    /// One block of a section shown differently.
++    record masked-block {
++        /// `y * 256 + z * 16 + x`, each from 0 to 15 inside the section.
++        index: u16,
++        /// The block state the client is told.
++        state: u16,
++    }
++
++    /// What one 16x16x16 section of a chunk is shown as.
++    record section-mask {
++        /// Block Y divided by 16, rounded down.
++        section-y: s32,
++        /// The whole section is shown as this block state.
++        fill: option<u16>,
++        /// Single blocks. They win over `fill`.
++        blocks: list<masked-block>,
++        /// Sent with no block light, so that light does not tell what is there.
++        dark: bool,
++    }
++
++    /// Replaces what Java clients are shown of a chunk; an empty list shows it as it is. The
++    /// server keeps the mask and applies it by itself: to chunk packets, to later block changes
++    /// at those positions and to their block entities. Set it in a blocking `chunk-send`
++    /// handler to have the first packet already masked. It stays until replaced, also while the
++    /// chunk is unloaded, and goes when the plugin unloads.
++    ///
++    /// One plugin at a time decides what players are shown: a second one gets an error.
++    set-chunk-mask: func(%world: borrow<%world>, chunk-x: s32, chunk-z: s32, sections: list<section-mask>) -> result<_, string>;
++
++    has-chunk-mask: func(%world: borrow<%world>, chunk-x: s32, chunk-z: s32) -> bool;
++
++    /// The masked positions whose block changed since the last call, so the mask can follow.
++    take-masked-changes: func(%world: borrow<%world>) -> list<block-pos>;
++
++    /// Queues a chunk the viewer already holds to be sent again, with the mask of now.
++    resend-chunk: func(viewer: borrow<player>, chunk-x: s32, chunk-z: s32);
++
++    /// Tells one viewer the real blocks at these positions, block entities included.
++    reveal-blocks: func(viewer: borrow<player>, positions: list<block-pos>);
++
++    /// Tells one viewer what the mask shows at these positions again.
++    conceal-blocks: func(viewer: borrow<player>, positions: list<block-pos>);
++
++    /// Every entity farther than `near` blocks from a player is not sent to them until
++    /// `set-entity-shown` says so. `none` removes the gate.
++    set-entity-gate: func(near: option<f64>) -> result<_, string>;
++
++    set-entity-shown: func(viewer: borrow<player>, target: borrow<entity>, shown: bool);
++
++    /// The viewer is sent every entity, whatever the gate holds.
++    set-sees-all-entities: func(viewer: borrow<player>, sees-all: bool);
+ }
+diff --git a/crates/pumpkin-wasm-host/src/client_view.rs b/crates/pumpkin-wasm-host/src/client_view.rs
+index 3a786826a..b6a70118a 100644
+--- a/crates/pumpkin-wasm-host/src/client_view.rs
++++ b/crates/pumpkin-wasm-host/src/client_view.rs
+@@ -3,6 +3,7 @@
+ use wasmtime::component::{Accessor, HasSelf, Resource};
+ 
+ use pumpkin_core::entity::{Entity, player::Player};
++use pumpkin_data::BlockStateId;
+ use pumpkin_data::{
+     attributes::Attributes,
+     effect::StatusEffect,
+@@ -34,18 +35,51 @@ use pumpkin_util::{
+ use std::sync::{Arc, atomic::Ordering};
+ 
+ use super::AccessorExt;
++use crate::RequireServer;
+ use crate::pumpkin::plugin::{
+     client_view::{
+         ClientOverride, EntityChange, EntityProperty, Host, HostWithStore, OverrideKind,
++        SectionMask,
+     },
+     common,
+     display::{BillboardMode, ItemDisplayMode, TextAlignment},
+     player::Player as WitPlayer,
++    world::{Entity as WitEntity, World as WitWorld},
+ };
+ use crate::state::PluginHostState;
+ 
+ const MAX_RESERVED_IDS: u32 = 4096;
+ 
++fn block_positions(positions: Vec<common::BlockPos>) -> Vec<BlockPos> {
++    positions
++        .into_iter()
++        .map(|pos| BlockPos::new(pos.x, pos.y, pos.z))
++        .collect()
++}
++
++fn block_state(state: u16) -> Result<BlockStateId, String> {
++    BlockStateId::new(state).ok_or_else(|| format!("there is no block state {state}"))
++}
++
++fn chunk_mask(sections: Vec<SectionMask>) -> Result<crate::view::ChunkMask, String> {
++    let mut mask = crate::view::ChunkMask::new();
++    for section in sections {
++        let mut shown = crate::view::SectionMask {
++            fill: section.fill.map(block_state).transpose()?,
++            dark: section.dark,
++            ..Default::default()
++        };
++        for block in section.blocks {
++            if block.index >= 4096 {
++                return Err(format!("a section has no block {}", block.index));
++            }
++            shown.blocks.insert(block.index, block_state(block.state)?);
++        }
++        mask.insert(section.section_y, shown);
++    }
++    Ok(mask)
++}
++
+ /// An [`EntityProperty`] with its resources read out.
+ enum Value {
+     Flags {
+@@ -836,6 +870,126 @@ fn restore(player: &Player, kind: OverrideKind) {
+ }
+ 
+ impl Host for PluginHostState {
++    fn set_chunk_mask(
++        &mut self,
++        world: Resource<WitWorld>,
++        chunk_x: i32,
++        chunk_z: i32,
++        sections: Vec<SectionMask>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let world = self.get(&world)?.clone();
++        let mask = match chunk_mask(sections) {
++            Ok(mask) => mask,
++            Err(error) => return Ok(Err(error)),
++        };
++        let server = self.require_server()?;
++        Ok(self.view.take(server).map(|()| {
++            crate::view::set_chunk_mask(&world, chunk_x, chunk_z, mask);
++        }))
++    }
++
++    fn has_chunk_mask(
++        &mut self,
++        world: Resource<WitWorld>,
++        chunk_x: i32,
++        chunk_z: i32,
++    ) -> wasmtime::Result<bool> {
++        let world = self.get(&world)?;
++        Ok(self.view.holds() && crate::view::has_chunk_mask(world, chunk_x, chunk_z))
++    }
++
++    fn take_masked_changes(
++        &mut self,
++        world: Resource<WitWorld>,
++    ) -> wasmtime::Result<Vec<common::BlockPos>> {
++        let world = self.get(&world)?;
++        if !self.view.holds() {
++            return Ok(Vec::new());
++        }
++        Ok(crate::view::take_changes(world)
++            .into_iter()
++            .map(|pos| common::BlockPos {
++                x: pos.0.x,
++                y: pos.0.y,
++                z: pos.0.z,
++            })
++            .collect())
++    }
++
++    fn resend_chunk(
++        &mut self,
++        viewer: Resource<WitPlayer>,
++        chunk_x: i32,
++        chunk_z: i32,
++    ) -> wasmtime::Result<()> {
++        let viewer = self.get(&viewer)?;
++        if self.view.holds() {
++            crate::view::resend_chunk(viewer, chunk_x, chunk_z);
++        }
++        Ok(())
++    }
++
++    fn reveal_blocks(
++        &mut self,
++        viewer: Resource<WitPlayer>,
++        positions: Vec<common::BlockPos>,
++    ) -> wasmtime::Result<()> {
++        let viewer = self.get(&viewer)?;
++        if self.view.holds() {
++            crate::view::send_blocks(viewer, &block_positions(positions), true);
++        }
++        Ok(())
++    }
++
++    fn conceal_blocks(
++        &mut self,
++        viewer: Resource<WitPlayer>,
++        positions: Vec<common::BlockPos>,
++    ) -> wasmtime::Result<()> {
++        let viewer = self.get(&viewer)?;
++        if self.view.holds() {
++            crate::view::send_blocks(viewer, &block_positions(positions), false);
++        }
++        Ok(())
++    }
++
++    fn set_entity_gate(&mut self, near: Option<f64>) -> wasmtime::Result<Result<(), String>> {
++        if near.is_some_and(|near| !near.is_finite() || near < 0.0) {
++            return Ok(Err("the near distance is a number of blocks, 0 or more".to_string()));
++        }
++        let server = self.require_server()?;
++        Ok(self
++            .view
++            .take(server)
++            .map(|()| crate::view::set_entity_gate(server, near)))
++    }
++
++    fn set_entity_shown(
++        &mut self,
++        viewer: Resource<WitPlayer>,
++        target: Resource<WitEntity>,
++        shown: bool,
++    ) -> wasmtime::Result<()> {
++        let viewer = self.get(&viewer)?;
++        let target = self.get(&target)?;
++        if self.view.holds() {
++            crate::view::set_entity_shown(viewer, target.as_ref(), shown);
++        }
++        Ok(())
++    }
++
++    fn set_sees_all_entities(
++        &mut self,
++        viewer: Resource<WitPlayer>,
++        sees_all: bool,
++    ) -> wasmtime::Result<()> {
++        let viewer = self.get(&viewer)?;
++        if self.view.holds() {
++            crate::view::set_sees_all(viewer, sees_all);
++        }
++        Ok(())
++    }
++
+     fn reserve_entity_ids(&mut self, count: u32) -> wasmtime::Result<i32> {
+         if count == 0 || count > MAX_RESERVED_IDS {
+             return Err(wasmtime::Error::msg(format!(
+diff --git a/crates/pumpkin-wasm-host/src/lib.rs b/crates/pumpkin-wasm-host/src/lib.rs
+index 5287e816b..03f1106aa 100644
+--- a/crates/pumpkin-wasm-host/src/lib.rs
++++ b/crates/pumpkin-wasm-host/src/lib.rs
+@@ -66,6 +66,7 @@ pub mod plugin;
+ pub mod recipe;
+ mod runtime;
+ mod sockets;
++mod view;
+ pub mod scheduler;
+ pub mod scoreboard;
+ pub mod server;
+diff --git a/crates/pumpkin-wasm-host/src/state.rs b/crates/pumpkin-wasm-host/src/state.rs
+index f5447c96c..21a26c45f 100644
+--- a/crates/pumpkin-wasm-host/src/state.rs
++++ b/crates/pumpkin-wasm-host/src/state.rs
+@@ -143,6 +143,8 @@ pub struct PluginHostState {
+     pub permissions: Vec<String>,
+     /// Sockets the host reads for the plugin; closed when the state goes.
+     pub(crate) sockets: crate::sockets::Sockets,
++    /// The plugin's hold on what players are shown; released when the state goes.
++    pub(crate) view: crate::view::Claim,
+     /// Whether the plugin only reaches this machine.
+     pub loopback_only: bool,
+     pub name: Option<String>,
+@@ -177,6 +179,7 @@ impl PluginHostState {
+             server: None,
+             permissions: Vec::new(),
+             sockets: crate::sockets::Sockets::default(),
++            view: crate::view::Claim::default(),
+             loopback_only: true,
+             name: None,
+             marketplace_metadata: None,
+diff --git a/crates/pumpkin-wasm-host/src/view.rs b/crates/pumpkin-wasm-host/src/view.rs
+new file mode 100644
+index 000000000..a17d582d9
+--- /dev/null
++++ b/crates/pumpkin-wasm-host/src/view.rs
+@@ -0,0 +1,475 @@
++//! What players are shown in place of what is there: a plugin decides, once, and the server keeps
++//! the answer and applies it by itself, so no packet waits for the plugin.
++//!
++//! One plugin at a time holds the view. Its chunk masks and its entity gate go when it unloads.
++
++use std::collections::{HashMap, HashSet};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
++
++use pumpkin_core::entity::EntityBase;
++use pumpkin_core::entity::player::Player;
++use pumpkin_core::hooks;
++use pumpkin_core::server::Server;
++use pumpkin_core::world::World;
++use pumpkin_data::BlockStateId;
++use pumpkin_protocol::codec::var_int::VarInt;
++use pumpkin_protocol::java::client::play::{CBlockEntityData, CMultiBlockUpdate};
++use pumpkin_util::math::position::BlockPos;
++use pumpkin_util::math::vector2::Vector2;
++use pumpkin_world::chunk::ChunkData;
++use pumpkin_world::chunk::format::LightContainer;
++use pumpkin_world::chunk::palette::BlockPalette;
++use uuid::Uuid;
++
++/// Changed positions kept for the plugin to take, per world.
++const MAX_CHANGES: usize = 65_536;
++
++/// What one 16x16x16 section is shown as.
++#[derive(Default, Clone)]
++pub struct SectionMask {
++    /// The whole section is shown as this state.
++    pub fill: Option<BlockStateId>,
++    /// Single blocks, by `y * 256 + z * 16 + x` inside the section. They win over `fill`.
++    pub blocks: HashMap<u16, BlockStateId>,
++    /// The section is sent with no block light, so that light does not tell what is there.
++    pub dark: bool,
++}
++
++impl SectionMask {
++    fn shows(&self, index: u16) -> Option<BlockStateId> {
++        self.blocks.get(&index).copied().or(self.fill)
++    }
++
++    fn apply(&self, real: &BlockPalette) -> Option<BlockPalette> {
++        if self.fill.is_none() && self.blocks.is_empty() {
++            return None;
++        }
++        let mut shown = self.fill.map_or_else(|| real.clone(), BlockPalette::Homogeneous);
++        for (&index, &state) in &self.blocks {
++            let index = usize::from(index);
++            shown.set(index & 15, index >> 8, (index >> 4) & 15, state);
++        }
++        Some(shown)
++    }
++}
++
++/// The sections of one chunk that are shown differently, by section Y (block Y / 16).
++pub type ChunkMask = HashMap<i32, SectionMask>;
++
++/// The section Y and the index inside the section of a position.
++fn locate(pos: BlockPos) -> (i32, u16) {
++    let index = (pos.0.y.rem_euclid(16) << 8) | (pos.0.z.rem_euclid(16) << 4) | pos.0.x.rem_euclid(16);
++    (pos.0.y.div_euclid(16), index as u16)
++}
++
++#[derive(Default)]
++struct Store {
++    owner: Option<u64>,
++    server: Weak<Server>,
++    /// By chunk and then by world, since the chunk hooks know the chunk and not its world.
++    chunks: HashMap<(i32, i32), HashMap<Uuid, Arc<ChunkMask>>>,
++}
++
++#[derive(Default)]
++struct Viewer {
++    shown: HashSet<Uuid>,
++    sees_all: bool,
++}
++
++#[derive(Default)]
++struct Gate {
++    /// Square of the distance within which every entity is shown; `None` while there is no gate.
++    near_sq: Option<f64>,
++    viewers: HashMap<Uuid, Viewer>,
++}
++
++static STORE: std::sync::LazyLock<RwLock<Store>> = std::sync::LazyLock::new(Default::default);
++static GATE: std::sync::LazyLock<RwLock<Gate>> = std::sync::LazyLock::new(Default::default);
++static CHANGES: std::sync::LazyLock<Mutex<HashMap<Uuid, HashSet<BlockPos>>>> =
++    std::sync::LazyLock::new(Default::default);
++static NEXT_CLAIM: AtomicU64 = AtomicU64::new(1);
++
++fn store() -> std::sync::RwLockReadGuard<'static, Store> {
++    STORE.read().unwrap_or_else(PoisonError::into_inner)
++}
++
++fn store_mut() -> std::sync::RwLockWriteGuard<'static, Store> {
++    STORE.write().unwrap_or_else(PoisonError::into_inner)
++}
++
++fn gate() -> std::sync::RwLockReadGuard<'static, Gate> {
++    GATE.read().unwrap_or_else(PoisonError::into_inner)
++}
++
++fn gate_mut() -> std::sync::RwLockWriteGuard<'static, Gate> {
++    GATE.write().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// The world that holds `chunk`, and the mask of the chunk in it.
++fn mask_of(chunk: &ChunkData) -> Option<Arc<ChunkMask>> {
++    let (server, worlds) = {
++        let store = store();
++        let worlds = store.chunks.get(&(chunk.x, chunk.z))?.clone();
++        (store.server.upgrade()?, worlds)
++    };
++    let at = Vector2::new(chunk.x, chunk.z);
++    server.worlds.load().iter().find_map(|world| {
++        let mask = worlds.get(&world.uuid)?;
++        let held = world.level.loaded_chunks.get(&at)?;
++        std::ptr::eq(Arc::as_ptr(held.value()), chunk).then(|| mask.clone())
++    })
++}
++
++/// What the position is shown as, if not as what it is.
++fn masked(world: Uuid, pos: BlockPos) -> Option<BlockStateId> {
++    let (section, index) = locate(pos);
++    store()
++        .chunks
++        .get(&(pos.0.x >> 4, pos.0.z >> 4))?
++        .get(&world)?
++        .get(&section)?
++        .shows(index)
++}
++
++fn section_of(chunk: &ChunkData, index: usize) -> i32 {
++    chunk.section.min_y.div_euclid(16) + index as i32
++}
++
++fn rewrite_section(chunk: &ChunkData, sections: &[BlockPalette], index: usize) -> Option<BlockPalette> {
++    mask_of(chunk)?
++        .get(&section_of(chunk, index))?
++        .apply(sections.get(index)?)
++}
++
++fn rewrite_light(chunk: &ChunkData, index: usize, _light: &LightContainer) -> Option<LightContainer> {
++    mask_of(chunk)?
++        .get(&section_of(chunk, index))?
++        .dark
++        .then(|| LightContainer::new_empty(0))
++}
++
++fn hides_block_entity(chunk: &ChunkData, pos: &BlockPos) -> bool {
++    let (section, index) = locate(*pos);
++    mask_of(chunk).is_some_and(|mask| mask.get(&section).is_some_and(|s| s.shows(index).is_some()))
++}
++
++/// A block change at a masked position goes out as the mask says, and is noted for the plugin.
++fn block_view(world: &World, pos: &BlockPos, state: BlockStateId) -> BlockStateId {
++    let Some(shown) = masked(world.uuid, *pos) else {
++        return state;
++    };
++    let mut changes = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
++    let changes = changes.entry(world.uuid).or_default();
++    if changes.len() < MAX_CHANGES {
++        changes.insert(*pos);
++    }
++    shown
++}
++
++fn entity_gate(viewer: &Player, entity: &dyn EntityBase) -> bool {
++    let (target, me) = (entity.get_entity(), viewer.get_entity());
++    if target.entity_id == me.entity_id {
++        return true;
++    }
++    let gate = gate();
++    let Some(near_sq) = gate.near_sq else {
++        return true;
++    };
++    let (a, b) = (target.pos.load(), me.pos.load());
++    (a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2) <= near_sq
++        || gate
++            .viewers
++            .get(&viewer.gameprofile.id)
++            .is_some_and(|v| v.sees_all || v.shown.contains(&target.entity_uuid))
++}
++
++fn set_hooks(on: bool) {
++    if on {
++        hooks::SECTION.set(Some(Arc::new(rewrite_section)));
++        hooks::BLOCK_LIGHT.set(Some(Arc::new(rewrite_light)));
++        hooks::BLOCK_ENTITY.set(Some(Arc::new(hides_block_entity)));
++        hooks::BLOCK.set(Some(Arc::new(block_view)));
++    } else {
++        hooks::SECTION.set(None);
++        hooks::BLOCK_LIGHT.set(None);
++        hooks::BLOCK_ENTITY.set(None);
++        hooks::BLOCK.set(None);
++        hooks::ENTITY.set(None);
++    }
++}
++
++/// A plugin instance's hold on the view, released when the instance goes.
++pub struct Claim(u64);
++
++impl Default for Claim {
++    fn default() -> Self {
++        Self(NEXT_CLAIM.fetch_add(1, Ordering::Relaxed))
++    }
++}
++
++impl Claim {
++    /// Takes the view, unless another plugin holds it.
++    pub fn take(&self, server: &Arc<Server>) -> Result<(), String> {
++        let mut store = store_mut();
++        match store.owner {
++            Some(owner) if owner == self.0 => Ok(()),
++            Some(_) => Err("another plugin already decides what players are shown".to_string()),
++            None => {
++                store.owner = Some(self.0);
++                store.server = Arc::downgrade(server);
++                set_hooks(true);
++                Ok(())
++            }
++        }
++    }
++
++    #[must_use]
++    pub fn holds(&self) -> bool {
++        store().owner == Some(self.0)
++    }
++}
++
++impl Drop for Claim {
++    fn drop(&mut self) {
++        let server = {
++            let mut store = store_mut();
++            if store.owner != Some(self.0) {
++                return;
++            }
++            set_hooks(false);
++            let server = store.server.upgrade();
++            *store = Store::default();
++            server
++        };
++        *gate_mut() = Gate::default();
++        CHANGES.lock().unwrap_or_else(PoisonError::into_inner).clear();
++        let Some(server) = server else {
++            return;
++        };
++        for world in server.worlds.load().iter() {
++            world.forget_encoded_chunks();
++        }
++        for player in server.get_all_players() {
++            resend_all(&player);
++            refresh_entities(&player);
++        }
++    }
++}
++
++/// Replaces the mask of a chunk; an empty one removes it. Players who hold the chunk keep what
++/// they were sent until it is sent again.
++pub fn set_chunk_mask(world: &World, chunk_x: i32, chunk_z: i32, mask: ChunkMask) {
++    {
++        let mut store = store_mut();
++        if mask.is_empty() {
++            if let Some(worlds) = store.chunks.get_mut(&(chunk_x, chunk_z)) {
++                worlds.remove(&world.uuid);
++                if worlds.is_empty() {
++                    store.chunks.remove(&(chunk_x, chunk_z));
++                }
++            }
++        } else {
++            store
++                .chunks
++                .entry((chunk_x, chunk_z))
++                .or_default()
++                .insert(world.uuid, Arc::new(mask));
++        }
++    }
++    world.forget_encoded_chunk(Vector2::new(chunk_x, chunk_z));
++}
++
++#[must_use]
++pub fn has_chunk_mask(world: &World, chunk_x: i32, chunk_z: i32) -> bool {
++    store()
++        .chunks
++        .get(&(chunk_x, chunk_z))
++        .is_some_and(|worlds| worlds.contains_key(&world.uuid))
++}
++
++/// The masked positions whose block changed since the last call.
++#[must_use]
++pub fn take_changes(world: &World) -> Vec<BlockPos> {
++    CHANGES
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .remove(&world.uuid)
++        .map_or_else(Vec::new, |changes| changes.into_iter().collect())
++}
++
++/// Tells one player the real blocks at these positions (`real`), or what their mask says.
++pub fn send_blocks(player: &Player, positions: &[BlockPos], real: bool) {
++    if player.client.java().is_none() {
++        return;
++    }
++    let world = player.world();
++    let mut sections: HashMap<(i32, i32, i32), Vec<(BlockPos, BlockStateId)>> = HashMap::new();
++    for &pos in positions {
++        let Some(actual) = world.get_block_state_id_if_loaded(&pos) else {
++            continue;
++        };
++        let state = if real {
++            actual
++        } else {
++            masked(world.uuid, pos).unwrap_or(actual)
++        };
++        sections
++            .entry((pos.0.x >> 4, pos.0.y >> 4, pos.0.z >> 4))
++            .or_default()
++            .push((pos, state));
++    }
++    for updates in sections.values() {
++        player.try_send_client_packet(&CMultiBlockUpdate::new(updates));
++        if !real {
++            continue;
++        }
++        for (pos, _) in updates {
++            if let Some(block_entity) = world.get_block_entity(pos)
++                && let Some(nbt) = block_entity.update_packet_nbt()
++            {
++                let bytes = pumpkin_nbt::Nbt::from(nbt).write_unnamed();
++                player.try_send_client_packet(&CBlockEntityData::new(
++                    *pos,
++                    VarInt(block_entity.get_id() as i32),
++                    bytes.as_ref().into(),
++                ));
++            }
++        }
++    }
++}
++
++/// Queues a chunk the player holds to be sent again.
++pub fn resend_chunk(player: &Player, chunk_x: i32, chunk_z: i32) {
++    let pos = Vector2::new(chunk_x, chunk_z);
++    let mut sender = player
++        .chunk_sender
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner);
++    if sender.is_chunk_sent(&pos) {
++        sender.enqueue_chunk(pos);
++    }
++}
++
++fn resend_all(player: &Player) {
++    let center = player.get_entity().chunk_pos.load();
++    let radius = 33;
++    for x in -radius..=radius {
++        for z in -radius..=radius {
++            resend_chunk(player, center.x + x, center.y + z);
++        }
++    }
++}
++
++/// Spawns or removes every entity for the player as the gate answers now: the server only asks
++/// again when something moves.
++fn refresh_entities(player: &Arc<Player>) {
++    let world = player.world();
++    let tracked: Vec<_> = world
++        .entity_tracker
++        .entity_map
++        .iter()
++        .map(|entry| entry.value().clone())
++        .collect();
++    for entity in tracked {
++        entity.update_player(player, &world);
++    }
++}
++
++/// Hides every entity farther than `near` blocks from each player until it is shown to them;
++/// `None` removes the gate.
++pub fn set_entity_gate(server: &Server, near: Option<f64>) {
++    {
++        let mut gate = gate_mut();
++        gate.near_sq = near.map(|near| near * near);
++        if near.is_none() {
++            gate.viewers.clear();
++        }
++    }
++    hooks::ENTITY.set(near.map(|_| Arc::new(entity_gate) as Arc<hooks::EntityGate>));
++    for player in server.get_all_players() {
++        refresh_entities(&player);
++    }
++}
++
++/// Shows an entity to a player beyond the near distance, or hides it again.
++pub fn set_entity_shown(viewer: &Arc<Player>, target: &dyn EntityBase, shown: bool) {
++    let target = target.get_entity();
++    {
++        let mut gate = gate_mut();
++        if gate.near_sq.is_none() {
++            return;
++        }
++        // Players who left are dropped when a new one comes in.
++        if !gate.viewers.contains_key(&viewer.gameprofile.id)
++            && let Some(server) = viewer.world().server.upgrade()
++        {
++            let online: HashSet<Uuid> = server.get_all_players().iter().map(|p| p.gameprofile.id).collect();
++            gate.viewers.retain(|id, _| online.contains(id));
++        }
++        let entry = gate.viewers.entry(viewer.gameprofile.id).or_default();
++        let changed = if shown {
++            entry.shown.insert(target.entity_uuid)
++        } else {
++            entry.shown.remove(&target.entity_uuid)
++        };
++        if !changed {
++            return;
++        }
++    }
++    let world = target.world.load_full();
++    if !Arc::ptr_eq(&world, &viewer.world()) {
++        return;
++    }
++    if let Some(tracked) = world.entity_tracker.get_tracked_entity(target.entity_id) {
++        // Removes it where the gate now says no, and spawns it where it says yes.
++        if shown {
++            tracked.update_player(viewer, &world);
++        } else {
++            tracked.remove_player(viewer);
++            tracked.update_player(viewer, &world);
++        }
++    }
++}
++
++/// A player who is shown every entity, whatever the gate holds.
++pub fn set_sees_all(viewer: &Arc<Player>, sees_all: bool) {
++    {
++        let mut gate = gate_mut();
++        if gate.near_sq.is_none() {
++            return;
++        }
++        let entry = gate.viewers.entry(viewer.gameprofile.id).or_default();
++        if entry.sees_all == sees_all {
++            return;
++        }
++        entry.sees_all = sees_all;
++    }
++    refresh_entities(viewer);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pumpkin_data::Block;
++
++    #[test]
++    fn positions_index_their_section() {
++        assert_eq!(locate(BlockPos::new(1, 2, 3)), (0, 2 * 256 + 3 * 16 + 1));
++        assert_eq!(locate(BlockPos::new(-1, -1, -1)), (-1, 15 * 256 + 15 * 16 + 15));
++    }
++
++    #[test]
++    fn a_block_of_a_mask_wins_over_its_fill() {
++        let (stone, air) = (Block::STONE.default_state.id, Block::AIR.default_state.id);
++        let mask = SectionMask {
++            fill: Some(stone),
++            blocks: HashMap::from([(2 * 256 + 3 * 16 + 1, air)]),
++            dark: false,
++        };
++        let shown = mask.apply(&BlockPalette::Homogeneous(air)).unwrap();
++        assert_eq!(shown.get(1, 2, 3), air);
++        assert_eq!(shown.get(0, 0, 0), stone);
++        assert!(SectionMask::default().apply(&BlockPalette::Homogeneous(air)).is_none());
++    }
++}

@@ -310,6 +310,24 @@ Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
 Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
+### ganchos: sockets que acordam o plugin
+
+- feat(wasm): server.listen-udp/listen-tcp com socket-events, socket-send e socket-close; o handler do plugin roda fora do tick quando chega algo.
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: reservar estados de bloco musical e pacote de recursos em tempo real
+
+- feat(wasm): server.reserve-note-block-states e server.set-join-resource-pack.
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: o que cada jogador recebe, decidido por um plugin
+
+- feat(wasm): mascaras de chunk e portao de entidades aplicados pelo servidor
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
 ## desempenho
 
 ### desempenho: chunks e mundo
