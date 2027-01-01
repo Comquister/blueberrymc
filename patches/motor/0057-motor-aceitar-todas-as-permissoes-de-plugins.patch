@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 1 Jan 2027 19:54:26 +0000
-Subject: [PATCH 54/54] motor: aceitar todas as permissoes de plugins
+Subject: [PATCH 57/59] motor: aceitar todas as permissoes de plugins
 
 - feat(plugin): accept-all-permissions in blueberry.yml grants every plugin what it asks for, without a question
 

@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 22:11:38 +0000
+Subject: [PATCH 59/59] ganchos: experiencia, lugar e ultimo acesso de jogador
+ offline
+
+- feat(wasm): get-offline-player e set-offline-experience
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  5 ++
+ .../src/data/offline_inventory.rs             | 73 +++++++++++++++++++
+ crates/pumpkin-core/src/data/player_server.rs | 25 ++++++-
+ crates/pumpkin-core/src/entity/player.rs      |  6 ++
+ crates/pumpkin-plugin-wit/v0.2/server.wit     | 26 +++++++
+ crates/pumpkin-wasm-host/src/server.rs        | 46 +++++++++++-
+ 6 files changed, 179 insertions(+), 2 deletions(-)
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index bea870690..1e010d946 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -66,6 +66,11 @@ async fn offline_inventory(server: &Server) {
+         }
+     }
+     let id = Uuid { high: 0, low: 0 };
++    if let Ok(saved) = server.get_offline_player(id).await {
++        let _ = server
++            .set_offline_experience(id, saved.revision, saved.experience_level, 0.0)
++            .await;
++    }
+     if let Ok(saved) = server.get_offline_inventory(id).await {
+         let slots: Vec<_> = saved.slots.iter().map(|(slot, item)| (*slot, item)).collect();
+         let _ = server
+diff --git a/crates/pumpkin-core/src/data/offline_inventory.rs b/crates/pumpkin-core/src/data/offline_inventory.rs
+index 0fc1f4d34..c87dfa80c 100644
+--- a/crates/pumpkin-core/src/data/offline_inventory.rs
++++ b/crates/pumpkin-core/src/data/offline_inventory.rs
+@@ -5,6 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
+ use pumpkin_data::item_stack::ItemStack;
+ use pumpkin_nbt::compound::NbtCompound;
+ use pumpkin_nbt::tag::NbtTag;
++use pumpkin_util::math::experience;
+ 
+ /// The names the worn slots have in `equipment`, with their inventory slot.
+ const WORN: [(&str, u8); 5] = [
+@@ -28,6 +29,64 @@ pub struct OfflineInventory {
+     pub ender_chest: Slots,
+ }
+ 
++/// When the server last saved the player while they were in, in unix milliseconds.
++pub const LAST_SEEN: &str = "BlueberryLastSeen";
++
++/// What else a saved player holds, beside the items.
++pub struct OfflinePlayer {
++    /// Changes whenever the experience in the file does.
++    pub revision: u64,
++    pub experience_level: i32,
++    /// How far into the level, from 0 to 1.
++    pub experience_progress: f32,
++    pub dimension: Option<String>,
++    pub position: Option<[f64; 3]>,
++    /// Yaw and pitch.
++    pub rotation: Option<[f32; 2]>,
++    pub health: Option<f32>,
++    /// `None` for a file saved before the server noted it.
++    pub last_seen: Option<u64>,
++}
++
++fn experience_revision(nbt: &NbtCompound) -> u64 {
++    let mut hasher = DefaultHasher::new();
++    for name in ["XpLevel", "XpP", "XpTotal"] {
++        format!("{:?}", nbt.get(name)).hash(&mut hasher);
++    }
++    hasher.finish()
++}
++
++#[must_use]
++pub fn read_player(nbt: &NbtCompound) -> OfflinePlayer {
++    let list = |name: &str| nbt.get_list(name).unwrap_or_default();
++    let position: Vec<f64> = list("Pos").iter().filter_map(NbtTag::extract_double).collect();
++    let rotation: Vec<f32> = list("Rotation").iter().filter_map(NbtTag::extract_float).collect();
++    OfflinePlayer {
++        revision: experience_revision(nbt),
++        experience_level: nbt.get_int("XpLevel").unwrap_or(0),
++        experience_progress: nbt.get_float("XpP").unwrap_or(0.0),
++        dimension: nbt.get_string("Dimension").map(ToString::to_string),
++        position: position.try_into().ok(),
++        rotation: rotation.try_into().ok(),
++        health: nbt.get_numeric_float("Health"),
++        last_seen: nbt
++            .get_long(LAST_SEEN)
++            .and_then(|time| u64::try_from(time).ok()),
++    }
++}
++
++/// Replaces the experience of the file.
++pub fn write_experience(nbt: &mut NbtCompound, level: i32, progress: f32) -> Result<(), String> {
++    if level < 0 || !(0.0..1.0).contains(&progress) {
++        return Err("the level is 0 or more and the progress from 0 to less than 1".into());
++    }
++    let within = (progress * experience::points_in_level(level) as f32).round() as i32;
++    nbt.put_int("XpLevel", level);
++    nbt.put_float("XpP", progress);
++    nbt.put_int("XpTotal", experience::points_to_level(level).saturating_add(within));
++    Ok(())
++}
++
+ /// The inventory slot of an entry of the `Inventory` list.
+ fn inventory_slot(entry: &NbtCompound) -> Option<u8> {
+     match entry.get_byte("Slot")? {
+@@ -172,6 +231,20 @@ mod tests {
+     use super::*;
+     use pumpkin_data::item::Item;
+ 
++    #[test]
++    fn experience_is_replaced_and_changes_its_revision() {
++        let mut nbt = NbtCompound::new();
++        let before = read_player(&nbt);
++        assert_eq!((before.experience_level, before.position, before.last_seen), (0, None, None));
++        assert!(write_experience(&mut nbt, -1, 0.0).is_err());
++        assert!(write_experience(&mut nbt, 1, 1.0).is_err());
++        write_experience(&mut nbt, 3, 0.5).unwrap();
++        let after = read_player(&nbt);
++        assert_eq!(after.experience_level, 3);
++        assert!((after.experience_progress - 0.5).abs() < f32::EPSILON);
++        assert_ne!(after.revision, before.revision);
++    }
++
+     #[test]
+     fn items_come_back_and_the_rest_of_the_file_stays() {
+         let mut nbt = NbtCompound::new();
+diff --git a/crates/pumpkin-core/src/data/player_server.rs b/crates/pumpkin-core/src/data/player_server.rs
+index 63feecd66..08b716c7c 100644
+--- a/crates/pumpkin-core/src/data/player_server.rs
++++ b/crates/pumpkin-core/src/data/player_server.rs
+@@ -15,7 +15,7 @@ use std::{
+ use tracing::{debug, error};
+ use uuid::Uuid;
+ 
+-use crate::data::offline_inventory::{self, OfflineInventory};
++use crate::data::offline_inventory::{self, OfflineInventory, OfflinePlayer};
+ use pumpkin_data::item_stack::ItemStack;
+ 
+ /// Puts the snapshots of one player's file in order.
+@@ -285,6 +285,29 @@ impl ServerPlayerData {
+         })
+     }
+ 
++    /// The experience, place and health saved for a player who is not in the server.
++    pub fn offline_player(&self, uuid: Uuid) -> Result<OfflinePlayer, String> {
++        self.files
++            .edit(uuid, |nbt| Ok((offline_inventory::read_player(nbt), false)))
++    }
++
++    /// Replaces the experience, if it is still that of `revision`.
++    pub fn set_offline_experience(
++        &self,
++        uuid: Uuid,
++        revision: u64,
++        level: i32,
++        progress: f32,
++    ) -> Result<(), String> {
++        self.files.edit(uuid, |nbt| {
++            if offline_inventory::read_player(nbt).revision != revision {
++                return Err("the experience changed since it was read".into());
++            }
++            offline_inventory::write_experience(nbt, level, progress)?;
++            Ok(((), true))
++        })
++    }
++
+     /// Handles a player leaving the server.
+     ///
+     /// This function saves player data when they disconnect.
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index bd2be3247..2c43d7121 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -10143,6 +10143,12 @@ impl EntityBase for Player {
+     fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
+         self.write_shoulders(nbt);
+         nbt.put_int("DataVersion", DATA_VERSION);
++        if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
++            nbt.put_long(
++                crate::data::offline_inventory::LAST_SEEN,
++                i64::try_from(now.as_millis()).unwrap_or(i64::MAX),
++            );
++        }
+         let refunds = self
+             .pending_beacon_refunds
+             .lock()
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index 4c0c38928..7ed6e3b0d 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -212,6 +212,24 @@ interface server {
+         ender-chest: list<tuple<u8, item-stack>>,
+     }
+ 
++    /// What else a saved player holds, beside the items.
++    record offline-player {
++        /// Of the experience, for `set-offline-experience`.
++        revision: u64,
++        experience-level: u32,
++        /// How far into the level, from 0 to less than 1.
++        experience-progress: f32,
++        /// The dimension they are in, such as `minecraft:overworld`.
++        dimension: option<string>,
++        position: option<tuple<f64, f64, f64>>,
++        /// Yaw and pitch.
++        rotation: option<tuple<f32, f32>>,
++        health: option<f32>,
++        /// When the server last saved them while they were in, in unix milliseconds. `none` for
++        /// a player last saved before the server noted it.
++        last-seen: option<u64>,
++    }
++
+     /// Something that happened on a socket of `listen-udp` or `listen-tcp`.
+     variant socket-event {
+         /// A datagram and the `ip:port` it came from.
+@@ -259,6 +277,14 @@ interface server {
+         /// it fails and nothing is written, so an item is never in two places.
+         set-offline-inventory: async func(id: uuid, revision: u64, slots: list<tuple<u8, borrow<item-stack>>>, ender-chest: list<tuple<u8, borrow<item-stack>>>) -> result<_, string>;
+ 
++        /// The experience, place and health of a player who is not in the server. Fails as
++        /// `get-offline-inventory` does.
++        get-offline-player: async func(id: uuid) -> result<offline-player, string>;
++
++        /// Replaces the experience of a player who is not in the server. `revision` is what
++        /// `get-offline-player` gave.
++        set-offline-experience: async func(id: uuid, revision: u64, level: u32, progress: f32) -> result<_, string>;
++
+         /// Lets players send up to `bytes` in one plugin message on `channel` (at most 1 MiB),
+         /// instead of the 32767 the server takes by default. `none` goes back to it.
+         set-custom-payload-limit: func(channel: string, bytes: option<u32>);
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index aaf93d2b9..de7be6302 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -1,7 +1,7 @@
+ use crate::pumpkin::plugin::server::JoinResourcePack;
+ use crate::pumpkin::plugin::server::SocketEvent;
+ use crate::sockets::{Event, Sockets};
+-use crate::pumpkin::plugin::{item_stack::ItemStack as WitItemStack, server::OfflineInventory};
++use crate::pumpkin::plugin::{item_stack::ItemStack as WitItemStack, server::{OfflineInventory, OfflinePlayer}};
+ use pumpkin_data::item_stack::ItemStack;
+ use std::sync::Arc;
+ use super::{AccessorExt, in_active_context, run_blocking};
+@@ -1049,6 +1049,50 @@ impl pumpkin::plugin::server::HostServerWithStore<PluginHostState> for HasSelf<P
+         .await
+     }
+ 
++    async fn get_offline_player(
++        accessor: &Accessor<PluginHostState, Self>,
++        _rep: Resource<Server>,
++        id: WitUuid,
++    ) -> wasmtime::Result<Result<OfflinePlayer, String>> {
++        let server = accessor.server()?;
++        let id = WitUuid::from_wit(&id);
++        let found = run_blocking(accessor, move || {
++            server.player_data_storage.offline_player(id)
++        })
++        .await?;
++        Ok(found.map(|found| OfflinePlayer {
++            revision: found.revision,
++            experience_level: u32::try_from(found.experience_level).unwrap_or(0),
++            experience_progress: found.experience_progress,
++            dimension: found.dimension,
++            position: found.position.map(|[x, y, z]| (x, y, z)),
++            rotation: found.rotation.map(|[yaw, pitch]| (yaw, pitch)),
++            health: found.health,
++            last_seen: found.last_seen,
++        }))
++    }
++
++    async fn set_offline_experience(
++        accessor: &Accessor<PluginHostState, Self>,
++        _rep: Resource<Server>,
++        id: WitUuid,
++        revision: u64,
++        level: u32,
++        progress: f32,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let Ok(level) = i32::try_from(level) else {
++            return Ok(Err("the level is too high".to_string()));
++        };
++        let server = accessor.server()?;
++        let id = WitUuid::from_wit(&id);
++        run_blocking(accessor, move || {
++            server
++                .player_data_storage
++                .set_offline_experience(id, revision, level, progress)
++        })
++        .await
++    }
++
+     async fn may_build(
+         accessor: &Accessor<PluginHostState, Self>,
+         _rep: Resource<Server>,

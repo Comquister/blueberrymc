@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 22:00:58 +0000
+Subject: [PATCH 58/59] ganchos: o host nao apaga os recursos que entregou ao
+ plugin
+
+- fix(wasm): apagar pelo numero podia remover um recurso novo do plugin
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../src/executor/driver.rs                    |  5 +++--
+ crates/pumpkin-wasm-host/src/runtime.rs       | 17 +++--------------
+ crates/pumpkin-wasm-host/src/scheduler.rs     | 19 ++++++-------------
+ crates/pumpkin-wasm-host/src/world.rs         | 19 +++++--------------
+ 4 files changed, 17 insertions(+), 43 deletions(-)
+
+diff --git a/crates/pumpkin-plugin-runtime/src/executor/driver.rs b/crates/pumpkin-plugin-runtime/src/executor/driver.rs
+index 39ad85db9..fe50e901a 100644
+--- a/crates/pumpkin-plugin-runtime/src/executor/driver.rs
++++ b/crates/pumpkin-plugin-runtime/src/executor/driver.rs
+@@ -189,12 +189,13 @@ pub(super) async fn run_concurrent_driver<T>(
+     match result {
+         Ok(Ok(())) => lifecycle.transition(DriverState::Stopped),
+         Ok(Err(error)) | Err(error) => {
+-            let error = Arc::new(DriverError::new(error.to_string()));
++            // `?` also prints the causes, which is where a trap says what happened.
+             tracing::error!(
+-                %error,
++                ?error,
+                 wasm_plugin_policy = policy_name,
+                 "Wasm plugin store driver stopped"
+             );
++            let error = Arc::new(DriverError::new(error.to_string()));
+             lifecycle.transition(DriverState::Failed(error));
+         }
+     }
+diff --git a/crates/pumpkin-wasm-host/src/runtime.rs b/crates/pumpkin-wasm-host/src/runtime.rs
+index ab974e396..5dfc415f3 100644
+--- a/crates/pumpkin-wasm-host/src/runtime.rs
++++ b/crates/pumpkin-wasm-host/src/runtime.rs
+@@ -607,21 +607,10 @@ pub async fn on_unload(
+         .shutdown(move |mut guest| {
+             Box::pin(async move {
+                 let plugin = guest_exports::<crate::Plugin>(&plugin_instance)?;
+-                let (context_res, context_rep) = guest.with(|mut store| {
+-                    let resource = store.data_mut().add(context)?;
+-                    let rep = resource.rep();
+-                    Ok::<_, wasmtime::Error>((resource, rep))
+-                })?;
+-
+-                let result = plugin.call_on_unload(&mut guest, context_res).await;
+-
+-                guest.with(|mut store| {
+-                    let _ = store.data_mut().resource_table.delete::<Arc<Context>>(
+-                        wasmtime::component::Resource::new_own(context_rep),
+-                    );
+-                });
++                // Passed as owned, so dropping it is up to the plugin.
++                let context_res = guest.with(|mut store| store.data_mut().add(context))?;
+ 
+-                result
++                plugin.call_on_unload(&mut guest, context_res).await
+             })
+         })
+         .await
+diff --git a/crates/pumpkin-wasm-host/src/scheduler.rs b/crates/pumpkin-wasm-host/src/scheduler.rs
+index aa57e5f9f..f09481d81 100644
+--- a/crates/pumpkin-wasm-host/src/scheduler.rs
++++ b/crates/pumpkin-wasm-host/src/scheduler.rs
+@@ -291,20 +291,13 @@ pub(crate) fn call_handler(
+             .call_guest(move |mut guest| {
+                 Box::pin(async move {
+                     let instance = guest_exports::<crate::Plugin>(&plugin_instance)?;
+-                    let (server_resource, server_rep) = guest.with(|mut store| {
+-                        let resource = store.data_mut().add(server_clone)?;
+-                        let rep = resource.rep();
+-                        Ok::<_, wasmtime::Error>((resource, rep))
+-                    })?;
+-                    let result = instance
++                    // Passed as owned: the plugin drops it, and its slot may hold something
++                    // else by the time the handler returns.
++                    let server_resource =
++                        guest.with(|mut store| store.data_mut().add(server_clone))?;
++                    instance
+                         .call_handle_task(&mut guest, handler_id, server_resource)
+-                        .await;
+-                    guest.with(|mut store| {
+-                        let _ = store.data_mut().resource_table.delete::<Arc<Server>>(
+-                            wasmtime::component::Resource::new_own(server_rep),
+-                        );
+-                    });
+-                    result
++                        .await
+                 })
+             })
+             .await
+diff --git a/crates/pumpkin-wasm-host/src/world.rs b/crates/pumpkin-wasm-host/src/world.rs
+index e7a5a7e58..7a5ecfefc 100644
+--- a/crates/pumpkin-wasm-host/src/world.rs
++++ b/crates/pumpkin-wasm-host/src/world.rs
+@@ -27,7 +27,6 @@ use crate::pumpkin::plugin::world::{
+     WorldSpawnLocation as WitWorldSpawnLocation,
+ };
+ use crate::pumpkin::{self, plugin::world::World};
+-use crate::state::ChunkBuffer;
+ use crate::state::PluginHostState;
+ use pumpkin_core::block::entities::banner::BannerBlockEntity as InternalBannerBlockEntity;
+ use pumpkin_core::block::entities::barrel::BarrelBlockEntity as InternalBarrelBlockEntity;
+@@ -3551,12 +3550,10 @@ impl WasmChunkGenerator {
+                 .store
+                 .call_guest(move |mut guest| {
+                     Box::pin(async move {
+-                        let (buffer_resource, buffer_rep) = guest.with(|mut store| {
+-                            let resource = store.data_mut().add(chunk_buffer)?;
+-                            let rep = resource.rep();
+-                            Ok::<_, wasmtime::Error>((resource, rep))
+-                        })?;
+-                        let result = plugin
++                        // Passed as owned, so dropping it is up to the plugin.
++                        let buffer_resource =
++                            guest.with(|mut store| store.data_mut().add(chunk_buffer))?;
++                        plugin
+                             .instance::<crate::Plugin>()
+                             .call_handle_generate_phase(
+                                 &mut guest,
+@@ -3564,13 +3561,7 @@ impl WasmChunkGenerator {
+                                 phase,
+                                 buffer_resource,
+                             )
+-                            .await;
+-                        guest.with(|mut store| {
+-                            let _ = store.data_mut().resource_table.delete::<ChunkBuffer>(
+-                                wasmtime::component::Resource::new_own(buffer_rep),
+-                            );
+-                        });
+-                        result
++                            .await
+                     })
+                 })
+                 .await;

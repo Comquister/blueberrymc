@@ -328,6 +328,18 @@ Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
 Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
+### ganchos: o host nao apaga os recursos que entregou ao plugin
+
+- fix(wasm): apagar pelo numero podia remover um recurso novo do plugin
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: experiencia, lugar e ultimo acesso de jogador offline
+
+- feat(wasm): get-offline-player e set-offline-experience
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
 ## desempenho
 
 ### desempenho: chunks e mundo
