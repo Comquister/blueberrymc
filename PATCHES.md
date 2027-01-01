@@ -438,6 +438,12 @@ Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
 
 - feat(telemetry): o servidor se anuncia como Blueberry no heartbeat e no `pumpkin link` (server_type, server_version e User-Agent)
 
+### motor: aceitar todas as permissoes de plugins
+
+- feat(plugin): accept-all-permissions in blueberry.yml grants every plugin what it asks for, without a question
+
+Claude-Session: https://claude.ai/code/session_01DXommSwzvXw4TexDb1mLrW
+
 ## correcoes
 
 ### correcoes: gerais

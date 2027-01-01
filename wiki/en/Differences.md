@@ -55,3 +55,18 @@ anti-xray:
 - `use-permission`: players with `pumpkin:antixray.bypass` (operators by default) see the real blocks.
 
 Changes apply after a restart. Java clients only: Bedrock players get the real blocks.
+
+## Accepting all plugin permissions
+
+For a private server whose plugins are all yours. In `blueberry.yml`:
+
+```yaml
+plugins:
+  accept-all-permissions: true
+```
+
+Every plugin gets everything it asks for, without a question or a warning, even what was refused before. Earlier answers are kept and apply again once it is off. `blocked_permissions` in `pumpkin.toml` still applies. It affects plugins loaded after the change. It is off by default, and has no effect in `blueberry-world.yml`.
+
+> **Warning:** with it on, every plugin has full access to Blueberry. A native plugin (`.dll`, `.so`, `.dylib`) has no sandbox at all: if the server does not run in a container, it can reach your whole machine. A WebAssembly plugin stays inside its sandbox, but can be given the network and the environment variables.
+
+A `blueberry.yml` written before this option does not gain the section by itself: add the two lines above.
