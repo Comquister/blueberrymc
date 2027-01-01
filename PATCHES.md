@@ -304,6 +304,10 @@ Claude-Session: https://claude.ai/code/session_01DXommUjxgpGpFwTjWEsAc1
 
 Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
 
+### motor: identidade Blueberry na telemetria
+
+- feat(telemetry): o servidor se anuncia como Blueberry no heartbeat e no `pumpkin link` (server_type, server_version e User-Agent)
+
 ## correcoes
 
 ### correcoes: gerais
