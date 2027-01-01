@@ -275,6 +275,41 @@ Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
 Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
+### ganchos: avancos so do cliente, corpo invisivel e contador de voo
+
+- feat(wasm): client-view.show-advancements e hide-advancements
+- feat(wasm): client-override invisible
+- feat(wasm): java-player.reset-flying-time
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: spawn por jogador, perfil, renascimento e bancada sem bloco
+
+- feat(wasm): player.set-spawn-rules
+- feat(wasm): propriedades de perfil do jogador e item-stack.set-profile
+- feat(wasm): mundo e direcao no player-spawn-location-event
+- feat(wasm): player.open-crafting-table
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: inventario de jogador offline e aviso de mudanca de inventario
+
+- feat(wasm): server.get-offline-inventory / set-offline-inventory e o evento player-inventory-change.
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: redstone, troca atomica de slot, bancada de blocos, salvar jogador e mensagens maiores
+
+- feat(wasm): block-redstone-event nos componentes, block-place-event com item, mao e dados do bloco, container replace-stack/take-stack, player.save-data e can-see-entity, server.set-custom-payload-limit.
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: desempenho, limpeza no proximo inicio e edicao em massa
+
+- feat(wasm): limites de geracao e compressao, tempos de carga e tarefas lentas, clear-on-next-start, secoes de chunk, blocos em lote, biomas e entidades como NBT.
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
 ## desempenho
 
 ### desempenho: chunks e mundo

@@ -32,6 +32,18 @@ The `client-view` interface shows virtual entities (displays, interactions, item
 - `natural-monster-spawn-event`: cancellable, keeps natural monsters off a place. `world.wake-redstone`: redstone in a chunk reads its signal again after `redstone-signal-event` held it back.
 - `i18n.add-item-text-components`: item texts as styled components, with `%s` inside any text run.
 - `java-player.show-dialog-with-layout`: button columns, body width and a separate exit button. Dialogs from plugins now reach the client (`show-dialog` never sent them). Inputs are keyed `input0`, `input1`, in order.
+- `client-view.show-advancements` / `hide-advancements`: advancements only some players see. `client-override.invisible`: hides the player's own body, for a client-only bed. `java-player.reset-flying-time`: for screens that freeze movement in the air. The client's chat mode is in `get-settings`, and a client-side time is `set-player-time`.
+- `player.set-spawn-rules`: natural spawning around one player. `player.open-crafting-table`: a crafting table with no block. `player-spawn-location-event` carries `target-world` and `rotation`.
+- `player.get-profile-property` / `set-profile-properties` (others see the change) and `item-stack.set-profile` for player heads.
+- `server.get-offline-inventory` / `set-offline-inventory`: inventory, armor, off hand and ender chest of someone not in the server, by UUID. Writing takes the `revision` that was read; if the player came in or the items changed, nothing is written. For players who are online, the `player-inventory-change` event names the slots that changed each tick.
+- `block-redstone-event` also fires when a repeater, comparator, observer or torch switches on or off; cancelling keeps the state. Pistons already have their own extend event.
+- `block-place-event` carries `item` and `hand`, and a plugin may set `block-entity-nbt` for the new block.
+- `container-block-entity.replace-stack` and `take-stack`: change a slot in one step, with no hopper or player in between.
+- `player.save-data`: writes the player's file now. `player.can-see-entity`: whether the server shows the entity to that player.
+- `server.set-custom-payload-limit`: allows plugin messages above 32767 bytes on a channel (up to 1 MiB).
+- Performance: `server.set-generation-limit`, `set-idle-chunk-compression`, `get-plugin-load-times`, `set-slow-task-threshold` / `take-slow-tasks`, and `entity.get-armor-stand-marker`.
+- `server.clear-on-next-start` (permission `server.reset-files`): deletes server files at the next start, before worlds are read.
+- Bulk edits: `world.get-chunk-section`, `set-block-states`, `set-biome-raw-id`, `server.get-biome-names`, `entity.to-nbt` and `world.spawn-entity-from-nbt`.
 - `java-player.try-send-packet` (and the bedrock one): like `send-packet`, but returns why a packet could not be sent. `send-packet` now logs it instead of dropping it in silence. Team, objective, score and time packets can now be sent.
 - `command-node.require-permission`: hides a subcommand from senders without the permission.
 - `context.get-config-folder`: `configs/<plugin>/`, mounted as `config/` in the sandbox, with the same permissions as the data folder.

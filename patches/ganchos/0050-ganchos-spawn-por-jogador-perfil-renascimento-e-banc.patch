@@ -1,0 +1,439 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 18:42:59 +0000
+Subject: [PATCH 50/51] ganchos: spawn por jogador, perfil, renascimento e
+ bancada sem bloco
+
+- feat(wasm): player.set-spawn-rules
+- feat(wasm): propriedades de perfil do jogador e item-stack.set-profile
+- feat(wasm): mundo e direcao no player-spawn-location-event
+- feat(wasm): player.open-crafting-table
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  5 ++
+ .../src/block/blocks/crafting_table.rs        |  6 ++
+ crates/pumpkin-core/src/entity/player.rs      |  5 ++
+ crates/pumpkin-core/src/plugin/spawn_hook.rs  | 21 ++++++-
+ crates/pumpkin-plugin-api/src/lib.rs          |  1 +
+ crates/pumpkin-plugin-wit/v0.2/common.wit     |  7 +++
+ crates/pumpkin-plugin-wit/v0.2/event.wit      |  4 ++
+ crates/pumpkin-plugin-wit/v0.2/item-stack.wit |  5 +-
+ crates/pumpkin-plugin-wit/v0.2/player.wit     | 17 +++++-
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |  5 +-
+ crates/pumpkin-wasm-host/src/events/player.rs | 21 ++++++-
+ crates/pumpkin-wasm-host/src/item_stack.rs    | 28 ++++++++++
+ crates/pumpkin-wasm-host/src/player.rs        | 56 +++++++++++++++++++
+ 13 files changed, 173 insertions(+), 8 deletions(-)
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index eecedb523..0b440e201 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -85,6 +85,7 @@ fn use_extensions(server: &Server) {
+         &[ClientOverride::CloseScreen, ClientOverride::Invisible(true)],
+     );
+     let icon = ItemStack::new("minecraft:stone", 1);
++    icon.set_profile(None, &[]);
+     let _ = client_view::show_advancements(
+         &viewers,
+         &[ClientAdvancement {
+@@ -105,6 +106,10 @@ fn use_extensions(server: &Server) {
+ 
+     server.send_system_message_to(&[], TextComponent::text("fixture"), false);
+     for player in &players {
++        player.set_spawn_rules(100, true);
++        player.open_crafting_table();
++        let _ = player.get_profile_property("textures");
++        player.set_profile_properties(&[]);
+         for world in &server.get_all_worlds() {
+             let position = BlockPos { x: 0, y: 0, z: 0 };
+             let _ = server.may_use(player, world, position);
+diff --git a/crates/pumpkin-core/src/block/blocks/crafting_table.rs b/crates/pumpkin-core/src/block/blocks/crafting_table.rs
+index 0605194c8..8186b6d50 100644
+--- a/crates/pumpkin-core/src/block/blocks/crafting_table.rs
++++ b/crates/pumpkin-core/src/block/blocks/crafting_table.rs
+@@ -45,6 +45,12 @@ impl BlockBehaviour for CraftingTableBlock {
+     }
+ }
+ 
++/// Opens the screen of a crafting table that is nowhere in the world.
++pub fn open_crafting_table(server: &crate::server::Server, player: &crate::entity::player::Player) {
++    let factory = CraftingTableScreenFactory(server.recipe_manager.clone());
++    player.open_handled_screen(&factory, None);
++}
++
+ struct CraftingTableScreenFactory(Arc<crate::server::RecipeManager>);
+ 
+ impl ScreenHandlerFactory for CraftingTableScreenFactory {
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index a15b947b3..7dc9979e4 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -880,6 +880,9 @@ pub struct Player {
+     pub tab_list_listed: AtomicBool,
+     pub(crate) tab_list_visibility: Mutex<()>,
+     pub per_player_time: AtomicCell<Option<(u64, bool)>>,
++    /// What natural spawning may do on this player's account, as a plugin set it; not saved.
++    pub spawn_monster_percent: std::sync::atomic::AtomicU8,
++    pub spawn_phantoms: std::sync::atomic::AtomicBool,
+     pub per_player_weather: AtomicCell<Option<PlayerWeather>>,
+     pub custom_scoreboard: std::sync::Mutex<Option<CustomScoreboard>>,
+     pub compass_target: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
+@@ -1257,6 +1260,8 @@ impl Player {
+             tab_list_listed: AtomicBool::new(true),
+             tab_list_visibility: Mutex::new(()),
+             per_player_time: AtomicCell::new(None),
++            spawn_monster_percent: std::sync::atomic::AtomicU8::new(100),
++            spawn_phantoms: std::sync::atomic::AtomicBool::new(true),
+             per_player_weather: AtomicCell::new(None),
+             custom_scoreboard: std::sync::Mutex::new(None),
+             compass_target: AtomicCell::new(None),
+diff --git a/crates/pumpkin-core/src/plugin/spawn_hook.rs b/crates/pumpkin-core/src/plugin/spawn_hook.rs
+index 85b24ba37..68b74741b 100644
+--- a/crates/pumpkin-core/src/plugin/spawn_hook.rs
++++ b/crates/pumpkin-core/src/plugin/spawn_hook.rs
+@@ -1,6 +1,7 @@
+ //! Synchronous hooks asked by natural monster spawning, so a plugin can cut the monsters that come
+ //! for a player and keep them out of places. Both are asked inside the tick, so they must be cheap.
+ 
++use std::sync::atomic::Ordering;
+ use std::sync::{Arc, OnceLock};
+ 
+ use pumpkin_data::entity::EntityType;
+@@ -31,6 +32,17 @@ impl Default for PlayerSpawnRules {
+     }
+ }
+ 
++impl PlayerSpawnRules {
++    /// Whichever of the two allows less, for each part.
++    #[must_use]
++    pub fn strictest(self, other: Self) -> Self {
++        Self {
++            monster_percent: self.monster_percent.min(other.monster_percent),
++            phantoms: self.phantoms && other.phantoms,
++        }
++    }
++}
++
+ type PlayerHook = Box<dyn Fn(&Arc<Player>) -> PlayerSpawnRules + Send + Sync>;
+ type PositionHook = Box<dyn Fn(&Arc<World>, BlockPos) -> bool + Send + Sync>;
+ type NaturalHook = Box<
+@@ -99,9 +111,14 @@ pub fn set_natural_spawn_hook(
+ }
+ 
+ pub(crate) fn rules_for(player: &Arc<Player>) -> PlayerSpawnRules {
+-    PLAYER_HOOK
++    let hooked = PLAYER_HOOK
+         .get()
+-        .map_or_else(PlayerSpawnRules::default, |hook| hook(player))
++        .map_or_else(PlayerSpawnRules::default, |hook| hook(player));
++    let own = PlayerSpawnRules {
++        monster_percent: player.spawn_monster_percent.load(Ordering::Relaxed),
++        phantoms: player.spawn_phantoms.load(Ordering::Relaxed),
++    };
++    hooked.strictest(own)
+ }
+ 
+ pub(crate) fn monster_allowed_at(world: &Arc<World>, pos: BlockPos) -> bool {
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index ae34dff5f..d246f97a7 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -182,6 +182,7 @@ pub mod wit {
+             "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.to-nbt",
+             "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.get-raw-custom-data",
+             "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.set-raw-custom-data",
++            "pumpkin:plugin/item-stack@0.2.1#[method]item-stack.set-profile",
+             "pumpkin:plugin/player@0.2.1#[method]player.has-permission",
+             "pumpkin:plugin/player@0.2.1#[method]player.delete-message-by-signature",
+             "pumpkin:plugin/player@0.2.1#[method]player.delete-message-by-id",
+diff --git a/crates/pumpkin-plugin-wit/v0.2/common.wit b/crates/pumpkin-plugin-wit/v0.2/common.wit
+index acef44303..070fa1bc8 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/common.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/common.wit
+@@ -1,6 +1,13 @@
+ /// Provides common types and utilities used across the entire plugin API.
+ @since(version = 0.1.0)
+ interface common {
++    /// A property of a player's profile, such as the `textures` of their skin.
++    record profile-property {
++        name: string,
++        value: string,
++        signature: option<string>,
++    }
++
+     /// Used as a placeholder when codegen can't map a Rust type to a WIT one
+     enum inexpressible-host-type {
+         setinel
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index aee9c9987..63c28c6bd 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -1546,6 +1546,10 @@ interface event {
+     record player-spawn-location-event {
+         player: player,
+         spawn-pos: position,
++        /// The world to appear in; `none` leaves the choice to the server.
++        target-world: option<%world>,
++        /// Yaw and pitch to appear with; `none` leaves the choice to the server.
++        rotation: option<tuple<f32, f32>>,
+         cancelled: bool
+     }
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/item-stack.wit b/crates/pumpkin-plugin-wit/v0.2/item-stack.wit
+index afbc7f6a0..a6de8cee3 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/item-stack.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/item-stack.wit
+@@ -31,7 +31,7 @@ interface item-stack {
+         value: list<u8>,
+     }
+ 
+-    use common.{nbt-entry, nbt-tree, nbt-tag};
++    use common.{nbt-entry, nbt-tree, nbt-tag, profile-property};
+ 
+     /// Registry data of an item type.
+     record item {
+@@ -177,6 +177,9 @@ interface item-stack {
+ 
+         /// Sets the `minecraft:custom_data` component directly from an NBT compound tree.
+         set-raw-custom-data: async func(nbt-data: nbt-tree) -> result<_, string>;
++
++        /// Sets the profile of a player head: whose skin it wears.
++        set-profile: async func(name: option<string>, properties: list<profile-property>);
+     }
+ 
+     /// Returns the item type registered under `key` (with or without `minecraft:`).
+diff --git a/crates/pumpkin-plugin-wit/v0.2/player.wit b/crates/pumpkin-plugin-wit/v0.2/player.wit
+index 14e4346c8..1675824e2 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/player.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/player.wit
+@@ -1,7 +1,7 @@
+ /// Represents a player connected to the Minecraft server.
+ @since(version = 0.1.0)
+ interface player {
+-    use common.{hand, position, game-mode, block-pos};
++    use common.{profile-property, hand, position, game-mode, block-pos};
+     use item-stack.{item-stack};
+     use %world.{%world, entity, ray-trace-block-result, ray-trace-entity-result, equipment-slot};
+     use permission.{permission-level};
+@@ -1309,6 +1309,13 @@ interface player {
+         /// Note: this only updates the fields, it doesn't reload the skin.
+         set-skin: func(skin: player-skin);
+ 
++        /// A property of the player's profile, by name.
++        get-profile-property: func(name: string) -> option<profile-property>;
++
++        /// Replaces the profile properties and shows the player again to whoever sees them,
++        /// themselves once they have no screen open. Fires `player-profile-change-event`.
++        set-profile-properties: func(properties: list<profile-property>);
++
+         /// Returns which skin parts are visible.
+         get-skin-parts: func() -> skin-parts;
+         /// Sets which skin parts are visible.
+@@ -1318,6 +1325,14 @@ interface player {
+ 
+         /// Overrides the time of day shown to this player.
+         set-player-time: func(time: u64, relative: bool);
++
++        /// Opens a working crafting table screen with no block behind it.
++        open-crafting-table: func();
++
++        /// What natural spawning does on this player's account: the share of the per player
++        /// monster cap they bring (0 to 100, 0 spawns no monster for them) and whether phantoms
++        /// come for them. Not saved: set it at every join.
++        set-spawn-rules: func(monster-percent: u8, phantoms: bool);
+         /// Resets the player's time to sync with the server world time.
+         reset-player-time: func();
+         /// Returns the custom time set for this player, if any.
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index b5742b641..74ab34c1b 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -5,7 +5,7 @@ use crate::pumpkin::plugin::{
+ use crate::state::PluginHostState;
+ use wasmtime::component::Resource;
+ 
+-fn cleanup_player(state: &mut PluginHostState, player: &Resource<Player>) {
++pub(crate) fn cleanup_player(state: &mut PluginHostState, player: &Resource<Player>) {
+     state.discard_to_be_removed(player);
+ }
+ 
+@@ -1729,6 +1729,9 @@ impl CleanupEvent for wit_event::PlayerResourcePackStatusEvent {
+ impl CleanupEvent for wit_event::PlayerSpawnLocationEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_player(state, &self.player);
++        if let Some(world) = &self.target_world {
++            cleanup_world(state, world);
++        }
+     }
+ }
+ 
+diff --git a/crates/pumpkin-wasm-host/src/events/player.rs b/crates/pumpkin-wasm-host/src/events/player.rs
+index 4f56be9ea..a15919b2f 100644
+--- a/crates/pumpkin-wasm-host/src/events/player.rs
++++ b/crates/pumpkin-wasm-host/src/events/player.rs
+@@ -2799,15 +2799,27 @@ impl ToFromWasmEvent for PlayerSpawnLocationEvent {
+         let player = state
+             .add(self.player.clone())
+             .expect("failed to add player resource");
++        let target_world = self.world.as_ref().map(|world| {
++            state
++                .add(world.clone())
++                .expect("failed to add world resource")
++        });
+         Self::Wit {
+             player,
++            target_world,
++            rotation: self.rotation,
+             spawn_pos: to_wasm_position(self.spawn_pos),
+             cancelled: self.cancelled,
+         }
+     }
+ 
+     fn apply_wasm_event(&mut self, data: Self::Wit, state: &mut PluginHostState) {
+-        data.cleanup_event(state);
++        self.world = data
++            .target_world
++            .as_ref()
++            .map(|world| consume_world(state, world));
++        self.rotation = data.rotation;
++        crate::events::cleanup_player(state, &data.player);
+         self.cancelled = data.cancelled;
+         self.spawn_pos = from_wasm_position(data.spawn_pos);
+     }
+@@ -2816,8 +2828,11 @@ impl ToFromWasmEvent for PlayerSpawnLocationEvent {
+         Self {
+             player: consume_player(state, &data.player),
+             spawn_pos: from_wasm_position(data.spawn_pos),
+-            world: None,
+-            rotation: None,
++            world: data
++                .target_world
++                .as_ref()
++                .map(|world| consume_world(state, world)),
++            rotation: data.rotation,
+             cancelled: data.cancelled,
+         }
+     }
+diff --git a/crates/pumpkin-wasm-host/src/item_stack.rs b/crates/pumpkin-wasm-host/src/item_stack.rs
+index e1c24245b..6cc23fa86 100644
+--- a/crates/pumpkin-wasm-host/src/item_stack.rs
++++ b/crates/pumpkin-wasm-host/src/item_stack.rs
+@@ -1031,6 +1031,34 @@ impl HostItemStackWithStore<PluginHostState> for HasSelf<PluginHostState> {
+             .map(|c| to_wit_nbt_tree(NbtTag::Compound(c.data.clone()))))
+     }
+ 
++    async fn set_profile(
++        accessor: &Accessor<PluginHostState, Self>,
++        res: Resource<ItemStackHandle>,
++        name: Option<String>,
++        properties: Vec<crate::pumpkin::plugin::common::ProfileProperty>,
++    ) -> wasmtime::Result<()> {
++        use pumpkin_data::data_component_impl::{ProfileImpl, ProfileProperty};
++        let profile = ProfileImpl {
++            name,
++            id: None,
++            properties: properties
++                .into_iter()
++                .map(|property| ProfileProperty {
++                    name: property.name,
++                    value: property.value,
++                    signature: property.signature,
++                })
++                .collect(),
++            texture: None,
++            cape: None,
++            elytra: None,
++            model: None,
++        };
++        let stack = accessor.get_res(&res)?;
++        stack.lock().await.set_data_component(profile);
++        Ok(())
++    }
++
+     async fn set_raw_custom_data(
+         accessor: &Accessor<PluginHostState, Self>,
+         res: Resource<ItemStackHandle>,
+diff --git a/crates/pumpkin-wasm-host/src/player.rs b/crates/pumpkin-wasm-host/src/player.rs
+index bd92a7af1..6fd803204 100644
+--- a/crates/pumpkin-wasm-host/src/player.rs
++++ b/crates/pumpkin-wasm-host/src/player.rs
+@@ -8,6 +8,7 @@ use std::sync::Arc;
+ use std::sync::atomic::Ordering;
+ use wasmtime::component::{Accessor, HasSelf, Resource};
+ 
++use crate::pumpkin::plugin::common::ProfileProperty;
+ use crate::pumpkin::plugin::forms::Form;
+ use crate::pumpkin::plugin::java_dialogs::{Dialog, DialogLayout};
+ use crate::state::PluginHostState;
+@@ -2154,6 +2155,28 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+         Ok(())
+     }
+ 
++    fn open_crafting_table(&mut self, player: Resource<Player>) -> wasmtime::Result<()> {
++        let player = self.get(&player)?;
++        if let Some(server) = player.world().server.upgrade() {
++            pumpkin_core::block::blocks::crafting_table::open_crafting_table(&server, player);
++        }
++        Ok(())
++    }
++
++    fn set_spawn_rules(
++        &mut self,
++        player: Resource<Player>,
++        monster_percent: u8,
++        phantoms: bool,
++    ) -> wasmtime::Result<()> {
++        let player = self.get(&player)?;
++        player
++            .spawn_monster_percent
++            .store(monster_percent.min(100), Ordering::Relaxed);
++        player.spawn_phantoms.store(phantoms, Ordering::Relaxed);
++        Ok(())
++    }
++
+     fn set_player_time(
+         &mut self,
+         player: Resource<Player>,
+@@ -2780,6 +2803,39 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+         Ok(())
+     }
+ 
++    fn get_profile_property(
++        &mut self,
++        player: Resource<Player>,
++        name: String,
++    ) -> wasmtime::Result<Option<ProfileProperty>> {
++        let properties = self.get(&player)?.gameprofile.properties.load();
++        Ok(properties
++            .iter()
++            .find(|property| *property.name == *name)
++            .map(|property| ProfileProperty {
++                name,
++                value: property.value.to_string(),
++                signature: property.signature.as_ref().map(ToString::to_string),
++            }))
++    }
++
++    fn set_profile_properties(
++        &mut self,
++        player: Resource<Player>,
++        properties: Vec<ProfileProperty>,
++    ) -> wasmtime::Result<()> {
++        let properties = properties
++            .into_iter()
++            .map(|property| Property {
++                name: property.name.into(),
++                value: property.value.into(),
++                signature: property.signature.map(Into::into),
++            })
++            .collect();
++        self.get(&player)?.set_profile_properties(properties);
++        Ok(())
++    }
++
+     fn get_skin_parts(&mut self, player: Resource<Player>) -> wasmtime::Result<SkinParts> {
+         let player = self.get(&player)?;
+         let mask = player.config.load().skin_parts;
