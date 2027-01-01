@@ -234,6 +234,47 @@ Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
 Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
+### ganchos: send-packet não descarta pacotes em silêncio
+
+- feat(wasm): try-send-packet devolve o motivo; send-packet registra no log
+- feat(wasm): pacotes de time, objetivo, pontuação e tempo passam a ser enviados
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: uso de blocos, marca de posto por jogador e mensagem a vários
+
+- feat(wasm): server.may-use e player-use-check-event
+- feat(wasm): world.set-placed-by-player
+- feat(wasm): server.send-system-message-to codifica uma vez
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: pacotes recebidos filtrados por tipo no host
+
+- feat(wasm): register-packet-handler nomeia os pacotes Java que o plugin lê
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: recusar monstro natural e acordar o redstone de um chunk
+
+- feat(wasm): natural-monster-spawn-event
+- feat(wasm): world.wake-redstone
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: textos de item com estilo
+
+- feat(wasm): i18n.add-item-text-components
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: dialogos de plugin chegam ao cliente, com colunas e botao de saida
+
+- fix(wasm): show-dialog serializa o dialogo em vez de falhar em silencio
+- feat(wasm): java-player.show-dialog-with-layout
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
 ## desempenho
 
 ### desempenho: chunks e mundo

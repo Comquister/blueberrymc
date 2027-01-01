@@ -1,0 +1,382 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 17:36:21 +0000
+Subject: [PATCH 46/48] ganchos: recusar monstro natural e acordar o redstone
+ de um chunk
+
+- feat(wasm): natural-monster-spawn-event
+- feat(wasm): world.wake-redstone
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  1 +
+ .../src/plugin/api/events/world/mod.rs        |  1 +
+ .../api/events/world/natural_monster_spawn.rs | 23 +++++++
+ crates/pumpkin-core/src/world/mod.rs          | 69 +++++++++++++++++++
+ .../src/world/spawner/natural_spawner.rs      |  3 +-
+ .../src/world/spawner/phantom_spawner.rs      |  1 +
+ .../src/world/tests/redstone_gate_tests.rs    | 16 +++++
+ crates/pumpkin-plugin-api/src/events/kinds.rs |  1 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      | 13 ++++
+ crates/pumpkin-plugin-wit/v0.2/world.wit      |  4 ++
+ crates/pumpkin-wasm-host/src/context.rs       |  1 +
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |  6 ++
+ crates/pumpkin-wasm-host/src/events/mod.rs    |  5 ++
+ crates/pumpkin-wasm-host/src/events/world.rs  | 26 +++++++
+ crates/pumpkin-wasm-host/src/world.rs         | 13 ++++
+ 15 files changed, 182 insertions(+), 1 deletion(-)
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/world/natural_monster_spawn.rs
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 6dcb28c0a..ef92945f3 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -81,6 +81,7 @@ fn use_extensions(server: &Server) {
+             let position = BlockPos { x: 0, y: 0, z: 0 };
+             let _ = server.may_use(player, world, position);
+             world.set_placed_by_player(position, false);
++            world.wake_redstone(0, 0);
+         }
+         let _ = player.get_set_permissions_with_prefix("blueberry-fixture:");
+         player.refresh_commands();
+diff --git a/crates/pumpkin-core/src/plugin/api/events/world/mod.rs b/crates/pumpkin-core/src/plugin/api/events/world/mod.rs
+index 1a15e1863..a01b6507e 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/world/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/world/mod.rs
+@@ -1,3 +1,4 @@
++pub mod natural_monster_spawn;
+ pub mod async_structure_generate;
+ pub mod async_structure_spawn;
+ pub mod chunk_load;
+diff --git a/crates/pumpkin-core/src/plugin/api/events/world/natural_monster_spawn.rs b/crates/pumpkin-core/src/plugin/api/events/world/natural_monster_spawn.rs
+new file mode 100644
+index 000000000..98c06b6a6
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/world/natural_monster_spawn.rs
+@@ -0,0 +1,23 @@
++use std::sync::Arc;
++
++use pumpkin_macros::{Event, cancellable};
++use pumpkin_util::math::position::BlockPos;
++
++use crate::world::World;
++
++/// Natural spawning is about to put a monster somewhere; cancelled, no mob appears there.
++///
++/// Not asked for the mobs of chunk generation. It runs on the thread doing the spawning and can
++/// fire many times per tick: answer quickly.
++#[cancellable]
++#[derive(Event, Clone)]
++pub struct NaturalMonsterSpawnEvent {
++    /// The world of the place.
++    pub world: Arc<World>,
++
++    /// The registry name of the monster.
++    pub entity_type: String,
++
++    /// The block the monster would stand in.
++    pub position: BlockPos,
++}
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 148e5b186..4e9071367 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -7192,6 +7192,75 @@ impl World {
+             .or_else(|| self.entity_index.part_by_id(&self.entities, id))
+     }
+ 
++    /// Whether no plugin cancels `NaturalMonsterSpawnEvent` for this monster at this place.
++    pub(crate) fn plugins_allow_monster(
++        self: &Arc<Self>,
++        entity_type: &EntityType,
++        position: BlockPos,
++    ) -> bool {
++        !self.cancelled_by_plugin(|| {
++            crate::plugin::world::natural_monster_spawn::NaturalMonsterSpawnEvent {
++                world: self.clone(),
++                entity_type: entity_type.resource_name.to_string(),
++                position,
++                cancelled: false,
++            }
++        })
++    }
++
++    /// Has every block of a loaded chunk that redstone drives look at its signal again, for when
++    /// the signals that were held back may now pass. Does nothing where the chunk is not loaded.
++    pub fn wake_redstone(self: &Arc<Self>, chunk: Vector2<i32>) {
++        fn driven(name: &str) -> bool {
++            matches!(
++                name,
++                "redstone_wire"
++                    | "repeater"
++                    | "comparator"
++                    | "redstone_torch"
++                    | "redstone_wall_torch"
++                    | "redstone_lamp"
++                    | "piston"
++                    | "sticky_piston"
++                    | "dispenser"
++                    | "dropper"
++                    | "crafter"
++                    | "hopper"
++                    | "note_block"
++                    | "bell"
++                    | "tnt"
++            ) || ["_door", "_trapdoor", "_fence_gate", "rail", "copper_bulb"]
++                .iter()
++                .any(|suffix| name.ends_with(suffix))
++        }
++
++        let (bottom, top) = (self.get_bottom_y(), self.get_top_y());
++        let Some(positions) = self.level.read_chunk_sync(&chunk, |data| {
++            let mut positions = Vec::new();
++            for y in bottom..=top {
++                for x in 0..16 {
++                    for z in 0..16 {
++                        if let Some(state) = data.section.get_block_absolute_y(x, y, z)
++                            && driven(Block::from_state_id(state).name)
++                        {
++                            positions.push(BlockPos::new(
++                                (chunk.x << 4) + x as i32,
++                                y,
++                                (chunk.y << 4) + z as i32,
++                            ));
++                        }
++                    }
++                }
++            }
++            positions
++        }) else {
++            return;
++        };
++        for position in &positions {
++            self.update_neighbor(position, &Block::AIR);
++        }
++    }
++
+     /// Gets an entity by an entity id
+     pub fn get_entity_by_id(&self, id: i32) -> Option<Arc<dyn EntityBase>> {
+         if let Some(entity) = self.entity_index.by_id(&self.entities, id) {
+diff --git a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+index e29a8c47a..96416ebc5 100644
+--- a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
++++ b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+@@ -1258,7 +1258,8 @@ fn spawn_category_for_position(
+                     is_thundering,
+                 ) && spawn_state.can_spawn(entity_type, &check_pos, world)
+                     && (category.id != MobCategory::MONSTER.id
+-                        || spawn_hook::monster_allowed_at(world, check_pos))
++                        || (spawn_hook::monster_allowed_at(world, check_pos)
++                            && world.plugins_allow_monster(entity_type, check_pos)))
+                     && let Some(planned) = spawn_hook::plan_natural_spawn(
+                         world,
+                         entity_type,
+diff --git a/crates/pumpkin-core/src/world/spawner/phantom_spawner.rs b/crates/pumpkin-core/src/world/spawner/phantom_spawner.rs
+index fe6ed3f91..2afd0204f 100644
+--- a/crates/pumpkin-core/src/world/spawner/phantom_spawner.rs
++++ b/crates/pumpkin-core/src/world/spawner/phantom_spawner.rs
+@@ -71,6 +71,7 @@ impl PhantomSpawner {
+                 Fluid::of_block_state(spawn_state.id),
+                 &EntityType::PHANTOM,
+             ) || !spawn_hook::monster_allowed_at(world, spawn_pos)
++                || !world.plugins_allow_monster(&EntityType::PHANTOM, spawn_pos)
+             {
+                 continue;
+             }
+diff --git a/crates/pumpkin-core/src/world/tests/redstone_gate_tests.rs b/crates/pumpkin-core/src/world/tests/redstone_gate_tests.rs
+index 235dfb8cf..5fa42ff20 100644
+--- a/crates/pumpkin-core/src/world/tests/redstone_gate_tests.rs
++++ b/crates/pumpkin-core/src/world/tests/redstone_gate_tests.rs
+@@ -401,3 +401,19 @@ async fn a_chain_of_powered_rails_stops_at_the_border() -> Result<(), Box<dyn st
+     assert!(!powered(8) && !powered(9), "outside");
+     Ok(())
+ }
++
++#[tokio::test(flavor = "multi_thread")]
++async fn waking_a_chunk_reads_the_held_signal_again() -> Result<(), Box<dyn std::error::Error>> {
++    let rig = rig().await?;
++    rig.claim_the_west();
++    rig.block(at(12, 0), &Block::REDSTONE_LAMP);
++    rig.block(at(13, 0), &Block::REDSTONE_BLOCK);
++    rig.run(2);
++    assert!(!rig.lit(at(12, 0)), "held back");
++
++    hooks::REDSTONE.set(None);
++    rig.world.wake_redstone(Vector2::new(0, 0));
++    rig.run(2);
++    assert!(rig.lit(at(12, 0)));
++    Ok(())
++}
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index 1df09f7fa..fe9379e9b 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -115,6 +115,7 @@ event_kinds! {
+         TimeSkipEvent => TimeSkip, get_time_skip, set_time_skip;
+         PlayerBuildCheckEvent => PlayerBuildCheck, get_player_build_check, set_player_build_check;
+         PlayerUseCheckEvent => PlayerUseCheck, get_player_use_check, set_player_use_check;
++        NaturalMonsterSpawnEvent => NaturalMonsterSpawn, get_natural_monster_spawn, set_natural_monster_spawn;
+         PlayerReadyEvent => PlayerReady, get_player_ready, set_player_ready;
+         PlayerVehicleMoveEvent => PlayerVehicleMove, get_player_vehicle_move, set_player_vehicle_move;
+         PlayerPongEvent => PlayerPong, get_player_pong, set_player_pong;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index 14c99f40c..aee9c9987 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -1986,6 +1986,15 @@ interface event {
+ 
+     /// Somebody asks whether a player may use (open, click, interact with) what is at a place
+     /// (`server.may-use`). Whoever protects land cancels it to say no.
++    /// Natural spawning is about to put a monster somewhere; cancelled, none appears. Not asked
++    /// for chunk generation. Fires often: answer without touching the world.
++    record natural-monster-spawn-event {
++        target-world: %world,
++        entity-type: string,
++        position: block-pos,
++        cancelled: bool
++    }
++
+     record player-use-check-event {
+         player: player,
+         target-world: %world,
+@@ -2424,6 +2433,7 @@ interface event {
+         player-ready,
+         player-build-check,
+         player-use-check,
++        natural-monster-spawn,
+         player-profile-change,
+         game-rules-change,
+         player-vehicle-move,
+@@ -2974,6 +2984,9 @@ interface event {
+         get-player-build-check: func() -> result<player-build-check-event>;
+         set-player-build-check: func(data: player-build-check-event) -> result;
+ 
++        get-natural-monster-spawn: func() -> result<natural-monster-spawn-event>;
++        set-natural-monster-spawn: func(data: natural-monster-spawn-event) -> result;
++
+         get-player-use-check: func() -> result<player-use-check-event>;
+         set-player-use-check: func(data: player-use-check-event) -> result;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/world.wit b/crates/pumpkin-plugin-wit/v0.2/world.wit
+index 4d830843c..29f5527a7 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/world.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/world.wit
+@@ -1236,6 +1236,10 @@ interface %world {
+         /// The mark goes when the block turns into another one. Ignored where the chunk is not loaded.
+         set-placed-by-player: func(pos: block-pos, placed: bool);
+ 
++        /// Has the blocks of a loaded chunk that redstone drives look at their signal again, for
++        /// when what `redstone-signal-event` held back may pass now.
++        wake-redstone: async func(chunk-x: s32, chunk-z: s32);
++
+         /// Sets a custom chunk generator for this world using a registered generator ID.
+         set-chunk-generator: func(generator-id: u32);
+ 
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index 0fe77a342..2691d9c6a 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -661,6 +661,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         EventType::WeatherChange => WeatherChangeEvent::get_name_static(),
+         EventType::PlayerBuildCheck => PlayerBuildCheckEvent::get_name_static(),
+         EventType::PlayerUseCheck => PlayerUseCheckEvent::get_name_static(),
++        EventType::NaturalMonsterSpawn => pumpkin_core::plugin::world::natural_monster_spawn::NaturalMonsterSpawnEvent::get_name_static(),
+         EventType::PlayerReady => PlayerReadyEvent::get_name_static(),
+         EventType::PlayerVehicleMove => PlayerVehicleMoveEvent::get_name_static(),
+         EventType::PlayerPong => PlayerPongEvent::get_name_static(),
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index f8ce76d13..ef28c35f5 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -747,6 +747,12 @@ impl CleanupEvent for wit_event::PlayerBuildCheckEvent {
+     }
+ }
+ 
++impl CleanupEvent for wit_event::NaturalMonsterSpawnEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_world(state, &self.target_world);
++    }
++}
++
+ impl CleanupEvent for wit_event::PlayerUseCheckEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_player(state, &self.player);
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index b559887b9..94a58e6dd 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -785,6 +785,11 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_time_skip,
+         set_time_skip
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::world::natural_monster_spawn::NaturalMonsterSpawnEvent,
++        get_natural_monster_spawn,
++        set_natural_monster_spawn
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::player::PlayerUseCheckEvent,
+         get_player_use_check,
+diff --git a/crates/pumpkin-wasm-host/src/events/world.rs b/crates/pumpkin-wasm-host/src/events/world.rs
+index 080c67f54..ec3f52495 100644
+--- a/crates/pumpkin-wasm-host/src/events/world.rs
++++ b/crates/pumpkin-wasm-host/src/events/world.rs
+@@ -1,3 +1,4 @@
++use pumpkin_core::plugin::world::natural_monster_spawn::NaturalMonsterSpawnEvent;
+ use std::sync::Arc;
+ 
+ use crate::state::PluginHostState;
+@@ -697,3 +698,28 @@ impl ToFromWasmEvent
+         self.cancelled = data.cancelled;
+     }
+ }
++
++impl ToFromWasmEvent for NaturalMonsterSpawnEvent {
++    type Wit = crate::pumpkin::plugin::event::NaturalMonsterSpawnEvent;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let target_world = state
++            .add(self.world.clone())
++            .expect("failed to add world resource");
++        Self::Wit {
++            target_world,
++            entity_type: self.entity_type.clone(),
++            position: crate::events::to_wasm_block_position(self.position),
++            cancelled: self.cancelled,
++        }
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            world: crate::events::consume_world(state, &data.target_world),
++            entity_type: data.entity_type,
++            position: crate::events::from_wasm_block_position(data.position),
++            cancelled: data.cancelled,
++        }
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/world.rs b/crates/pumpkin-wasm-host/src/world.rs
+index 8a6f74c96..58dd53dc0 100644
+--- a/crates/pumpkin-wasm-host/src/world.rs
++++ b/crates/pumpkin-wasm-host/src/world.rs
+@@ -2147,6 +2147,19 @@ impl pumpkin::plugin::world::HostWorldWithStore<PluginHostState> for HasSelf<Plu
+         in_active_context(accessor, world.save()).await
+     }
+ 
++    async fn wake_redstone(
++        accessor: &Accessor<PluginHostState, Self>,
++        world: Resource<World>,
++        chunk_x: i32,
++        chunk_z: i32,
++    ) -> wasmtime::Result<()> {
++        let world = accessor.get_res(&world)?.clone();
++        run_blocking(accessor, move || {
++            world.wake_redstone(pumpkin_util::math::vector2::Vector2::new(chunk_x, chunk_z));
++        })
++        .await
++    }
++
+     async fn write_chunks(
+         accessor: &Accessor<PluginHostState, Self>,
+         world: Resource<World>,

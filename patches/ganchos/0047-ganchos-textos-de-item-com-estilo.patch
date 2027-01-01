@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 17:48:10 +0000
+Subject: [PATCH 47/48] ganchos: textos de item com estilo
+
+- feat(wasm): i18n.add-item-text-components
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |   7 +-
+ crates/pumpkin-core/src/plugin/item_text.rs   | 109 +++++++++++++++---
+ crates/pumpkin-plugin-wit/v0.2/i18n.wit       |   5 +
+ crates/pumpkin-wasm-host/src/i18n.rs          |  22 +++-
+ 4 files changed, 128 insertions(+), 15 deletions(-)
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index ef92945f3..ca69d2ab2 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -3,7 +3,8 @@
+ use blueberry_plugin_api::{BlueberryPlugin, register_blueberry_plugin};
+ use pumpkin_plugin_api::{
+     Context, Plugin, PluginMetadata, Server,
+-    common::BlockPos,
++    common::{BlockPos, Locale},
++    i18n,
+     client_view::{self, ClientOverride, EntityChange, EntityProperty, OverrideKind},
+     command::CommandNode,
+     events::{EventHandler, EventPriority, EventRef, PacketReceivedEvent},
+@@ -57,6 +58,10 @@ fn use_extensions(server: &Server) {
+     server.set_mob_limits(server.get_mob_limits());
+     let _ = server.get_process_memory();
+ 
++    i18n::add_item_text_components(
++        Locale::EnUs,
++        vec![("blueberry-fixture.name".to_string(), TextComponent::text("%s"))],
++    );
+     let players = server.get_all_players();
+     let viewers: Vec<_> = players.iter().collect();
+     let text = TextComponent::text("menu");
+diff --git a/crates/pumpkin-core/src/plugin/item_text.rs b/crates/pumpkin-core/src/plugin/item_text.rs
+index 771951e04..b7d29ec7d 100644
+--- a/crates/pumpkin-core/src/plugin/item_text.rs
++++ b/crates/pumpkin-core/src/plugin/item_text.rs
+@@ -22,10 +22,32 @@ use uuid::Uuid;
+ const NAMESPACE: &str = "pumpkin";
+ const ORIGINAL: &str = "view_original";
+ 
++/// What a key reads in one language.
++enum Template {
++    /// A plain string with `%s` marks.
++    Plain(String),
++    /// A styled component; the marks are in its text runs.
++    Styled(Box<TextComponentBase>),
++}
++
++impl Template {
++    fn fill(&self, with: &[TextComponentBase]) -> TextComponentBase {
++        let mut next = 0;
++        match self {
++            Self::Plain(template) => {
++                let mut whole = TextComponent::text("").0;
++                whole.extra = fill(template, with, &mut next);
++                whole
++            }
++            Self::Styled(component) => fill_component(component, with, &mut next),
++        }
++    }
++}
++
+ #[derive(Default)]
+ struct Texts {
+     /// Plugin, then key, then language. Ordered so two plugins with one key answer the same way.
+-    keys: BTreeMap<String, HashMap<String, HashMap<u32, String>>>,
++    keys: BTreeMap<String, HashMap<String, HashMap<u32, Template>>>,
+     viewers: HashMap<Uuid, Locale>,
+ }
+ 
+@@ -34,14 +56,13 @@ impl Texts {
+         self.viewers.get(&viewer).copied().unwrap_or(Locale::EnUs)
+     }
+ 
+-    fn template(&self, viewer: Uuid, key: &str) -> Option<&str> {
++    fn template(&self, viewer: Uuid, key: &str) -> Option<&Template> {
+         let locale = self.locale_of(viewer) as u32;
+         self.keys.values().find_map(|keys| {
+             let languages = keys.get(key)?;
+             languages
+                 .get(&locale)
+                 .or_else(|| languages.get(&(Locale::EnUs as u32)))
+-                .map(String::as_str)
+         })
+     }
+ 
+@@ -74,6 +95,26 @@ fn write() -> RwLockWriteGuard<'static, Texts> {
+ /// Adds (or replaces) what the keys of `owner` say in `locale`. In a text, `%s` and `%1$s` stand
+ /// for the arguments of the component and `%%` for a percent sign.
+ pub fn add(owner: &str, locale: Locale, texts: impl IntoIterator<Item = (String, String)>) {
++    let texts = texts
++        .into_iter()
++        .map(|(key, text)| (key, Template::Plain(text)));
++    insert(owner, locale, texts);
++}
++
++/// Like [`add`], with styled texts: the marks are filled inside each text run, which keeps its
++/// style, and unnumbered `%s` count the arguments in reading order.
++pub fn add_components(
++    owner: &str,
++    locale: Locale,
++    texts: impl IntoIterator<Item = (String, TextComponent)>,
++) {
++    let texts = texts
++        .into_iter()
++        .map(|(key, text)| (key, Template::Styled(Box::new(text.0))));
++    insert(owner, locale, texts);
++}
++
++fn insert(owner: &str, locale: Locale, texts: impl Iterator<Item = (String, Template)>) {
+     install();
+     let mut all = write();
+     let keys = all.keys.entry(owner.to_owned()).or_default();
+@@ -113,12 +154,39 @@ fn install() {
+     });
+ }
+ 
+-/// `template` with the arguments put in, as a component that keeps each argument's own style.
+-fn fill(template: &str, with: &[TextComponentBase]) -> TextComponentBase {
++/// `component` with the arguments put into its text runs.
++fn fill_component(
++    component: &TextComponentBase,
++    with: &[TextComponentBase],
++    next: &mut usize,
++) -> TextComponentBase {
++    let mut filled = component.clone();
++    let mut parts = Vec::new();
++    if let TextContent::Text { text } = &*component.content
++        && text.contains('%')
++    {
++        parts = fill(text, with, next);
++        *filled.content = TextContent::Text { text: "".into() };
++    }
++    parts.extend(
++        component
++            .extra
++            .iter()
++            .map(|child| fill_component(child, with, next)),
++    );
++    filled.extra = parts;
++    filled
++}
++
++/// `template` with the arguments put in, as components that keep each argument's own style.
++fn fill(
++    template: &str,
++    with: &[TextComponentBase],
++    next: &mut usize,
++) -> Vec<TextComponentBase> {
+     let mut parts = Vec::new();
+     let mut literal = String::new();
+     let mut rest = template;
+-    let mut next = 0;
+     while let Some(at) = rest.find('%') {
+         literal.push_str(&rest[..at]);
+         rest = &rest[at + 1..];
+@@ -129,8 +197,8 @@ fn fill(template: &str, with: &[TextComponentBase]) -> TextComponentBase {
+         }
+         let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+         let argument = if let Some(after) = rest.strip_prefix('s') {
+-            next += 1;
+-            Some((next - 1, after))
++            *next += 1;
++            Some((*next - 1, after))
+         } else {
+             rest[..digits]
+                 .parse::<usize>()
+@@ -154,9 +222,7 @@ fn fill(template: &str, with: &[TextComponentBase]) -> TextComponentBase {
+     if !literal.is_empty() {
+         parts.push(TextComponent::text(literal).0);
+     }
+-    let mut whole = TextComponent::text("").0;
+-    whole.extra = parts;
+-    whole
++    parts
+ }
+ 
+ /// The name and lore of `stack` as the server keeps them, if a plugin's key is in them.
+@@ -233,7 +299,7 @@ impl ItemView for TextView {
+     ) -> Option<TextComponentBase> {
+         read()
+             .template(viewer, translate)
+-            .map(|template| fill(template, with))
++            .map(|template| template.fill(with))
+     }
+ }
+ 
+@@ -276,9 +342,26 @@ mod tests {
+         assert!(TextView.view(viewer, &stack).is_none());
+     }
+ 
++    #[test]
++    fn a_styled_text_is_filled_run_by_run() {
++        let template = TextComponent::text("%s da ")
++            .bold()
++            .add_child(TextComponent::text("%s!").italic());
++        let arguments = [
++            TextComponent::text("Espada").0,
++            TextComponent::text("Ana").0,
++        ];
++        let seen = Template::Styled(Box::new(template.0)).fill(&arguments);
++        assert_eq!(seen.style.bold, Some(true));
++        assert_eq!(seen.extra.last().and_then(|run| run.style.italic), Some(true));
++        assert_eq!(TextComponent(seen).get_text(), "Espada da Ana!");
++    }
++
+     #[test]
+     fn templates_keep_percent_signs_and_unknown_marks() {
+-        let text = |template| TextComponent(fill(template, &[])).get_text();
++        let text = |template: &str| {
++            TextComponent(Template::Plain(template.to_owned()).fill(&[])).get_text()
++        };
+         assert_eq!(text("100%% %d %"), "100% %d %");
+     }
+ }
+diff --git a/crates/pumpkin-plugin-wit/v0.2/i18n.wit b/crates/pumpkin-plugin-wit/v0.2/i18n.wit
+index 8502a0b13..e396cec30 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/i18n.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/i18n.wit
+@@ -1,5 +1,6 @@
+ @since(version = 0.1.0)
+ interface i18n {
++    use text.{text-component};
+     use common.{locale};
+     use uuid.{uuid};
+ 
+@@ -29,6 +30,10 @@ interface i18n {
+     /// no text for a key reads the `en-us` one. The texts go away when the plugin unloads.
+     add-item-texts: func(language: locale, texts: list<tuple<string, string>>);
+ 
++    /// Like `add-item-texts`, with styled texts: `%s` and `%1$s` are filled inside any text run,
++    /// which keeps its own colors and formatting. Unnumbered `%s` count in reading order.
++    add-item-text-components: func(language: locale, texts: list<tuple<string, text-component>>);
++
+     /// Sets the language a player reads those keys in; `none` goes back to `en-us`. What their
+     /// client already shows changes when it is sent to them again.
+     set-viewer-language: func(player: uuid, language: option<locale>);
+diff --git a/crates/pumpkin-wasm-host/src/i18n.rs b/crates/pumpkin-wasm-host/src/i18n.rs
+index 4e1b3def7..07730c14c 100644
+--- a/crates/pumpkin-wasm-host/src/i18n.rs
++++ b/crates/pumpkin-wasm-host/src/i18n.rs
+@@ -1,4 +1,7 @@
+-use crate::pumpkin::plugin::{common::Locale as WitLocale, i18n::Host, uuid::Uuid as WitUuid};
++use crate::pumpkin::plugin::{
++    common::Locale as WitLocale, i18n::Host, text::TextComponent, uuid::Uuid as WitUuid,
++};
++use wasmtime::component::Resource;
+ use crate::state::PluginHostState;
+ use pumpkin_core::plugin::item_text;
+ use pumpkin_util::translation::{Locale as UtilLocale, add_translation_file, get_translation};
+@@ -34,6 +37,23 @@ impl Host for PluginHostState {
+         Ok(())
+     }
+ 
++    fn add_item_text_components(
++        &mut self,
++        language: WitLocale,
++        texts: Vec<(String, Resource<TextComponent>)>,
++    ) -> wasmtime::Result<()> {
++        let texts = texts
++            .into_iter()
++            .map(|(key, text)| Ok((key, self.take(text)?)))
++            .collect::<wasmtime::Result<Vec<_>>>()?;
++        let owner = self
++            .name
++            .as_deref()
++            .ok_or_else(|| wasmtime::Error::msg("the plugin has no name yet"))?;
++        item_text::add_components(owner, wit_to_util_locale(language), texts);
++        Ok(())
++    }
++
+     fn set_viewer_language(
+         &mut self,
+         player: WitUuid,

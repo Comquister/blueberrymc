@@ -1,0 +1,335 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 17:05:17 +0000
+Subject: [PATCH 43/48] =?UTF-8?q?ganchos:=20send-packet=20n=C3=A3o=20desca?=
+ =?UTF-8?q?rta=20pacotes=20em=20sil=C3=AAncio?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- feat(wasm): try-send-packet devolve o motivo; send-packet registra no log
+- feat(wasm): pacotes de time, objetivo, pontuação e tempo passam a ser enviados
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |   4 +
+ crates/pumpkin-plugin-api/src/lib.rs          |   1 +
+ crates/pumpkin-plugin-wit/v0.2/player.wit     |   8 +
+ crates/pumpkin-wasm-host/src/lib.rs           |   1 +
+ crates/pumpkin-wasm-host/src/packet_extra.rs  | 160 ++++++++++++++++++
+ crates/pumpkin-wasm-host/src/player.rs        |  42 ++++-
+ 6 files changed, 208 insertions(+), 8 deletions(-)
+ create mode 100644 crates/pumpkin-wasm-host/src/packet_extra.rs
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index b3e759184..58445f497 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -5,6 +5,7 @@ use pumpkin_plugin_api::{
+     Context, Plugin, PluginMetadata, Server,
+     client_view::{self, ClientOverride, EntityChange, EntityProperty, OverrideKind},
+     command::CommandNode,
++    java_packets::ClientboundPacket,
+     text::TextComponent,
+ };
+ 
+@@ -68,6 +69,9 @@ fn use_extensions(server: &Server) {
+         player.set_die_on_leave(false);
+         player.set_view_limit(player.get_view_limit());
+         player.set_ender_chest_rows(player.get_ender_chest_rows());
++        if let Some(java) = player.as_java() {
++            let _ = java.try_send_packet(&ClientboundPacket::Unknown);
++        }
+     }
+ }
+ 
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index 296798ac5..c7cc4db35 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -194,6 +194,7 @@ pub mod wit {
+             "pumpkin:plugin/player@0.2.1#[method]player.set-ender-chest-item",
+             "pumpkin:plugin/player@0.2.1#[method]player.clear-ender-chest",
+             "pumpkin:plugin/player@0.2.1#[method]java-player.send-packet",
++            "pumpkin:plugin/player@0.2.1#[method]java-player.try-send-packet",
+             "pumpkin:plugin/player@0.2.1#[method]java-player.send-custom-payload",
+             "pumpkin:plugin/player@0.2.1#[method]java-player.send-resource-pack",
+             "pumpkin:plugin/player@0.2.1#[method]java-player.remove-resource-pack",
+diff --git a/crates/pumpkin-plugin-wit/v0.2/player.wit b/crates/pumpkin-plugin-wit/v0.2/player.wit
+index 08bca8fed..6be3b119c 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/player.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/player.wit
+@@ -1550,6 +1550,10 @@ interface player {
+         /// Sends a Java-specific clientbound packet to the player.
+         send-packet: async func(packet: java-packet);
+ 
++        /// Like `send-packet`, but says why when the packet cannot be sent.
++        /// `send-packet` only logs it on the server.
++        try-send-packet: async func(packet: java-packet) -> result<_, string>;
++
+         /// Sends an already-encoded clientbound packet directly to the player without re-observing it.
+         send-raw-packet: func(packet-id: s32, payload: list<u8>);
+ 
+@@ -1624,6 +1628,10 @@ interface player {
+         /// Sends a Bedrock-specific clientbound packet to the player.
+         send-packet: async func(packet: bedrock-packet);
+ 
++        /// Like `send-packet`, but says why when the packet cannot be sent.
++        /// `send-packet` only logs it on the server.
++        try-send-packet: async func(packet: bedrock-packet) -> result<_, string>;
++
+         /// Sends an already-encoded clientbound Bedrock game packet directly to the player.
+         send-raw-packet: func(packet-id: u16, payload: list<u8>);
+ 
+diff --git a/crates/pumpkin-wasm-host/src/lib.rs b/crates/pumpkin-wasm-host/src/lib.rs
+index 33dd01e94..d5b165a03 100644
+--- a/crates/pumpkin-wasm-host/src/lib.rs
++++ b/crates/pumpkin-wasm-host/src/lib.rs
+@@ -49,6 +49,7 @@ pub mod events;
+ pub mod forms;
+ pub mod gametest;
+ pub mod generated_packets;
++pub mod packet_extra;
+ pub mod gui;
+ pub mod i18n;
+ pub mod inventory;
+diff --git a/crates/pumpkin-wasm-host/src/packet_extra.rs b/crates/pumpkin-wasm-host/src/packet_extra.rs
+new file mode 100644
+index 000000000..1a4200683
+--- /dev/null
++++ b/crates/pumpkin-wasm-host/src/packet_extra.rs
+@@ -0,0 +1,160 @@
++//! Clientbound packets that the generated table cannot build, and the error
++//! given for the ones nothing can build.
++
++use bytes::Bytes;
++use pumpkin_protocol::java::client::play::{
++    CResetScore, CSetPlayerTeam, CUpdateObjectives, CUpdateScore, CUpdateTime, TeamMethod,
++    TeamParameters,
++};
++use pumpkin_protocol::{ClientPacket, codec::var_int::VarInt};
++use pumpkin_util::{text::TextComponent, version::JavaMinecraftVersion};
++
++use crate::pumpkin::plugin::java_packets::{ClientboundPacket, TeamMethod as WitTeamMethod};
++
++fn encode<P: ClientPacket>(packet: &P, version: JavaMinecraftVersion) -> Result<Bytes, String> {
++    let mut buf = Vec::new();
++    pumpkin_core::net::java::JavaClient::write_packet_for_version(packet, version, &mut buf)
++        .map_err(|error| format!("could not encode the packet: {error}"))?;
++    Ok(buf.into())
++}
++
++/// The name of the WIT case, for messages.
++fn case_name(packet: &ClientboundPacket) -> String {
++    let debug = format!("{packet:?}");
++    let name = debug.split('(').next().unwrap_or(&debug);
++    name.rsplit("::").next().unwrap_or(name).to_string()
++}
++
++/// Encodes `packet` for a Java client, or says why it cannot be sent.
++pub fn encode_java_packet(
++    packet: &ClientboundPacket,
++    version: JavaMinecraftVersion,
++) -> Result<Bytes, String> {
++    match packet {
++        ClientboundPacket::CUpdateTime(data) => encode(
++            &CUpdateTime {
++                game_time: data.game_time,
++                clock_updates: data.clock_updates.clone(),
++            },
++            version,
++        ),
++        ClientboundPacket::CSetPlayerTeam(data) => {
++            let method = match data.method {
++                WitTeamMethod::Create => TeamMethod::Create,
++                WitTeamMethod::Remove => TeamMethod::Remove,
++                WitTeamMethod::Update => TeamMethod::Update,
++                WitTeamMethod::AddPlayers => TeamMethod::AddPlayers,
++                WitTeamMethod::RemovePlayers => TeamMethod::RemovePlayers,
++            };
++            let texts = data.parameters.as_ref().map(|p| {
++                [&p.display_name, &p.player_prefix, &p.player_suffix]
++                    .map(|text| TextComponent::text(text.clone()))
++            });
++            let parameters = data.parameters.as_ref().zip(texts.as_ref()).map(
++                |(p, [display_name, player_prefix, player_suffix])| TeamParameters {
++                    display_name,
++                    options: p.options,
++                    nametag_visibility: &p.nametag_visibility,
++                    collision_rule: &p.collision_rule,
++                    color: p.color,
++                    player_prefix,
++                    player_suffix,
++                },
++            );
++            encode(
++                &CSetPlayerTeam {
++                    team_name: data.team_name.clone(),
++                    method,
++                    parameters,
++                    players: data.players.clone().into_boxed_slice(),
++                },
++                version,
++            )
++        }
++        ClientboundPacket::CUpdateObjectives(data) => {
++            if data.number_format.is_some() {
++                return Err(
++                    "c-update-objectives: number-format cannot be set from a plugin".into(),
++                );
++            }
++            encode(
++                &CUpdateObjectives {
++                    objective_name: data.objective_name.clone(),
++                    mode: data.mode,
++                    display_name: TextComponent::text(data.display_name.clone()),
++                    render_type: VarInt(data.render_type),
++                    number_format: None,
++                },
++                version,
++            )
++        }
++        ClientboundPacket::CUpdateScore(data) => {
++            if data.number_format.is_some() {
++                return Err("c-update-score: number-format cannot be set from a plugin".into());
++            }
++            encode(
++                &CUpdateScore::new(
++                    data.entity_name.clone(),
++                    data.objective_name.clone(),
++                    VarInt(data.value),
++                    data.display_name.clone().map(TextComponent::text),
++                    None,
++                ),
++                version,
++            )
++        }
++        ClientboundPacket::CResetScore(data) => encode(
++            &CResetScore::new(data.entity_name.clone(), data.objective_name.clone()),
++            version,
++        ),
++        _ => crate::generated_packets::serialize_java_packet(packet, version).ok_or_else(|| {
++            format!(
++                "{} cannot be built from a plugin, send it with send-raw-packet",
++                case_name(packet)
++            )
++        }),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::pumpkin::plugin::java_packets::{CSetPlayerTeam as WitTeam, CUpdateTime as WitTime};
++
++    const VERSION: JavaMinecraftVersion = pumpkin_data::packet::CURRENT_MC_VERSION;
++
++    #[test]
++    fn team_packet_matches_the_server_encoding() {
++        let wit = ClientboundPacket::CSetPlayerTeam(WitTeam {
++            team_name: "nametag".into(),
++            method: WitTeamMethod::AddPlayers,
++            parameters: None,
++            players: vec!["Alex".into()],
++        });
++        let native = CSetPlayerTeam {
++            team_name: "nametag".into(),
++            method: TeamMethod::AddPlayers,
++            parameters: None,
++            players: Box::new(["Alex".to_string()]),
++        };
++        assert_eq!(
++            encode_java_packet(&wit, VERSION).unwrap(),
++            encode(&native, VERSION).unwrap()
++        );
++    }
++
++    #[test]
++    fn time_packet_is_no_longer_dropped() {
++        let wit = ClientboundPacket::CUpdateTime(WitTime {
++            game_time: 10,
++            clock_updates: vec![(0, 6000, 0.0, 1.0)],
++        });
++        assert!(!encode_java_packet(&wit, VERSION).unwrap().is_empty());
++    }
++
++    #[test]
++    fn unsupported_packet_is_an_error_that_names_it() {
++        let error = encode_java_packet(&ClientboundPacket::Unknown, VERSION).unwrap_err();
++        assert!(error.starts_with("Unknown"), "{error}");
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/player.rs b/crates/pumpkin-wasm-host/src/player.rs
+index ee26c0e34..2643aec80 100644
+--- a/crates/pumpkin-wasm-host/src/player.rs
++++ b/crates/pumpkin-wasm-host/src/player.rs
+@@ -4318,19 +4318,30 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
+         player: Resource<pumpkin::plugin::player::JavaPlayer>,
+         packet: pumpkin::plugin::java_packets::ClientboundPacket,
+     ) -> wasmtime::Result<()> {
++        if let Err(error) = Self::try_send_packet(accessor, player, packet).await? {
++            tracing::warn!("A plugin's send-packet was not sent: {error}");
++        }
++        Ok(())
++    }
++
++    async fn try_send_packet(
++        accessor: &Accessor<PluginHostState, Self>,
++        player: Resource<pumpkin::plugin::player::JavaPlayer>,
++        packet: pumpkin::plugin::java_packets::ClientboundPacket,
++    ) -> wasmtime::Result<Result<(), String>> {
+         let player = accessor.get_res(&player)?;
+ 
+         let client = player
+             .client
+             .java()
+             .ok_or_else(|| wasmtime::Error::msg("Not a java player"))?;
+-        if let Some(bytes) = crate::generated_packets::serialize_java_packet(
++        Ok(crate::packet_extra::encode_java_packet(
+             &packet,
+             pumpkin_data::packet::CURRENT_MC_VERSION,
+-        ) {
++        )
++        .map(|bytes| {
+             client.try_enqueue_packet_data(bytes);
+-        }
+-        Ok(())
++        }))
+     }
+ 
+     async fn send_custom_payload(
+@@ -4860,14 +4871,29 @@ impl pumpkin::plugin::player::HostBedrockPlayerWithStore<PluginHostState>
+         player: Resource<pumpkin::plugin::player::BedrockPlayer>,
+         packet: pumpkin::plugin::bedrock_packets::ClientboundPacket,
+     ) -> wasmtime::Result<()> {
+-        let player = accessor.get_res(&player)?.clone();
+-
+-        if let Some(bytes) = crate::generated_packets::serialize_bedrock_packet(&packet) {
+-            in_active_context(accessor, player.client.send_packet_now_data(bytes)).await?;
++        if let Err(error) = Self::try_send_packet(accessor, player, packet).await? {
++            tracing::warn!("A plugin's send-packet was not sent: {error}");
+         }
+         Ok(())
+     }
+ 
++    async fn try_send_packet(
++        accessor: &Accessor<PluginHostState, Self>,
++        player: Resource<pumpkin::plugin::player::BedrockPlayer>,
++        packet: pumpkin::plugin::bedrock_packets::ClientboundPacket,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let player = accessor.get_res(&player)?.clone();
++
++        let Some(bytes) = crate::generated_packets::serialize_bedrock_packet(&packet) else {
++            return Ok(Err(
++                "this bedrock packet cannot be built from a plugin, send it with send-raw-packet"
++                    .to_string(),
++            ));
++        };
++        in_active_context(accessor, player.client.send_packet_now_data(bytes)).await?;
++        Ok(Ok(()))
++    }
++
+     async fn open_form(
+         accessor: &Accessor<PluginHostState, Self>,
+         player: Resource<pumpkin::plugin::player::BedrockPlayer>,
