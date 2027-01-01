@@ -1,0 +1,974 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 19:09:55 +0000
+Subject: [PATCH 51/51] ganchos: inventario de jogador offline e aviso de
+ mudanca de inventario
+
+- feat(wasm): server.get-offline-inventory / set-offline-inventory e o evento player-inventory-change.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  12 ++
+ crates/pumpkin-core/src/data/mod.rs           |   1 +
+ .../src/data/offline_inventory.rs             | 202 ++++++++++++++++++
+ crates/pumpkin-core/src/data/player_server.rs | 184 +++++++++++++++-
+ crates/pumpkin-core/src/entity/player.rs      |  57 +++++
+ .../src/plugin/api/events/player/mod.rs       |   2 +
+ .../events/player/player_inventory_change.rs  |  25 +++
+ crates/pumpkin-core/src/server/mod.rs         |  13 ++
+ crates/pumpkin-plugin-api/src/events/kinds.rs |   1 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      |  11 +
+ crates/pumpkin-plugin-wit/v0.2/server.wit     |  18 ++
+ crates/pumpkin-wasm-host/src/context.rs       |   2 +
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |   6 +
+ crates/pumpkin-wasm-host/src/events/mod.rs    |   5 +
+ crates/pumpkin-wasm-host/src/events/player.rs |  23 ++
+ crates/pumpkin-wasm-host/src/server.rs        |  61 ++++++
+ 16 files changed, 617 insertions(+), 6 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/data/offline_inventory.rs
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/player/player_inventory_change.rs
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 0b440e201..9717e86a7 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -4,6 +4,7 @@ use blueberry_plugin_api::{BlueberryPlugin, register_blueberry_plugin};
+ use pumpkin_plugin_api::{
+     Context, Plugin, PluginMetadata, Server,
+     common::{BlockPos, Locale},
++    mobs::Uuid,
+     i18n,
+     advancement::FrameType,
+     item_stack::ItemStack,
+@@ -45,6 +46,7 @@ impl Plugin for Fixture {
+             EventPriority::Normal,
+             false,
+         )?;
++        offline_inventory(&server).await;
+         CommandNode::literal("admin").require_permission("blueberry-fixture:admin");
+         Ok(())
+     }
+@@ -56,6 +58,16 @@ impl EventHandler<PacketReceivedEvent> for MenuInput {
+     async fn handle(&self, _server: Server, _event: EventRef<'_, PacketReceivedEvent>) {}
+ }
+ 
++async fn offline_inventory(server: &Server) {
++    let id = Uuid { high: 0, low: 0 };
++    if let Ok(saved) = server.get_offline_inventory(id).await {
++        let slots: Vec<_> = saved.slots.iter().map(|(slot, item)| (*slot, item)).collect();
++        let _ = server
++            .set_offline_inventory(id, saved.revision, slots, Vec::new())
++            .await;
++    }
++}
++
+ fn use_extensions(server: &Server) {
+     server.set_distance_limits(Some(8), None);
+     server.set_mob_limits(server.get_mob_limits());
+diff --git a/crates/pumpkin-core/src/data/mod.rs b/crates/pumpkin-core/src/data/mod.rs
+index cd46ebf6a..9438dee42 100644
+--- a/crates/pumpkin-core/src/data/mod.rs
++++ b/crates/pumpkin-core/src/data/mod.rs
+@@ -5,6 +5,7 @@ use tracing::{debug, error, warn};
+ 
+ const DATA_FOLDER: &str = "data/";
+ 
++pub mod offline_inventory;
+ pub mod op;
+ 
+ pub mod advancement_data;
+diff --git a/crates/pumpkin-core/src/data/offline_inventory.rs b/crates/pumpkin-core/src/data/offline_inventory.rs
+new file mode 100644
+index 000000000..0fc1f4d34
+--- /dev/null
++++ b/crates/pumpkin-core/src/data/offline_inventory.rs
+@@ -0,0 +1,202 @@
++//! The items in the saved file of a player who is not in the server.
++
++use std::hash::{DefaultHasher, Hash, Hasher};
++
++use pumpkin_data::item_stack::ItemStack;
++use pumpkin_nbt::compound::NbtCompound;
++use pumpkin_nbt::tag::NbtTag;
++
++/// The names the worn slots have in `equipment`, with their inventory slot.
++const WORN: [(&str, u8); 5] = [
++    ("feet", 36),
++    ("legs", 37),
++    ("chest", 38),
++    ("head", 39),
++    ("offhand", 40),
++];
++/// Slots of the ender chest a file can hold.
++const ENDER_SLOTS: u8 = 54;
++
++pub type Slots = Vec<(u8, ItemStack)>;
++
++/// What a saved player holds. Inventory slots are numbered as for a player in the game: 0 to 35,
++/// then feet, legs, chest, head and off hand.
++pub struct OfflineInventory {
++    /// Changes whenever the items in the file do.
++    pub revision: u64,
++    pub slots: Slots,
++    pub ender_chest: Slots,
++}
++
++/// The inventory slot of an entry of the `Inventory` list.
++fn inventory_slot(entry: &NbtCompound) -> Option<u8> {
++    match entry.get_byte("Slot")? {
++        100 => Some(36),
++        101 => Some(37),
++        102 => Some(38),
++        103 => Some(39),
++        -106 => Some(40),
++        slot => u8::try_from(slot).ok().filter(|slot| *slot <= 40),
++    }
++}
++
++fn ender_slot(entry: &NbtCompound) -> Option<u8> {
++    u8::try_from(entry.get_byte("Slot")?)
++        .ok()
++        .filter(|slot| *slot < ENDER_SLOTS)
++}
++
++fn entries<'a>(nbt: &'a NbtCompound, name: &str) -> impl Iterator<Item = &'a NbtCompound> {
++    nbt.get_list(name)
++        .into_iter()
++        .flatten()
++        .filter_map(NbtTag::extract_compound)
++}
++
++fn revision(nbt: &NbtCompound) -> u64 {
++    let mut hasher = DefaultHasher::new();
++    for name in ["Inventory", "equipment", "EnderItems"] {
++        format!("{:?}", nbt.get(name)).hash(&mut hasher);
++    }
++    hasher.finish()
++}
++
++#[must_use]
++pub fn read(nbt: &NbtCompound) -> OfflineInventory {
++    let mut slots = Slots::new();
++    let mut put = |slot: u8, stack: ItemStack| {
++        slots.retain(|(taken, _)| *taken != slot);
++        slots.push((slot, stack));
++    };
++    for entry in entries(nbt, "Inventory") {
++        if let Some(slot) = inventory_slot(entry)
++            && let Some(stack) = ItemStack::read_item_stack(entry)
++        {
++            put(slot, stack);
++        }
++    }
++    // `equipment` is what the server reads last, so it wins.
++    if let Some(equipment) = nbt.get_compound("equipment") {
++        for (name, slot) in WORN {
++            if let Some(stack) = equipment
++                .get_compound(name)
++                .and_then(ItemStack::read_item_stack)
++            {
++                put(slot, stack);
++            }
++        }
++    }
++    slots.sort_by_key(|(slot, _)| *slot);
++    let ender_chest = entries(nbt, "EnderItems")
++        .filter_map(|entry| Some((ender_slot(entry)?, ItemStack::read_item_stack(entry)?)))
++        .collect();
++    OfflineInventory {
++        revision: revision(nbt),
++        slots,
++        ender_chest,
++    }
++}
++
++/// The list `name` with `slots` as its readable items. An entry this server cannot read is kept,
++/// unless something is put in its slot: it is not the plugin's to lose.
++fn rewrite(
++    nbt: &NbtCompound,
++    name: &str,
++    slot_of: fn(&NbtCompound) -> Option<u8>,
++    slots: &[(u8, ItemStack)],
++    byte_of: fn(u8) -> i8,
++) -> NbtTag {
++    let mut list: Vec<NbtTag> = entries(nbt, name)
++        .filter(|entry| {
++            ItemStack::read_item_stack(entry).is_none()
++                && slot_of(entry).is_none_or(|kept| slots.iter().all(|(slot, _)| *slot != kept))
++        })
++        .cloned()
++        .map(NbtTag::Compound)
++        .collect();
++    for (slot, stack) in slots {
++        if let Some(mut entry) = stack.to_nbt() {
++            entry.put_byte("Slot", byte_of(*slot));
++            list.push(NbtTag::Compound(entry));
++        }
++    }
++    NbtTag::List(list)
++}
++
++/// Replaces the items of the file by `slots` and `ender_chest`, leaving the rest as it is.
++pub fn write(
++    nbt: &mut NbtCompound,
++    slots: &[(u8, ItemStack)],
++    ender_chest: &[(u8, ItemStack)],
++) -> Result<(), String> {
++    for (list, limit) in [(slots, 41), (ender_chest, ENDER_SLOTS)] {
++        let mut seen = [false; ENDER_SLOTS as usize];
++        for (slot, _) in list {
++            if *slot >= limit || std::mem::replace(&mut seen[usize::from(*slot)], true) {
++                return Err(format!("slot {slot} is out of range or given twice"));
++            }
++        }
++    }
++    let inventory = rewrite(nbt, "Inventory", inventory_slot, slots, |slot| match slot {
++        36..=39 => 100 + (slot - 36).cast_signed(),
++        40 => -106,
++        _ => slot.cast_signed(),
++    });
++    let ender = rewrite(nbt, "EnderItems", ender_slot, ender_chest, u8::cast_signed);
++
++    let mut equipment = nbt.get_compound("equipment").cloned().unwrap_or_default();
++    let mut worn = NbtCompound::new();
++    for (name, tag) in std::mem::take(&mut equipment.child_tags) {
++        // Body, saddle and whatever else is not a slot of the inventory stays.
++        if WORN.iter().all(|(known, _)| *known != &*name) {
++            worn.child_tags.insert(name, tag);
++        }
++    }
++    for (name, slot) in WORN {
++        if let Some(entry) = slots
++            .iter()
++            .find(|(taken, _)| *taken == slot)
++            .and_then(|(_, stack)| stack.to_nbt())
++        {
++            worn.put_compound(name, entry);
++        }
++    }
++    nbt.put_compound("equipment", worn);
++    nbt.put("Inventory", inventory);
++    nbt.put("EnderItems", ender);
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pumpkin_data::item::Item;
++
++    #[test]
++    fn items_come_back_and_the_rest_of_the_file_stays() {
++        let mut nbt = NbtCompound::new();
++        nbt.put_int("XpLevel", 7);
++        let mut unknown = NbtCompound::new();
++        unknown.put("id", NbtTag::String("other:thing".into()));
++        unknown.put_byte("Slot", 5);
++        nbt.put("Inventory", NbtTag::List(vec![NbtTag::Compound(unknown)]));
++        let empty = read(&nbt);
++        assert!(empty.slots.is_empty());
++
++        let sword = ItemStack::new(1, &Item::IRON_SWORD);
++        let helmet = ItemStack::new(1, &Item::IRON_HELMET);
++        write(
++            &mut nbt,
++            &[(0, sword.clone()), (39, helmet)],
++            &[(26, sword)],
++        )
++        .unwrap();
++        let after = read(&nbt);
++        assert_ne!(after.revision, empty.revision);
++        assert_eq!(after.slots.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 39]);
++        assert_eq!(after.ender_chest.len(), 1);
++        assert_eq!(nbt.get_int("XpLevel"), Some(7));
++        assert_eq!(nbt.get_list("Inventory").unwrap().len(), 3);
++        assert!(write(&mut nbt, &[(41, ItemStack::EMPTY.clone())], &[]).is_err());
++    }
++}
+diff --git a/crates/pumpkin-core/src/data/player_server.rs b/crates/pumpkin-core/src/data/player_server.rs
+index 1a1b7753d..63feecd66 100644
+--- a/crates/pumpkin-core/src/data/player_server.rs
++++ b/crates/pumpkin-core/src/data/player_server.rs
+@@ -15,6 +15,9 @@ use std::{
+ use tracing::{debug, error};
+ use uuid::Uuid;
+ 
++use crate::data::offline_inventory::{self, OfflineInventory};
++use pumpkin_data::item_stack::ItemStack;
++
+ /// Puts the snapshots of one player's file in order.
+ #[derive(Default)]
+ struct SaveOrder {
+@@ -30,6 +33,40 @@ struct PlayerFiles {
+     storage: PlayerDataStorage,
+     /// Only the players with a snapshot, a write or a read under way.
+     orders: Mutex<HashMap<Uuid, Arc<SaveOrder>>>,
++    /// How many players in the server, or on their way in, hold each file.
++    claims: Mutex<HashMap<Uuid, u32>>,
++}
++
++/// A player's hold on their own file.
++pub enum DataHold {
++    /// Not taken, as for a player built outside a login.
++    Untaken,
++    Held(PlayerClaim),
++    /// Gave it up after the last save: nothing more of this player may be written.
++    Left,
++}
++
++/// Marks a player's file as in use by a player of the server: held from before it is read at
++/// login until after the last save. Meanwhile it cannot be edited from outside.
++pub struct PlayerClaim {
++    files: Arc<PlayerFiles>,
++    uuid: Uuid,
++}
++
++impl Drop for PlayerClaim {
++    fn drop(&mut self) {
++        let mut claims = self
++            .files
++            .claims
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner);
++        if let Some(count) = claims.get_mut(&self.uuid) {
++            *count -= 1;
++            if *count == 0 {
++                claims.remove(&self.uuid);
++            }
++        }
++    }
+ }
+ 
+ /// State of a player that is not on disk yet.
+@@ -104,6 +141,72 @@ impl PlayerFiles {
+         result
+     }
+ 
++    fn claim(self: &Arc<Self>, uuid: Uuid) -> PlayerClaim {
++        let order = self.order(uuid);
++        {
++            // Waits for an edit under way, which the login then reads.
++            let _written = order.written.lock().unwrap_or_else(PoisonError::into_inner);
++            *self
++                .claims
++                .lock()
++                .unwrap_or_else(PoisonError::into_inner)
++                .entry(uuid)
++                .or_default() += 1;
++        }
++        self.release(uuid, order);
++        PlayerClaim {
++            files: self.clone(),
++            uuid,
++        }
++    }
++
++    /// Runs `edit` on the saved data of a player nobody holds, writing what it leaves if it asks
++    /// for that. No login reads the file meanwhile.
++    fn edit<T>(
++        &self,
++        uuid: Uuid,
++        edit: impl FnOnce(&mut NbtCompound) -> Result<(T, bool), String>,
++    ) -> Result<T, String> {
++        if !self.storage.is_save_enabled() {
++            return Err("player data is not saved on this server".into());
++        }
++        let order = self.order(uuid);
++        let result = {
++            let mut written = order.written.lock().unwrap_or_else(PoisonError::into_inner);
++            let claimed = self
++                .claims
++                .lock()
++                .unwrap_or_else(PoisonError::into_inner)
++                .contains_key(&uuid);
++            if claimed {
++                Err("the player is in the server".to_string())
++            } else {
++                self.storage
++                    .load_player_data(&uuid)
++                    .map_err(|error| error.to_string())
++                    .and_then(|(found, mut nbt)| {
++                        if !found {
++                            return Err("this player has no saved data".to_string());
++                        }
++                        let (value, save) = edit(&mut nbt)?;
++                        if save {
++                            self.storage
++                                .save_player_data(&uuid, nbt)
++                                .map_err(|error| error.to_string())?;
++                            // A snapshot taken before this edit must not undo it.
++                            let mut taken =
++                                order.taken.lock().unwrap_or_else(PoisonError::into_inner);
++                            *taken += 1;
++                            *written = *taken;
++                        }
++                        Ok(value)
++                    })
++            }
++        };
++        self.release(uuid, order);
++        result
++    }
++
+     fn load(&self, uuid: Uuid) -> Result<(bool, NbtCompound), PlayerDataError> {
+         let order = self.order(uuid);
+         let result = {
+@@ -145,6 +248,7 @@ impl ServerPlayerData {
+             files: Arc::new(PlayerFiles {
+                 storage: PlayerDataStorage::new(data_path, enabled),
+                 orders: Mutex::default(),
++                claims: Mutex::default(),
+             }),
+             save_interval,
+             started: Instant::now(),
+@@ -152,6 +256,35 @@ impl ServerPlayerData {
+         }
+     }
+ 
++    /// See [`PlayerClaim`].
++    #[must_use]
++    pub fn claim(&self, uuid: Uuid) -> PlayerClaim {
++        self.files.claim(uuid)
++    }
++
++    /// The items saved for a player who is not in the server.
++    pub fn offline_inventory(&self, uuid: Uuid) -> Result<OfflineInventory, String> {
++        self.files
++            .edit(uuid, |nbt| Ok((offline_inventory::read(nbt), false)))
++    }
++
++    /// Replaces them, if they are still those of `revision`.
++    pub fn set_offline_inventory(
++        &self,
++        uuid: Uuid,
++        revision: u64,
++        slots: &[(u8, ItemStack)],
++        ender_chest: &[(u8, ItemStack)],
++    ) -> Result<(), String> {
++        self.files.edit(uuid, |nbt| {
++            if offline_inventory::read(nbt).revision != revision {
++                return Err("the items changed since they were read".into());
++            }
++            offline_inventory::write(nbt, slots, ender_chest)?;
++            Ok(((), true))
++        })
++    }
++
+     /// Handles a player leaving the server.
+     ///
+     /// This function saves player data when they disconnect.
+@@ -171,7 +304,24 @@ impl ServerPlayerData {
+             .on_closed(player.as_ref());
+         player.on_handled_screen_closed();
+ 
+-        self.extract_data_and_save_player(player)
++        let saved = self.extract_data_and_save_player(player);
++        *player
++            .data_claim
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner) = DataHold::Left;
++        saved
++    }
++
++    /// A snapshot of a player still in, or `None` for one who gave up their file.
++    fn snapshot_present(&self, player: &Player) -> Option<Snapshot> {
++        let hold = player
++            .data_claim
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner);
++        (!matches!(*hold, DataHold::Left)).then(|| {
++            self.files
++                .snapshot(player.gameprofile.id, |nbt| player.write_nbt(nbt))
++        })
+     }
+ 
+     /// Performs periodic maintenance tasks.
+@@ -192,7 +342,7 @@ impl ServerPlayerData {
+                 if is_save_due(uuid, self.save_interval, from, now)
+                     && player.client.should_persist_player_data()
+                 {
+-                    snapshots.push(self.files.snapshot(uuid, |nbt| player.write_nbt(nbt)));
++                    snapshots.extend(self.snapshot_present(player));
+                 }
+             }
+         }
+@@ -301,10 +451,8 @@ impl ServerPlayerData {
+             return Ok(());
+         }
+ 
+-        let snapshot = self
+-            .files
+-            .snapshot(player.gameprofile.id, |nbt| player.write_nbt(nbt));
+-        self.files.write(snapshot)
++        self.snapshot_present(player)
++            .map_or(Ok(()), |snapshot| self.files.write(snapshot))
+     }
+ }
+ 
+@@ -318,6 +466,29 @@ mod test {
+     use tempfile::tempdir;
+     use uuid::Uuid;
+ 
++    #[test]
++    fn a_saved_player_is_edited_only_while_away() {
++        let temp_dir = tempdir().unwrap();
++        let data = ServerPlayerData::new(temp_dir.path(), Duration::from_secs(60), true);
++        let uuid = Uuid::new_v4();
++        assert!(data.offline_inventory(uuid).is_err(), "no saved data");
++        let mut nbt = NbtCompound::new();
++        nbt.put_int("XpLevel", 3);
++        data.files.storage.save_player_data(&uuid, nbt).unwrap();
++
++        let stale = data.files.snapshot(uuid, |nbt| nbt.put_int("XpLevel", 1));
++        let read = data.offline_inventory(uuid).unwrap();
++        let claim = data.claim(uuid);
++        assert!(data.offline_inventory(uuid).is_err(), "the player is in");
++        assert!(data.set_offline_inventory(uuid, read.revision, &[], &[]).is_err());
++        drop(claim);
++        assert!(data.set_offline_inventory(uuid, read.revision ^ 1, &[], &[]).is_err());
++        data.set_offline_inventory(uuid, read.revision, &[], &[]).unwrap();
++        data.files.write(stale).unwrap();
++        let saved = data.load_data(&uuid).unwrap().unwrap();
++        assert_eq!(saved.get_int("XpLevel"), Some(3));
++    }
++
+     #[tokio::test]
+     async fn player_data_storage_new() {
+         // Create a temporary directory for testing
+@@ -462,6 +633,7 @@ mod test {
+         let files = PlayerFiles {
+             storage: PlayerDataStorage::new(temp_dir.path().to_path_buf(), true),
+             orders: Mutex::default(),
++            claims: Mutex::default(),
+         };
+         let uuid = Uuid::new_v4();
+ 
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index 7dc9979e4..bd2be3247 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -883,6 +883,10 @@ pub struct Player {
+     /// What natural spawning may do on this player's account, as a plugin set it; not saved.
+     pub spawn_monster_percent: std::sync::atomic::AtomicU8,
+     pub spawn_phantoms: std::sync::atomic::AtomicBool,
++    /// Keeps this player's saved file theirs while they are in.
++    pub data_claim: Mutex<crate::data::player_server::DataHold>,
++    /// Inventory and ender chest as plugins last heard of them; `None` while none listens.
++    inventory_seen: Mutex<Option<(Vec<ItemStack>, Vec<ItemStack>)>>,
+     pub per_player_weather: AtomicCell<Option<PlayerWeather>>,
+     pub custom_scoreboard: std::sync::Mutex<Option<CustomScoreboard>>,
+     pub compass_target: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
+@@ -1262,6 +1266,8 @@ impl Player {
+             per_player_time: AtomicCell::new(None),
+             spawn_monster_percent: std::sync::atomic::AtomicU8::new(100),
+             spawn_phantoms: std::sync::atomic::AtomicBool::new(true),
++            data_claim: Mutex::new(crate::data::player_server::DataHold::Untaken),
++            inventory_seen: Mutex::new(None),
+             per_player_weather: AtomicCell::new(None),
+             custom_scoreboard: std::sync::Mutex::new(None),
+             compass_target: AtomicCell::new(None),
+@@ -4001,6 +4007,7 @@ impl Player {
+         if self.own_rebuild.load(Ordering::Relaxed) != 0 {
+             self.tick_own_rebuild();
+         }
++        self.tell_inventory_changes(server);
+ 
+         // Vanilla ServerGamePacketListenerImpl#tick: floating player and vehicle kicks.
+         if let ClientPlatform::Java(client) = self.client.as_ref() {
+@@ -8670,6 +8677,56 @@ impl Player {
+         }
+     }
+ 
++    /// Fires `PlayerInventoryChangeEvent` for the slots that changed since the last tick, while
++    /// a plugin listens.
++    fn tell_inventory_changes(&self, server: &Server) {
++        use crate::plugin::player::PlayerInventoryChangeEvent;
++        let mut seen = self
++            .inventory_seen
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        if !server
++            .plugin_manager
++            .has_handlers::<PlayerInventoryChangeEvent>()
++        {
++            *seen = None;
++            return;
++        }
++        let items: Vec<ItemStack> = (0..=40).map(|slot| self.inventory.get_slot(slot)).collect();
++        let ender: Vec<ItemStack> = self
++            .ender_chest_inventory
++            .items
++            .read()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .to_vec();
++        let changed = |before: &[ItemStack], now: &[ItemStack]| -> Vec<u8> {
++            (0..)
++                .zip(before.iter().zip(now))
++                .filter(|(_, (before, now))| !before.are_equal(now))
++                .map(|(slot, _)| slot)
++                .collect()
++        };
++        let slots = seen.as_ref().map(|(before_items, before_ender)| {
++            (changed(before_items, &items), changed(before_ender, &ender))
++        });
++        *seen = Some((items, ender));
++        drop(seen);
++        if let Some((slots, ender_slots)) = slots
++            && (!slots.is_empty() || !ender_slots.is_empty())
++            && let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id)
++            && let Some(server) = self.world().server.upgrade()
++        {
++            server.plugin_manager.fire_blocking(
++                &server,
++                PlayerInventoryChangeEvent {
++                    player,
++                    slots,
++                    ender_slots,
++                },
++            );
++        }
++    }
++
+     pub fn open_handled_screen(
+         &self,
+         screen_handler_factory: &dyn ScreenHandlerFactory,
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+index c86502f0a..e2d3ae501 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+@@ -14,6 +14,7 @@ pub mod player_armor_stand_manipulate;
+ pub mod player_bed;
+ pub mod player_bucket;
+ pub mod player_build_check;
++pub mod player_inventory_change;
+ pub mod player_use_check;
+ pub mod player_bucket_entity;
+ pub mod player_change_world;
+@@ -102,6 +103,7 @@ pub use player_armor_stand_manipulate::*;
+ pub use player_bed::*;
+ pub use player_bucket::*;
+ pub use player_build_check::*;
++pub use player_inventory_change::*;
+ pub use player_use_check::*;
+ pub use player_bucket_entity::*;
+ pub use player_change_world::*;
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/player_inventory_change.rs b/crates/pumpkin-core/src/plugin/api/events/player/player_inventory_change.rs
+new file mode 100644
+index 000000000..2bca0a963
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/player/player_inventory_change.rs
+@@ -0,0 +1,25 @@
++use pumpkin_macros::Event;
++use std::sync::Arc;
++
++use super::PlayerEvent;
++use crate::entity::player::Player;
++
++/// Items of a player in the game changed, by whatever means, since the tick before.
++///
++/// Only looked for while a plugin listens.
++#[derive(Event, Clone)]
++pub struct PlayerInventoryChangeEvent {
++    pub player: Arc<Player>,
++
++    /// Inventory slots that changed: 0 to 35, then feet, legs, chest, head and off hand.
++    pub slots: Vec<u8>,
++
++    /// Ender chest slots that changed.
++    pub ender_slots: Vec<u8>,
++}
++
++impl PlayerEvent for PlayerInventoryChangeEvent {
++    fn get_player(&self) -> &Arc<Player> {
++        &self.player
++    }
++}
+diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
+index 22dc8a2a1..78a7ef758 100644
+--- a/crates/pumpkin-core/src/server/mod.rs
++++ b/crates/pumpkin-core/src/server/mod.rs
+@@ -1330,6 +1330,8 @@ impl Server {
+             .unwrap_or_else(std::sync::PoisonError::into_inner)
+             .gamemode;
+ 
++        // Before the file is read, so that nobody edits it between that and the last save.
++        let claim = self.player_data_storage.claim(profile.id);
+         let (world, nbt) = self.load_player_world(&profile.id)?;
+ 
+         let mut player = Player::new(
+@@ -1339,6 +1341,10 @@ impl Server {
+             &world,
+             gamemode,
+         );
++        *player
++            .data_claim
++            .get_mut()
++            .unwrap_or_else(std::sync::PoisonError::into_inner) = crate::data::player_server::DataHold::Held(claim);
+ 
+         if let Some(mut nbt_data) = nbt {
+             player.read_nbt(&mut nbt_data);
+@@ -1527,6 +1533,13 @@ impl Server {
+             player = self
+                 .runtime
+                 .spawn_blocking(move || {
++                    *player
++                        .data_claim
++                        .get_mut()
++                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
++                        crate::data::player_server::DataHold::Held(
++                            server.player_data_storage.claim(id),
++                        );
+                     if let Ok(Some(mut data)) = server.player_data_storage.load_data(&id) {
+                         player.read_nbt(&mut data);
+                     }
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index fe9379e9b..db3fd6be6 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -114,6 +114,7 @@ event_kinds! {
+         EntitiesUnloadEvent => EntitiesUnload, get_entities_unload, set_entities_unload;
+         TimeSkipEvent => TimeSkip, get_time_skip, set_time_skip;
+         PlayerBuildCheckEvent => PlayerBuildCheck, get_player_build_check, set_player_build_check;
++        PlayerInventoryChangeEvent => PlayerInventoryChange, get_player_inventory_change, set_player_inventory_change;
+         PlayerUseCheckEvent => PlayerUseCheck, get_player_use_check, set_player_use_check;
+         NaturalMonsterSpawnEvent => NaturalMonsterSpawn, get_natural_monster_spawn, set_natural_monster_spawn;
+         PlayerReadyEvent => PlayerReady, get_player_ready, set_player_ready;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index 63c28c6bd..7e3616fa9 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -2006,6 +2006,13 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// Items of a player changed since the tick before. Slots as in `offline-inventory`.
++    record player-inventory-change-event {
++        player: player,
++        slots: list<u8>,
++        ender-slots: list<u8>,
++    }
++
+     record player-ready-event {
+         player: player
+     }
+@@ -2436,6 +2443,7 @@ interface event {
+         world-init,
+         player-ready,
+         player-build-check,
++        player-inventory-change,
+         player-use-check,
+         natural-monster-spawn,
+         player-profile-change,
+@@ -2994,6 +3002,9 @@ interface event {
+         get-player-use-check: func() -> result<player-use-check-event>;
+         set-player-use-check: func(data: player-use-check-event) -> result;
+ 
++        get-player-inventory-change: func() -> result<player-inventory-change-event>;
++        set-player-inventory-change: func(data: player-inventory-change-event) -> result;
++
+         get-player-ready: func() -> result<player-ready-event>;
+         set-player-ready: func(data: player-ready-event) -> result;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index 76f396ece..7bd04ed73 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -1,5 +1,6 @@
+ @since(version = 0.1.0)
+ interface server {
++    use item-stack.{item-stack};
+     use player.{player, ban-player-options, ban-ip-options, server-link, known-server-link, server-link-label};
+     use common.{game-mode, block-pos};
+     use %world.{%world, generator-phases};
+@@ -203,6 +204,14 @@ interface server {
+     }
+ 
+     /// Represents the global server instance.
++    /// What a saved player holds. Slots are those of `player.get-inventory-item`: 0 to 35, then
++    /// feet, legs, chest, head and off hand. Empty slots are not listed.
++    record offline-inventory {
++        revision: u64,
++        slots: list<tuple<u8, item-stack>>,
++        ender-chest: list<tuple<u8, item-stack>>,
++    }
++
+     resource server {
+         /// Returns system information (CPU, Memory, OS).
+         /// Fields are returned only if the plugin has the corresponding permissions.
+@@ -222,6 +231,15 @@ interface server {
+ 
+         /// Asks whether `player` may build at `position` of `target-world`. Plugins that protect
+         /// land answer by handling `player-build-check-event`; with none, the answer is yes.
++        /// The items saved for a player who is not in the server. Fails for one who is in, or
++        /// on their way in, and for one with no saved data.
++        get-offline-inventory: async func(id: uuid) -> result<offline-inventory, string>;
++
++        /// Replaces them all: what is not listed becomes empty. `revision` is what
++        /// `get-offline-inventory` gave: if the player came in meanwhile, or the items changed,
++        /// it fails and nothing is written, so an item is never in two places.
++        set-offline-inventory: async func(id: uuid, revision: u64, slots: list<tuple<u8, borrow<item-stack>>>, ender-chest: list<tuple<u8, borrow<item-stack>>>) -> result<_, string>;
++
+         may-build: async func(player: borrow<player>, target-world: borrow<%world>, position: block-pos) -> bool;
+ 
+         /// Like `may-build`, for using what is there (opening, clicking, interacting). Plugins
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index 2691d9c6a..f477134cf 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -252,6 +252,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+             player_pong::PlayerPongEvent,
+             player_ready::PlayerReadyEvent,
+             player_build_check::PlayerBuildCheckEvent,
++            player_inventory_change::PlayerInventoryChangeEvent,
+             player_use_check::PlayerUseCheckEvent,
+             player_vehicle_move::PlayerVehicleMoveEvent,
+             player_recipe_book_click::PlayerRecipeBookClickEvent,
+@@ -660,6 +661,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         EventType::ThunderChange => ThunderChangeEvent::get_name_static(),
+         EventType::WeatherChange => WeatherChangeEvent::get_name_static(),
+         EventType::PlayerBuildCheck => PlayerBuildCheckEvent::get_name_static(),
++        EventType::PlayerInventoryChange => PlayerInventoryChangeEvent::get_name_static(),
+         EventType::PlayerUseCheck => PlayerUseCheckEvent::get_name_static(),
+         EventType::NaturalMonsterSpawn => pumpkin_core::plugin::world::natural_monster_spawn::NaturalMonsterSpawnEvent::get_name_static(),
+         EventType::PlayerReady => PlayerReadyEvent::get_name_static(),
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index 74ab34c1b..c4d0bde17 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -748,6 +748,12 @@ impl CleanupEvent for wit_event::TimeSkipEvent {
+     fn cleanup_event(&self, _state: &mut PluginHostState) {}
+ }
+ 
++impl CleanupEvent for wit_event::PlayerInventoryChangeEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_player(state, &self.player);
++    }
++}
++
+ impl CleanupEvent for wit_event::PlayerBuildCheckEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_player(state, &self.player);
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index 94a58e6dd..431256915 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -795,6 +795,11 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_player_use_check,
+         set_player_use_check
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::player::PlayerInventoryChangeEvent,
++        get_player_inventory_change,
++        set_player_inventory_change
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::player::PlayerBuildCheckEvent,
+         get_player_build_check,
+diff --git a/crates/pumpkin-wasm-host/src/events/player.rs b/crates/pumpkin-wasm-host/src/events/player.rs
+index a15919b2f..e9cff425e 100644
+--- a/crates/pumpkin-wasm-host/src/events/player.rs
++++ b/crates/pumpkin-wasm-host/src/events/player.rs
+@@ -2897,3 +2897,26 @@ impl ToFromWasmEvent for pumpkin_core::plugin::events::player::PlayerTrackEntity
+         }
+     }
+ }
++
++impl ToFromWasmEvent for pumpkin_core::plugin::events::player::PlayerInventoryChangeEvent {
++    type Wit = crate::pumpkin::plugin::event::PlayerInventoryChangeEvent;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let player = state
++            .add(self.player.clone())
++            .expect("failed to add player resource");
++        Self::Wit {
++            player,
++            slots: self.slots.clone(),
++            ender_slots: self.ender_slots.clone(),
++        }
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            player: consume_player(state, &data.player),
++            slots: data.slots,
++            ender_slots: data.ender_slots,
++        }
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index f4898a821..e14e5b124 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -1,3 +1,6 @@
++use crate::pumpkin::plugin::{item_stack::ItemStack as WitItemStack, server::OfflineInventory};
++use pumpkin_data::item_stack::ItemStack;
++use std::sync::Arc;
+ use super::{AccessorExt, in_active_context, run_blocking};
+ use crate::LockIgnorePoison;
+ use crate::RequireServer;
+@@ -790,6 +793,64 @@ impl pumpkin::plugin::server::HostServerWithStore<PluginHostState> for HasSelf<P
+         .await
+     }
+ 
++    async fn get_offline_inventory(
++        accessor: &Accessor<PluginHostState, Self>,
++        _rep: Resource<Server>,
++        id: WitUuid,
++    ) -> wasmtime::Result<Result<OfflineInventory, String>> {
++        let server = accessor.server()?;
++        let id = WitUuid::from_wit(&id);
++        let found = run_blocking(accessor, move || {
++            server.player_data_storage.offline_inventory(id)
++        })
++        .await?;
++        accessor.with(|mut host| {
++            let state = host.get();
++            let mut handles = |slots: Vec<(u8, ItemStack)>| {
++                slots
++                    .into_iter()
++                    .map(|(slot, stack)| {
++                        Ok((slot, state.add(Arc::new(tokio::sync::Mutex::new(stack)))?))
++                    })
++                    .collect::<wasmtime::Result<Vec<_>>>()
++            };
++            Ok(match found {
++                Ok(found) => Ok(OfflineInventory {
++                    revision: found.revision,
++                    slots: handles(found.slots)?,
++                    ender_chest: handles(found.ender_chest)?,
++                }),
++                Err(error) => Err(error),
++            })
++        })
++    }
++
++    async fn set_offline_inventory(
++        accessor: &Accessor<PluginHostState, Self>,
++        _rep: Resource<Server>,
++        id: WitUuid,
++        revision: u64,
++        slots: Vec<(u8, Resource<WitItemStack>)>,
++        ender_chest: Vec<(u8, Resource<WitItemStack>)>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let mut read = [Vec::new(), Vec::new()];
++        for (read, handles) in read.iter_mut().zip([slots, ender_chest]) {
++            for (slot, handle) in handles {
++                let stack = accessor.get_res(&handle)?.lock().await.clone();
++                read.push((slot, stack));
++            }
++        }
++        let [slots, ender_chest] = read;
++        let server = accessor.server()?;
++        let id = WitUuid::from_wit(&id);
++        run_blocking(accessor, move || {
++            server
++                .player_data_storage
++                .set_offline_inventory(id, revision, &slots, &ender_chest)
++        })
++        .await
++    }
++
+     async fn may_build(
+         accessor: &Accessor<PluginHostState, Self>,
+         _rep: Resource<Server>,

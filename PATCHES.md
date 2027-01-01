@@ -275,6 +275,29 @@ Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
 Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
+### ganchos: avancos so do cliente, corpo invisivel e contador de voo
+
+- feat(wasm): client-view.show-advancements e hide-advancements
+- feat(wasm): client-override invisible
+- feat(wasm): java-player.reset-flying-time
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: spawn por jogador, perfil, renascimento e bancada sem bloco
+
+- feat(wasm): player.set-spawn-rules
+- feat(wasm): propriedades de perfil do jogador e item-stack.set-profile
+- feat(wasm): mundo e direcao no player-spawn-location-event
+- feat(wasm): player.open-crafting-table
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: inventario de jogador offline e aviso de mudanca de inventario
+
+- feat(wasm): server.get-offline-inventory / set-offline-inventory e o evento player-inventory-change.
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
 ## desempenho
 
 ### desempenho: chunks e mundo

@@ -1,0 +1,530 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 18:26:32 +0000
+Subject: [PATCH 49/51] ganchos: avancos so do cliente, corpo invisivel e
+ contador de voo
+
+- feat(wasm): client-view.show-advancements e hide-advancements
+- feat(wasm): client-override invisible
+- feat(wasm): java-player.reset-flying-time
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  27 ++-
+ crates/pumpkin-plugin-api/src/lib.rs          |   1 +
+ .../pumpkin-plugin-wit/v0.2/client-view.wit   |  33 +++-
+ crates/pumpkin-plugin-wit/v0.2/player.wit     |   4 +
+ .../java/client/play/update_advancement.rs    | 170 ++++++++++++++++++
+ crates/pumpkin-wasm-host/src/client_view.rs   | 102 +++++++++++
+ crates/pumpkin-wasm-host/src/player.rs        |  10 ++
+ 7 files changed, 344 insertions(+), 3 deletions(-)
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 448962920..eecedb523 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -5,8 +5,10 @@ use pumpkin_plugin_api::{
+     Context, Plugin, PluginMetadata, Server,
+     common::{BlockPos, Locale},
+     i18n,
++    advancement::FrameType,
++    item_stack::ItemStack,
+     java_dialogs::{Dialog, DialogLayout, DialogType},
+-    client_view::{self, ClientOverride, EntityChange, EntityProperty, OverrideKind},
++    client_view::{self, ClientAdvancement, ClientOverride, EntityChange, EntityProperty, OverrideKind},
+     command::CommandNode,
+     events::{EventHandler, EventPriority, EventRef, PacketReceivedEvent},
+     java_packets::ClientboundPacket,
+@@ -78,7 +80,27 @@ fn use_extensions(server: &Server) {
+             EntityChange::Remove(vec![id]),
+         ],
+     );
+-    let _ = client_view::override_state(&viewers, &[ClientOverride::CloseScreen]);
++    let _ = client_view::override_state(
++        &viewers,
++        &[ClientOverride::CloseScreen, ClientOverride::Invisible(true)],
++    );
++    let icon = ItemStack::new("minecraft:stone", 1);
++    let _ = client_view::show_advancements(
++        &viewers,
++        &[ClientAdvancement {
++            id: "blueberry-fixture:root".to_string(),
++            parent: None,
++            title: &text,
++            description: &text,
++            icon: &icon,
++            frame: FrameType::Task,
++            background: None,
++            x: 0.0,
++            y: 0.0,
++            done: false,
++        }],
++    );
++    client_view::hide_advancements(&viewers, &["blueberry-fixture:root".to_string()]);
+     client_view::restore_state(&viewers, &[OverrideKind::Inventory]);
+ 
+     server.send_system_message_to(&[], TextComponent::text("fixture"), false);
+@@ -97,6 +119,7 @@ fn use_extensions(server: &Server) {
+         player.set_view_limit(player.get_view_limit());
+         player.set_ender_chest_rows(player.get_ender_chest_rows());
+         if let Some(java) = player.as_java() {
++            java.reset_flying_time();
+             let _ = java.show_dialog_with_layout(
+                 Dialog {
+                     title: TextComponent::text("menu"),
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index c7cc4db35..ae34dff5f 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -68,6 +68,7 @@ pub mod wit {
+         sync: [
+             "pumpkin:plugin/client-view@0.2.1#change-entities",
+             "pumpkin:plugin/client-view@0.2.1#override-state",
++            "pumpkin:plugin/client-view@0.2.1#show-advancements",
+             "pumpkin:plugin/block-entity@0.2.1#[method]container-block-entity.set-stack",
+             "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.get-title",
+             "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.set-title",
+diff --git a/crates/pumpkin-plugin-wit/v0.2/client-view.wit b/crates/pumpkin-plugin-wit/v0.2/client-view.wit
+index d43bace59..68b67d752 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/client-view.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/client-view.wit
+@@ -10,6 +10,7 @@ interface client-view {
+     use text.{text-component};
+     use item-stack.{item-stack};
+     use player.{player};
++    use advancement.{frame-type};
+     use display.{billboard-mode, item-display-mode, text-alignment, display-transformation};
+ 
+     /// Base flags of an entity. Both are always written together.
+@@ -187,6 +188,9 @@ interface client-view {
+         block-break-speed(f32),
+         /// Lies the player down in the bed at this block, on their own screen.
+         bed(block-pos),
++        /// Hides (or shows) the player's own body on their own screen, for one lying in a
++        /// client-only bed. Their next real change of state, such as sneaking, undoes it.
++        invisible(bool),
+         /// Closes the screen on the client only. To close a container for real, use
+         /// `close-inventory`.
+         close-screen,
+@@ -203,7 +207,34 @@ interface client-view {
+         flight,
+         block-break-speed,
+         bed,
+-    }
++        invisible,
++    }
++
++    /// An advancement only its viewers see, in the advancements screen.
++    record client-advancement {
++        /// Namespaced id. A namespace of the plugin's own keeps it clear of real ones.
++        id: string,
++        /// Another client advancement, sent before or with this one; without it, a new tab.
++        parent: option<string>,
++        title: borrow<text-component>,
++        description: borrow<text-component>,
++        icon: borrow<item-stack>,
++        frame: frame-type,
++        /// Background texture of the tab, used by roots.
++        background: option<string>,
++        x: f32,
++        y: f32,
++        /// Whether it is shown as obtained.
++        done: bool,
++    }
++
++    /// Adds the advancements to the viewers' screens, or replaces those with the same id. No
++    /// toast is shown. The server forgets them: send them again after a join, and after
++    /// anything that makes the client reload its advancements.
++    show-advancements: async func(viewers: list<borrow<player>>, advancements: list<client-advancement>) -> result<_, string>;
++
++    /// Takes away client advancements by id.
++    hide-advancements: func(viewers: list<borrow<player>>, ids: list<string>);
+ 
+     /// Reserves `count` (1 to 4096) consecutive entity ids that no server entity will use,
+     /// and returns the first.
+diff --git a/crates/pumpkin-plugin-wit/v0.2/player.wit b/crates/pumpkin-plugin-wit/v0.2/player.wit
+index c8d326e53..14e4346c8 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/player.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/player.wit
+@@ -1566,6 +1566,10 @@ interface player {
+         /// Shows a dialog to the player.
+         show-dialog: async func(dialog: dialog);
+ 
++        /// Starts the flying kick's count again, for a screen that holds the player in the air
++        /// by freezing movement. Call it while the screen is up: one call covers a few seconds.
++        reset-flying-time: func();
++
+         /// Like `show-dialog`, with a layout, and saying why when the dialog cannot be shown.
+         /// Inputs are keyed `input0`, `input1`, in order; a custom button of a dialog with
+         /// inputs sends them back under those keys.
+diff --git a/crates/pumpkin-protocol/src/java/client/play/update_advancement.rs b/crates/pumpkin-protocol/src/java/client/play/update_advancement.rs
+index 5a25939f4..4ac076798 100644
+--- a/crates/pumpkin-protocol/src/java/client/play/update_advancement.rs
++++ b/crates/pumpkin-protocol/src/java/client/play/update_advancement.rs
+@@ -4,7 +4,9 @@ use pumpkin_data::Advancement;
+ use pumpkin_data::advancement_data::AdvancementProgressData;
+ use pumpkin_data::packet::clientbound::play::UPDATE_ADVANCEMENTS;
+ use pumpkin_macros::java_packet;
++use pumpkin_data::item_stack::ItemStack;
+ use pumpkin_util::identifier::Identifier;
++use pumpkin_util::text::TextComponent;
+ 
+ use crate::ClientPacket;
+ use crate::ser::NetworkWriteExt;
+@@ -136,3 +138,171 @@ impl ClientPacket for CUpdateAdvancements {
+         Ok(())
+     }
+ }
++
++/// One advancement that only a client holds, with a single criterion of its own.
++pub struct ClientAdvancement {
++    pub id: Identifier,
++    pub parent: Option<Identifier>,
++    pub title: TextComponent,
++    pub description: TextComponent,
++    pub icon: ItemStack,
++    /// Task, challenge, goal.
++    pub frame: i32,
++    pub background: Option<String>,
++    pub x: f32,
++    pub y: f32,
++    pub done: bool,
++}
++
++const CLIENT_CRITERION: &str = "done";
++
++/// [`CUpdateAdvancements`] for advancements that are not the server's: it adds to what the
++/// client has, never resets it.
++#[java_packet(UPDATE_ADVANCEMENTS)]
++pub struct CUpdateClientAdvancements {
++    pub added: Vec<ClientAdvancement>,
++    pub removed: Vec<Identifier>,
++}
++
++impl ClientPacket for CUpdateClientAdvancements {
++    fn write_packet_data(
++        &self,
++        mut write: impl std::io::Write,
++        version: &JavaMinecraftVersion,
++    ) -> Result<(), crate::ser::WritingError> {
++        write.write_bool(false)?;
++
++        write.write_var_int(&VarInt(self.added.len() as i32))?;
++        for adv in &self.added {
++            write.write_string(&adv.id.to_string())?;
++            write.write_bool(adv.parent.is_some())?;
++            if let Some(parent) = &adv.parent {
++                write.write_string(&parent.to_string())?;
++            }
++            write.write_bool(true)?;
++            write.write_component(&adv.title, version)?;
++            write.write_component(&adv.description, version)?;
++            ItemStackTemplateSerializer::from(adv.icon.clone())
++                .write_with_version(&mut write, version)?;
++            write.write_var_int(&VarInt(adv.frame))?;
++            write.write_i32_be(i32::from(adv.background.is_some()))?;
++            if let Some(background) = &adv.background {
++                write.write_string(background)?;
++            }
++            if *version < JavaMinecraftVersion::V_26_3 {
++                write.write_f32_be(adv.x)?;
++                write.write_f32_be(adv.y)?;
++            }
++            if *version < JavaMinecraftVersion::V_1_20_2 {
++                write.write_var_int(&VarInt(1))?;
++                write.write_string(CLIENT_CRITERION)?;
++            }
++            write.write_var_int(&VarInt(1))?;
++            write.write_var_int(&VarInt(1))?;
++            write.write_string(CLIENT_CRITERION)?;
++            if *version >= JavaMinecraftVersion::V_1_20 {
++                write.write_bool(false)?;
++            }
++            if *version >= JavaMinecraftVersion::V_26_3 {
++                write.write_f32_be(adv.x)?;
++                write.write_f32_be(adv.y)?;
++            }
++        }
++
++        write.write_var_int(&VarInt(self.removed.len() as i32))?;
++        for id in &self.removed {
++            write.write_string(&id.to_string())?;
++        }
++
++        write.write_var_int(&VarInt(self.added.len() as i32))?;
++        for adv in &self.added {
++            write.write_string(&adv.id.to_string())?;
++            write.write_var_int(&VarInt(1))?;
++            write.write_string(CLIENT_CRITERION)?;
++            write.write_bool(adv.done)?;
++            if adv.done {
++                write.write_i64_be(0)?;
++            }
++        }
++
++        if *version >= JavaMinecraftVersion::V_1_21_5 {
++            write.write_bool(false)?;
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pumpkin_data::advancement_data::{AdvancementDisplay, AdvancementReward, FrameType};
++    use pumpkin_data::advancement_data::Criteria;
++    use pumpkin_data::item::Item;
++
++    fn bytes(packet: &impl ClientPacket, version: JavaMinecraftVersion) -> Vec<u8> {
++        let mut out = Vec::new();
++        packet.write_packet_data(&mut out, &version).unwrap();
++        out
++    }
++
++    #[test]
++    fn a_client_advancement_is_written_like_the_server_s() {
++        let id = Identifier::parse("test:root").unwrap();
++        let display = Box::leak(Box::new(AdvancementDisplay {
++            title: "test.title",
++            description: "test.description",
++            item_icon: ItemStack::new(1, &Item::STONE),
++            frame_type: FrameType::Goal,
++            background_texture: None,
++            show_toast: false,
++            hidden: false,
++            announce_to_chat: false,
++            x: 1.0,
++            y: 2.0,
++        }));
++        let native: &'static Advancement = Box::leak(Box::new(Advancement {
++            id: id.clone(),
++            parent: None,
++            send_telemetry: false,
++            display: Some(display),
++            reward: Box::leak(Box::new(AdvancementReward {
++                experience: 0,
++                recipes: &[],
++            })),
++            requirements: &[&["done"]],
++            criteria: &["done"],
++            criteria_definitions: &[],
++        }));
++        let server = CUpdateAdvancements::new(
++            false,
++            vec![native],
++            vec![AdvancementProgressData {
++                id: id.clone(),
++                progress: vec![Criteria {
++                    criterion_id: "done".into(),
++                    achieve_date: None,
++                }],
++            }],
++            Vec::new(),
++            false,
++        );
++        let client = CUpdateClientAdvancements {
++            added: vec![ClientAdvancement {
++                id,
++                parent: None,
++                title: display.get_title(),
++                description: display.get_description(),
++                icon: ItemStack::new(1, &Item::STONE),
++                frame: FrameType::Goal as i32,
++                background: None,
++                x: 1.0,
++                y: 2.0,
++                done: false,
++            }],
++            removed: Vec::new(),
++        };
++        for version in [JavaMinecraftVersion::V_1_21_5, JavaMinecraftVersion::V_26_3] {
++            assert_eq!(bytes(&client, version), bytes(&server, version));
++        }
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/client_view.rs b/crates/pumpkin-wasm-host/src/client_view.rs
+index 43fd83890..3a786826a 100644
+--- a/crates/pumpkin-wasm-host/src/client_view.rs
++++ b/crates/pumpkin-wasm-host/src/client_view.rs
+@@ -14,7 +14,10 @@ use pumpkin_data::{
+     },
+ };
+ use pumpkin_data::{item_stack::ItemStack, packet::CURRENT_MC_VERSION};
++use crate::pumpkin::plugin::{advancement::FrameType, client_view::ClientAdvancement};
+ use pumpkin_protocol::codec::var_int::VarInt;
++use pumpkin_protocol::java::client::play::{self as protocol, CUpdateClientAdvancements};
++use pumpkin_util::identifier::Identifier;
+ use pumpkin_protocol::{
+     codec::{item_stack_seralizer::ItemStackSerializer, item_view},
+     java::client::play::{
+@@ -545,6 +548,7 @@ enum Override {
+     },
+     BlockBreakSpeed(f64),
+     Bed(BlockPos),
++    Invisible(bool),
+     CloseScreen,
+     StopBlockSounds,
+     MapColors {
+@@ -625,6 +629,7 @@ async fn read_override(
+         },
+         O::BlockBreakSpeed(v) => Override::BlockBreakSpeed(f64::from(v)),
+         O::Bed(pos) => Override::Bed(BlockPos::new(pos.x, pos.y, pos.z)),
++        O::Invisible(hidden) => Override::Invisible(hidden),
+         O::CloseScreen => Override::CloseScreen,
+         O::StopBlockSounds => Override::StopBlockSounds,
+         O::MapColors(m) => {
+@@ -663,6 +668,27 @@ fn send_pose(player: &Player, pose: EntityPose, bed: Option<BlockPos>) {
+     ));
+ }
+ 
++/// The player's own base flags, with the invisibility bit as asked; `None` sends the real ones.
++fn send_own_flags(player: &Player, invisible: Option<bool>) {
++    const INVISIBLE: i8 = 1 << 5;
++    let entity: &Entity = &player.living_entity.entity;
++    let mut flags = entity.flags.load(Ordering::Relaxed);
++    match invisible {
++        Some(true) => flags |= INVISIBLE,
++        Some(false) => flags &= !INVISIBLE,
++        None => {}
++    }
++    let mut out = Vec::new();
++    if put(&mut out, entity::DATA_SHARED_FLAGS_ID, flags).is_err() {
++        return;
++    }
++    out.push(0xff);
++    player.try_send_client_packet(&CSetEntityMetadata::new(
++        player.entity_id().into(),
++        out.into(),
++    ));
++}
++
+ fn send_block_break_speed(player: &Player, value: f64) {
+     player.try_send_client_packet(&CUpdateAttributes::new(
+         player.entity_id().into(),
+@@ -723,6 +749,7 @@ fn send_override(player: &Player, value: &Override) {
+         } => player.try_send_client_packet(&CPlayerAbilities::new(*flags, *fly_speed, *walk_speed)),
+         Override::BlockBreakSpeed(value) => send_block_break_speed(player, *value),
+         Override::Bed(pos) => send_pose(player, EntityPose::Sleeping, Some(*pos)),
++        Override::Invisible(hidden) => send_own_flags(player, Some(*hidden)),
+         Override::CloseScreen => {
+             let sync_id = player
+                 .current_screen_handler
+@@ -804,6 +831,7 @@ fn restore(player: &Player, kind: OverrideKind) {
+             let entity: &Entity = &player.living_entity.entity;
+             send_pose(player, entity.pose.load(), None);
+         }
++        OverrideKind::Invisible => send_own_flags(player, None),
+     }
+ }
+ 
+@@ -817,6 +845,29 @@ impl Host for PluginHostState {
+         Ok(Entity::reserve_ids(count.cast_signed()))
+     }
+ 
++    fn hide_advancements(
++        &mut self,
++        viewers: Vec<Resource<WitPlayer>>,
++        ids: Vec<String>,
++    ) -> wasmtime::Result<()> {
++        // An id that does not parse names nothing that was shown.
++        let removed: Vec<_> = ids
++            .iter()
++            .filter_map(|id| Identifier::parse(id).ok())
++            .collect();
++        let packet = CUpdateClientAdvancements {
++            added: Vec::new(),
++            removed,
++        };
++        for viewer in viewers {
++            let player = self.get(&viewer)?;
++            if player.client.java().is_some() {
++                player.try_send_client_packet(&packet);
++            }
++        }
++        Ok(())
++    }
++
+     fn restore_state(
+         &mut self,
+         viewers: Vec<Resource<WitPlayer>>,
+@@ -836,6 +887,57 @@ impl Host for PluginHostState {
+ }
+ 
+ impl HostWithStore<PluginHostState> for HasSelf<PluginHostState> {
++    async fn show_advancements(
++        accessor: &Accessor<PluginHostState, Self>,
++        viewers: Vec<Resource<WitPlayer>>,
++        advancements: Vec<ClientAdvancement>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let mut added = Vec::with_capacity(advancements.len());
++        for adv in advancements {
++            let icon = read_item(accessor, Some(&adv.icon)).await?;
++            let parse = |id: &str| {
++                Identifier::parse(id).map_err(|_| format!("invalid advancement id \"{id}\""))
++            };
++            let ids = parse(&adv.id).and_then(|id| {
++                let parent = adv.parent.as_deref().map(parse).transpose()?;
++                Ok((id, parent))
++            });
++            let (id, parent) = match ids {
++                Ok(ids) => ids,
++                Err(error) => return Ok(Err(error)),
++            };
++            if icon.is_empty() {
++                return Ok(Err(format!("advancement {id} needs an icon")));
++            }
++            let title = accessor.get_res(&adv.title)?.clone();
++            let description = accessor.get_res(&adv.description)?.clone();
++            added.push(protocol::ClientAdvancement {
++                id,
++                parent,
++                title,
++                description,
++                icon,
++                frame: match adv.frame {
++                    FrameType::Task => 0,
++                    FrameType::Challenge => 1,
++                    FrameType::Goal => 2,
++                },
++                background: adv.background,
++                x: adv.x,
++                y: adv.y,
++                done: adv.done,
++            });
++        }
++        let packet = CUpdateClientAdvancements {
++            added,
++            removed: Vec::new(),
++        };
++        for player in java_viewers(accessor, &viewers)? {
++            player.try_send_client_packet(&packet);
++        }
++        Ok(Ok(()))
++    }
++
+     async fn change_entities(
+         accessor: &Accessor<PluginHostState, Self>,
+         viewers: Vec<Resource<WitPlayer>>,
+diff --git a/crates/pumpkin-wasm-host/src/player.rs b/crates/pumpkin-wasm-host/src/player.rs
+index 6fa08136d..bd92a7af1 100644
+--- a/crates/pumpkin-wasm-host/src/player.rs
++++ b/crates/pumpkin-wasm-host/src/player.rs
+@@ -4128,6 +4128,16 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
+ }
+ 
+ impl pumpkin::plugin::player::HostJavaPlayer for PluginHostState {
++    fn reset_flying_time(
++        &mut self,
++        player: Resource<pumpkin::plugin::player::JavaPlayer>,
++    ) -> wasmtime::Result<()> {
++        if let Some(client) = self.get(&player)?.client.java() {
++            client.reset_flying_ticks();
++        }
++        Ok(())
++    }
++
+     fn get_version(
+         &mut self,
+         player: Resource<pumpkin::plugin::player::JavaPlayer>,

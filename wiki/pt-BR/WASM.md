@@ -32,6 +32,10 @@ A interface `client-view` mostra entidades virtuais (displays, interactions, ite
 - `natural-monster-spawn-event`: cancelável, impede monstros naturais num lugar. `world.wake-redstone`: o redstone de um chunk relê o sinal depois que o `redstone-signal-event` o segurou.
 - `i18n.add-item-text-components`: textos de item como componentes com estilo, com `%s` dentro de qualquer trecho.
 - `java-player.show-dialog-with-layout`: colunas de botões, largura do texto e botão de saída separado. Diálogos de plugins agora chegam ao cliente (o `show-dialog` nunca os enviava). Os campos têm as chaves `input0`, `input1`, na ordem.
+- `client-view.show-advancements` / `hide-advancements`: avanços que só alguns jogadores veem. `client-override.invisible`: esconde o próprio corpo do jogador, para uma cama só do cliente. `java-player.reset-flying-time`: para telas que seguram o jogador no ar. O modo de chat do cliente está em `get-settings`, e um horário só do cliente é `set-player-time`.
+- `player.set-spawn-rules`: spawn natural em volta de um jogador. `player.open-crafting-table`: bancada sem bloco. `player-spawn-location-event` leva `target-world` e `rotation`.
+- `player.get-profile-property` / `set-profile-properties` (os outros veem a troca) e `item-stack.set-profile` para cabeças de jogador.
+- `server.get-offline-inventory` / `set-offline-inventory`: inventário, armadura, mão secundária e baú do fim de quem não está no servidor, pelo UUID. Gravar exige a `revision` lida; se o jogador entrou ou os itens mudaram, nada é gravado. Para quem está online, o evento `player-inventory-change` diz quais slots mudaram a cada tick.
 - `java-player.try-send-packet` (e o de bedrock): como `send-packet`, mas devolve por que o pacote não pôde ser enviado. O `send-packet` agora registra isso no log em vez de descartar em silêncio. Pacotes de times, objetivos, pontuação e tempo passaram a ser enviados.
 - `command-node.require-permission`: esconde um subcomando de quem não tem a permissão.
 - `context.get-config-folder`: `configs/<plugin>/`, montada como `config/` no sandbox, com as mesmas permissões da pasta de dados.
