@@ -1,0 +1,814 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 18:10:22 +0000
+Subject: [PATCH 48/48] ganchos: dialogos de plugin chegam ao cliente, com
+ colunas e botao de saida
+
+- fix(wasm): show-dialog serializa o dialogo em vez de falhar em silencio
+- feat(wasm): java-player.show-dialog-with-layout
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  19 ++
+ .../pumpkin-plugin-wit/v0.2/java-dialogs.wit  |  11 +
+ crates/pumpkin-plugin-wit/v0.2/player.wit     |   7 +-
+ .../src/java/client/dialog.rs                 | 282 +++++++++++++++++-
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |  80 ++---
+ crates/pumpkin-wasm-host/src/events/dialog.rs |  72 +++--
+ crates/pumpkin-wasm-host/src/player.rs        | 142 ++++++---
+ 7 files changed, 505 insertions(+), 108 deletions(-)
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index ca69d2ab2..448962920 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -5,6 +5,7 @@ use pumpkin_plugin_api::{
+     Context, Plugin, PluginMetadata, Server,
+     common::{BlockPos, Locale},
+     i18n,
++    java_dialogs::{Dialog, DialogLayout, DialogType},
+     client_view::{self, ClientOverride, EntityChange, EntityProperty, OverrideKind},
+     command::CommandNode,
+     events::{EventHandler, EventPriority, EventRef, PacketReceivedEvent},
+@@ -96,6 +97,24 @@ fn use_extensions(server: &Server) {
+         player.set_view_limit(player.get_view_limit());
+         player.set_ender_chest_rows(player.get_ender_chest_rows());
+         if let Some(java) = player.as_java() {
++            let _ = java.show_dialog_with_layout(
++                Dialog {
++                    title: TextComponent::text("menu"),
++                    type_: DialogType::Notice,
++                    body: Vec::new(),
++                    inputs: Vec::new(),
++                    buttons: Vec::new(),
++                    links: Vec::new(),
++                    after_action: None,
++                    can_close_with_escape: true,
++                    external_title: None,
++                },
++                DialogLayout {
++                    columns: None,
++                    body_width: None,
++                    exit_button: None,
++                },
++            );
+             let _ = java.try_send_packet(&ClientboundPacket::Unknown);
+         }
+     }
+diff --git a/crates/pumpkin-plugin-wit/v0.2/java-dialogs.wit b/crates/pumpkin-plugin-wit/v0.2/java-dialogs.wit
+index 49d3d696e..473b8024c 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/java-dialogs.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/java-dialogs.wit
+@@ -132,6 +132,17 @@ interface java-dialogs {
+         announcements,
+     }
+ 
++    /// How a dialog is laid out, for `show-dialog-with-layout`.
++    record dialog-layout {
++        /// Columns of buttons of a multi-action or server-links dialog, 2 when not said.
++        columns: option<u32>,
++        /// Width of the text body, from 1 to 1024, 200 when not said.
++        body-width: option<u32>,
++        /// A button apart from the others that leaves the dialog. Multi-action and
++        /// server-links only.
++        exit-button: option<action-button>,
++    }
++
+     /// Represents a dialog shown to a Java Edition player.
+     record dialog {
+         /// The main title of the dialog.
+diff --git a/crates/pumpkin-plugin-wit/v0.2/player.wit b/crates/pumpkin-plugin-wit/v0.2/player.wit
+index 6be3b119c..c8d326e53 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/player.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/player.wit
+@@ -8,7 +8,7 @@ interface player {
+     use text.{text-component};
+     use gui.{gui};
+     use forms.{form};
+-    use java-dialogs.{dialog};
++    use java-dialogs.{dialog, dialog-layout};
+     use java-packets.{clientbound-packet as java-packet};
+     use bedrock-packets.{clientbound-packet as bedrock-packet};
+     use uuid.{uuid};
+@@ -1566,6 +1566,11 @@ interface player {
+         /// Shows a dialog to the player.
+         show-dialog: async func(dialog: dialog);
+ 
++        /// Like `show-dialog`, with a layout, and saying why when the dialog cannot be shown.
++        /// Inputs are keyed `input0`, `input1`, in order; a custom button of a dialog with
++        /// inputs sends them back under those keys.
++        show-dialog-with-layout: async func(dialog: dialog, layout: dialog-layout) -> result<_, string>;
++
+         /// Clears any currently shown dialog for the player.
+         clear-dialog: async func();
+ 
+diff --git a/crates/pumpkin-protocol/src/java/client/dialog.rs b/crates/pumpkin-protocol/src/java/client/dialog.rs
+index fdc2e9b39..0ec823759 100644
+--- a/crates/pumpkin-protocol/src/java/client/dialog.rs
++++ b/crates/pumpkin-protocol/src/java/client/dialog.rs
+@@ -1,6 +1,7 @@
+ use pumpkin_util::text::TextComponent;
+ 
+ use crate::ser::NetworkWriteExt;
++use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
+ use pumpkin_util::version::JavaMinecraftVersion;
+ 
+ pub struct DialogNBT<'a>(pub DialogNBTSource<'a>);
+@@ -22,9 +23,14 @@ impl<'a> DialogNBT<'a> {
+         version: &JavaMinecraftVersion,
+     ) -> Result<(), crate::ser::WritingError> {
+         match &self.0 {
+-            DialogNBTSource::Struct(_dialog) => Err(crate::ser::WritingError::Message(
+-                "Serializing Dialog struct to NBT is not supported".to_string(),
+-            )),
++            DialogNBTSource::Struct(dialog) => {
++                let compound = dialog
++                    .to_nbt(version)
++                    .map_err(crate::ser::WritingError::Message)?;
++                let tag = pumpkin_nbt::tag::NbtTag::Compound(compound);
++                write.write_nbt_with_version(Some(&tag), version)?;
++                Ok(())
++            }
+             DialogNBTSource::Nbt(nbt) => {
+                 let tag = pumpkin_nbt::tag::NbtTag::Compound((*nbt).clone());
+                 write.write_nbt_with_version(Some(&tag), version)?;
+@@ -47,7 +53,12 @@ pub struct Dialog {
+     pub inputs: Vec<DialogInput>,
+     pub buttons: Vec<ActionButton>,
+     pub links: Vec<DialogLink>,
+-    pub exit_action: Option<DialogAction>,
++    /// The button that leaves a list of buttons.
++    pub exit_action: Option<ActionButton>,
++    /// Columns of a list of buttons, 2 when not said.
++    pub columns: Option<i32>,
++    /// Width of the text body, 200 when not said.
++    pub body_width: Option<i32>,
+     pub after_action: Option<String>,
+     pub can_close_with_escape: bool,
+     pub external_title: Option<TextComponent>,
+@@ -56,7 +67,8 @@ pub struct Dialog {
+ #[derive(Clone, Debug)]
+ pub enum DialogBody {
+     PlainMessage { contents: TextComponent },
+-    Item { item: i32 }, // TODO: ItemStack serialization to NBT
++    /// An item, by registry name.
++    Item { id: String, count: i32 },
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -109,3 +121,263 @@ pub struct DialogLink {
+     pub label: crate::Label,
+     pub url: String,
+ }
++
++fn text(component: &TextComponent, version: &JavaMinecraftVersion) -> NbtTag {
++    component.to_nbt_tag_for_version(version)
++}
++
++fn string(value: &str) -> NbtTag {
++    NbtTag::String(value.into())
++}
++
++fn typed(kind: &str) -> NbtCompound {
++    let mut compound = NbtCompound::new();
++    compound.put("type", string(kind));
++    compound
++}
++
++fn list(compounds: impl IntoIterator<Item = NbtCompound>) -> NbtTag {
++    NbtTag::List(compounds.into_iter().map(NbtTag::Compound).collect())
++}
++
++fn width(value: u32) -> NbtTag {
++    NbtTag::Int(value.clamp(1, 1024).cast_signed())
++}
++
++impl Dialog {
++    /// The dialog in the format of vanilla's dialog registry.
++    ///
++    /// Inputs are keyed `input0`, `input1`, in order. With inputs, a custom button sends them
++    /// back under those keys, next to its own `payload`.
++    pub fn to_nbt(&self, version: &JavaMinecraftVersion) -> Result<NbtCompound, String> {
++        let mut dialog = typed(&self.r#type);
++        dialog.put("title", text(&self.title, version));
++        if let Some(title) = &self.external_title {
++            dialog.put("external_title", text(title, version));
++        }
++        dialog.put(
++            "can_close_with_escape",
++            NbtTag::Byte(i8::from(self.can_close_with_escape)),
++        );
++        // Pausing only matters in singleplayer, and `after_action: none` forbids it.
++        dialog.put("pause", NbtTag::Byte(0));
++        if let Some(action) = &self.after_action
++            && matches!(action.as_str(), "close" | "none" | "wait_for_response")
++        {
++            dialog.put("after_action", string(action));
++        }
++        if !self.body.is_empty() {
++            dialog.put(
++                "body",
++                list(self.body.iter().map(|body| self.body_nbt(body, version))),
++            );
++        }
++        if !self.inputs.is_empty() {
++            let inputs = self
++                .inputs
++                .iter()
++                .enumerate()
++                .map(|(index, input)| input_nbt(&format!("input{index}"), input, version));
++            dialog.put("inputs", list(inputs));
++        }
++
++        let button = |button: &ActionButton| self.button_nbt(button, version);
++        match self.r#type.as_str() {
++            "minecraft:notice" => {
++                if let Some(action) = self.buttons.first() {
++                    dialog.put("action", NbtTag::Compound(button(action)));
++                }
++            }
++            "minecraft:confirmation" => {
++                let [yes, no, ..] = self.buttons.as_slice() else {
++                    return Err("a confirmation dialog needs two buttons".into());
++                };
++                dialog.put("yes", NbtTag::Compound(button(yes)));
++                dialog.put("no", NbtTag::Compound(button(no)));
++            }
++            "minecraft:multi_action" | "minecraft:server_links" => {
++                if self.r#type == "minecraft:multi_action" {
++                    if self.buttons.is_empty() {
++                        return Err("a multi action dialog needs at least one button".into());
++                    }
++                    dialog.put("actions", list(self.buttons.iter().map(button)));
++                }
++                if let Some(columns) = self.columns {
++                    dialog.put("columns", NbtTag::Int(columns.max(1)));
++                }
++                if let Some(exit) = &self.exit_action {
++                    dialog.put("exit_action", NbtTag::Compound(button(exit)));
++                }
++            }
++            other => return Err(format!("a {other} dialog cannot be built here")),
++        }
++        Ok(dialog)
++    }
++
++    fn body_nbt(&self, body: &DialogBody, version: &JavaMinecraftVersion) -> NbtCompound {
++        match body {
++            DialogBody::PlainMessage { contents } => {
++                let mut compound = typed("minecraft:plain_message");
++                compound.put("contents", text(contents, version));
++                if let Some(body_width) = self.body_width {
++                    compound.put("width", NbtTag::Int(body_width.clamp(1, 1024)));
++                }
++                compound
++            }
++            DialogBody::Item { id, count } => {
++                let mut item = NbtCompound::new();
++                item.put("id", string(id));
++                item.put("count", NbtTag::Int((*count).max(1)));
++                let mut compound = typed("minecraft:item");
++                compound.put("item", NbtTag::Compound(item));
++                compound
++            }
++        }
++    }
++
++    fn button_nbt(&self, button: &ActionButton, version: &JavaMinecraftVersion) -> NbtCompound {
++        let mut compound = NbtCompound::new();
++        compound.put("label", text(&button.text, version));
++        if let Some(tooltip) = &button.tooltip {
++            compound.put("tooltip", text(tooltip, version));
++        }
++        if let Some(value) = button.width {
++            compound.put("width", width(value));
++        }
++        let action = match &button.action {
++            DialogAction::OpenUrl { url } => {
++                let mut action = typed("minecraft:open_url");
++                action.put("url", string(url));
++                action
++            }
++            DialogAction::Custom { id, payload } => {
++                let payload = payload.as_ref().map(|bytes| {
++                    NbtTag::ByteArray(bytes.iter().map(|byte| byte.cast_signed()).collect())
++                });
++                let (kind, field) = if self.inputs.is_empty() {
++                    ("minecraft:custom", "payload")
++                } else {
++                    ("minecraft:dynamic/custom", "additions")
++                };
++                let mut action = typed(kind);
++                action.put("id", string(id));
++                if let Some(payload) = payload {
++                    if field == "additions" {
++                        let mut additions = NbtCompound::new();
++                        additions.put("payload", payload);
++                        action.put(field, NbtTag::Compound(additions));
++                    } else {
++                        action.put(field, payload);
++                    }
++                }
++                action
++            }
++        };
++        compound.put("action", NbtTag::Compound(action));
++        compound
++    }
++}
++
++fn input_nbt(key: &str, input: &DialogInput, version: &JavaMinecraftVersion) -> NbtCompound {
++    let (kind, label) = match input {
++        DialogInput::Boolean { label, .. } => ("minecraft:boolean", label),
++        DialogInput::Text { label, .. } => ("minecraft:text", label),
++        DialogInput::NumberRange { label, .. } => ("minecraft:number_range", label),
++        DialogInput::SingleOption { label, .. } => ("minecraft:single_option", label),
++    };
++    let mut compound = typed(kind);
++    compound.put("key", string(key));
++    compound.put("label", text(label, version));
++    match input {
++        DialogInput::Boolean { default_value, .. } => {
++            compound.put("initial", NbtTag::Byte(i8::from(*default_value)));
++        }
++        // Vanilla's text field has no placeholder.
++        DialogInput::Text { default_value, .. } => {
++            compound.put("initial", string(default_value));
++        }
++        DialogInput::NumberRange {
++            min,
++            max,
++            initial,
++            step,
++            label_format,
++            ..
++        } => {
++            compound.put("start", NbtTag::Float(*min));
++            compound.put("end", NbtTag::Float(*max));
++            compound.put("initial", NbtTag::Float(*initial));
++            if *step > 0.0 {
++                compound.put("step", NbtTag::Float(*step));
++            }
++            if let Some(format) = label_format {
++                compound.put("label_format", string(format));
++            }
++        }
++        DialogInput::SingleOption {
++            options,
++            initial_index,
++            ..
++        } => {
++            let options = options.iter().enumerate().map(|(index, display)| {
++                let mut option = NbtCompound::new();
++                option.put("id", string(&index.to_string()));
++                option.put("display", text(display, version));
++                if index == *initial_index as usize {
++                    option.put("initial", NbtTag::Byte(1));
++                }
++                option
++            });
++            compound.put("options", list(options));
++        }
++    }
++    compound
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn button(label: &str) -> ActionButton {
++        ActionButton {
++            text: TextComponent::text(label.to_string()),
++            tooltip: None,
++            width: None,
++            action: DialogAction::Custom {
++                id: "test:click".into(),
++                payload: None,
++            },
++        }
++    }
++
++    #[test]
++    fn a_multi_action_dialog_carries_its_layout() {
++        let mut dialog = Dialog {
++            r#type: "minecraft:multi_action".into(),
++            title: TextComponent::text("menu"),
++            body: Vec::new(),
++            inputs: Vec::new(),
++            buttons: vec![button("a")],
++            links: Vec::new(),
++            exit_action: Some(button("back")),
++            columns: Some(3),
++            body_width: None,
++            after_action: Some("peek".into()),
++            can_close_with_escape: true,
++            external_title: None,
++        };
++        let version = JavaMinecraftVersion::V_26_3;
++        let nbt = dialog.to_nbt(&version).unwrap();
++        assert_eq!(nbt.get_int("columns"), Some(3));
++        assert!(nbt.get_compound("exit_action").is_some());
++        assert!(nbt.get("after_action").is_none());
++        let mut bytes = Vec::new();
++        DialogNBT::from_dialog(&dialog)
++            .write_packet_data(&mut bytes, &version)
++            .unwrap();
++        assert!(!bytes.is_empty());
++
++        dialog.buttons.clear();
++        assert!(dialog.to_nbt(&version).is_err());
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index ef28c35f5..b5742b641 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -13,7 +13,7 @@ fn cleanup_world(state: &mut PluginHostState, world: &Resource<World>) {
+     state.discard_to_be_removed(world);
+ }
+ 
+-fn cleanup_text_component(state: &mut PluginHostState, text_component: &Resource<TextComponent>) {
++pub(crate) fn cleanup_text_component(state: &mut PluginHostState, text_component: &Resource<TextComponent>) {
+     state.discard_to_be_removed(text_component);
+ }
+ 
+@@ -283,49 +283,57 @@ impl CleanupEvent for wit_event::DialogClearEvent {
+ impl CleanupEvent for wit_event::DialogShowEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_player(state, &self.player);
+-        cleanup_text_component(state, &self.dialog.title);
+-        for body in &self.dialog.body {
+-            match body {
+-                crate::pumpkin::plugin::java_dialogs::DialogBody::PlainMessage(c) => {
+-                    cleanup_text_component(state, c);
+-                }
+-                crate::pumpkin::plugin::java_dialogs::DialogBody::Item(item) => {
+-                    cleanup_item_stack(state, item);
+-                }
++        cleanup_dialog(state, &self.dialog);
++    }
++}
++
++/// Drops the resources a dialog holds.
++pub(crate) fn cleanup_dialog(
++    state: &mut PluginHostState,
++    dialog: &crate::pumpkin::plugin::java_dialogs::Dialog,
++) {
++    cleanup_text_component(state, &dialog.title);
++    for body in &dialog.body {
++        match body {
++            crate::pumpkin::plugin::java_dialogs::DialogBody::PlainMessage(c) => {
++                cleanup_text_component(state, c);
+             }
+-        }
+-        for input in &self.dialog.inputs {
+-            use crate::pumpkin::plugin::java_dialogs::DialogInput;
+-            match input {
+-                DialogInput::Bool(b) => cleanup_text_component(state, &b.label),
+-                DialogInput::Text(t) => {
+-                    cleanup_text_component(state, &t.label);
+-                    cleanup_text_component(state, &t.placeholder);
+-                }
+-                DialogInput::NumberRange(n) => cleanup_text_component(state, &n.label),
+-                DialogInput::SingleOption(s) => {
+-                    cleanup_text_component(state, &s.label);
+-                    for opt in &s.options {
+-                        cleanup_text_component(state, opt);
+-                    }
+-                }
++            crate::pumpkin::plugin::java_dialogs::DialogBody::Item(item) => {
++                cleanup_item_stack(state, item);
+             }
+         }
+-        for button in &self.dialog.buttons {
+-            cleanup_text_component(state, &button.text);
+-            if let Some(tooltip) = &button.tooltip {
+-                cleanup_text_component(state, tooltip);
++    }
++    for input in &dialog.inputs {
++        use crate::pumpkin::plugin::java_dialogs::DialogInput;
++        match input {
++            DialogInput::Bool(b) => cleanup_text_component(state, &b.label),
++            DialogInput::Text(t) => {
++                cleanup_text_component(state, &t.label);
++                cleanup_text_component(state, &t.placeholder);
+             }
+-        }
+-        for link in &self.dialog.links {
+-            if let crate::pumpkin::plugin::java_dialogs::LinkLabel::Custom(c) = &link.label {
+-                cleanup_text_component(state, c);
++            DialogInput::NumberRange(n) => cleanup_text_component(state, &n.label),
++            DialogInput::SingleOption(s) => {
++                cleanup_text_component(state, &s.label);
++                for opt in &s.options {
++                    cleanup_text_component(state, opt);
++                }
+             }
+         }
+-        if let Some(ext_title) = &self.dialog.external_title {
+-            cleanup_text_component(state, ext_title);
++    }
++    for button in &dialog.buttons {
++        cleanup_text_component(state, &button.text);
++        if let Some(tooltip) = &button.tooltip {
++            cleanup_text_component(state, tooltip);
++        }
++    }
++    for link in &dialog.links {
++        if let crate::pumpkin::plugin::java_dialogs::LinkLabel::Custom(c) = &link.label {
++            cleanup_text_component(state, c);
+         }
+     }
++    if let Some(ext_title) = &dialog.external_title {
++        cleanup_text_component(state, ext_title);
++    }
+ }
+ 
+ impl CleanupEvent for wit_event::ServerCommandEvent {
+diff --git a/crates/pumpkin-wasm-host/src/events/dialog.rs b/crates/pumpkin-wasm-host/src/events/dialog.rs
+index 10c75b962..8a6befe89 100644
+--- a/crates/pumpkin-wasm-host/src/events/dialog.rs
++++ b/crates/pumpkin-wasm-host/src/events/dialog.rs
+@@ -28,6 +28,27 @@ use pumpkin_core::plugin::api::events::dialog::{
+ };
+ 
+ #[allow(clippy::too_many_lines)]
++pub(crate) fn protocol_button_from_wasm(
++    state: &PluginHostState,
++    b: &ActionButton,
++) -> ProtocolActionButton {
++    ProtocolActionButton {
++        text: text_component_from_resource(state, &b.text),
++        tooltip: b
++            .tooltip
++            .as_ref()
++            .map(|t| text_component_from_resource(state, t)),
++        width: b.width,
++        action: match &b.action {
++            Action::OpenUrl(u) => DialogAction::OpenUrl { url: u.clone() },
++            Action::CustomClick(c) => DialogAction::Custom {
++                id: c.id.clone(),
++                payload: c.payload.clone(),
++            },
++        },
++    }
++}
++
+ pub(crate) fn protocol_dialog_from_wasm(
+     state: &PluginHostState,
+     dialog: &Dialog,
+@@ -41,7 +62,20 @@ pub(crate) fn protocol_dialog_from_wasm(
+             DialogBody::PlainMessage(c) => ProtocolDialogBody::PlainMessage {
+                 contents: text_component_from_resource(state, c),
+             },
+-            DialogBody::Item(_i) => ProtocolDialogBody::Item { item: 0 },
++            DialogBody::Item(item) => {
++                let stack = state.get(item).expect("invalid item stack resource");
++                // Nothing else holds the plugin's handle while its call is here.
++                let (id, count) = stack.try_lock().map_or_else(
++                    |_| ("minecraft:air".to_string(), 1),
++                    |stack| {
++                        (
++                            format!("minecraft:{}", stack.item.registry_key),
++                            i32::from(stack.item_count),
++                        )
++                    },
++                );
++                ProtocolDialogBody::Item { id, count }
++            }
+         })
+         .collect();
+ 
+@@ -81,21 +115,7 @@ pub(crate) fn protocol_dialog_from_wasm(
+     let buttons: Vec<_> = dialog
+         .buttons
+         .iter()
+-        .map(|b| ProtocolActionButton {
+-            text: text_component_from_resource(state, &b.text),
+-            tooltip: b
+-                .tooltip
+-                .as_ref()
+-                .map(|t| text_component_from_resource(state, t)),
+-            width: b.width,
+-            action: match &b.action {
+-                Action::OpenUrl(u) => DialogAction::OpenUrl { url: u.clone() },
+-                Action::CustomClick(c) => DialogAction::Custom {
+-                    id: c.id.clone(),
+-                    payload: c.payload.clone(),
+-                },
+-            },
+-        })
++        .map(|b| protocol_button_from_wasm(state, b))
+         .collect();
+ 
+     let links: Vec<_> = dialog
+@@ -145,6 +165,8 @@ pub(crate) fn protocol_dialog_from_wasm(
+         buttons,
+         links,
+         exit_action: None,
++        columns: None,
++        body_width: None,
+         after_action: dialog.after_action.map(|a| match a {
+             AfterAction::Peek => "peek".to_string(),
+             AfterAction::Pop => "pop".to_string(),
+@@ -184,10 +206,14 @@ pub(crate) fn protocol_dialog_to_wasm(
+                     .expect("failed to add text component");
+                 DialogBody::PlainMessage(comp)
+             }
+-            ProtocolDialogBody::Item { item: _ } => {
++            ProtocolDialogBody::Item { id, count } => {
+                 let item_res = state
+                     .add(Arc::new(Mutex::new(
+-                        pumpkin_data::item_stack::ItemStack::new(0, &pumpkin_data::item::Item::AIR),
++                        pumpkin_data::item_stack::ItemStack::new(
++                            u8::try_from(*count).unwrap_or(1),
++                            pumpkin_data::item::Item::from_registry_key(id)
++                                .unwrap_or(&pumpkin_data::item::Item::AIR),
++                        ),
+                     )))
+                     .expect("failed to add item stack resource");
+                 DialogBody::Item(item_res)
+@@ -408,6 +434,16 @@ impl ToFromWasmEvent for DialogShowEvent {
+         }
+     }
+ 
++    fn apply_wasm_event(&mut self, data: Self::Wit, state: &mut PluginHostState) {
++        // The layout is not part of the dialog a plugin sees, so it is kept.
++        let exit_action = self.dialog.exit_action.take();
++        let (columns, body_width) = (self.dialog.columns, self.dialog.body_width);
++        *self = Self::from_wasm_event(data, state);
++        self.dialog.exit_action = exit_action;
++        self.dialog.columns = columns;
++        self.dialog.body_width = body_width;
++    }
++
+     fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
+         let dialog = protocol_dialog_from_wasm(state, &data.dialog);
+         Self {
+diff --git a/crates/pumpkin-wasm-host/src/player.rs b/crates/pumpkin-wasm-host/src/player.rs
+index 2643aec80..6fa08136d 100644
+--- a/crates/pumpkin-wasm-host/src/player.rs
++++ b/crates/pumpkin-wasm-host/src/player.rs
+@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
+ use wasmtime::component::{Accessor, HasSelf, Resource};
+ 
+ use crate::pumpkin::plugin::forms::Form;
+-use crate::pumpkin::plugin::java_dialogs::Dialog;
++use crate::pumpkin::plugin::java_dialogs::{Dialog, DialogLayout};
+ use crate::state::PluginHostState;
+ use crate::{
+     events::{from_wasm_game_mode, from_wasm_position, to_wasm_game_mode, to_wasm_position},
+@@ -4426,54 +4426,19 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
+         player: Resource<pumpkin::plugin::player::JavaPlayer>,
+         dialog: Dialog,
+     ) -> wasmtime::Result<()> {
+-        let (player, protocol_dialog) = accessor.with(|mut host| -> wasmtime::Result<_> {
+-            let state = host.get();
+-            let player = state.get(&player)?.clone();
+-            let protocol_dialog = super::events::dialog::protocol_dialog_from_wasm(state, &dialog);
+-            Ok((player, protocol_dialog))
+-        })?;
+-
+-        let operation = async move {
+-            if let Some(server) = player.world().server.upgrade() {
+-                let mut event =
+-                    pumpkin_core::plugin::api::events::dialog::dialog_show::DialogShowEvent::new(
+-                        player.clone(),
+-                        protocol_dialog.clone(),
+-                    );
+-                event = server.plugin_manager.fire(&server, event).await;
+-                if event.cancelled {
+-                    return Ok(());
+-                }
+-            }
+-
+-            if let pumpkin_core::net::ClientPlatform::Java(client) = player.client.as_ref() {
+-                match client.connection_state.load() {
+-                    pumpkin_protocol::ConnectionState::Config => {
+-                        client.try_send_packet(
+-                            &pumpkin_protocol::java::client::config::CConfigShowDialog::new(
+-                                pumpkin_protocol::IdOr::Value(DialogNBT::from_dialog(
+-                                    &protocol_dialog,
+-                                )),
+-                            ),
+-                        );
+-                    }
+-                    pumpkin_protocol::ConnectionState::Play => {
+-                        client.try_send_packet(
+-                            &pumpkin_protocol::java::client::play::CPlayShowDialog::new(
+-                                pumpkin_protocol::IdOr::Value(DialogNBT::from_dialog(
+-                                    &protocol_dialog,
+-                                )),
+-                            ),
+-                        );
+-                    }
+-                    _ => {}
+-                }
+-            }
+-
+-            Ok(())
+-        };
++        if let Err(error) = show_java_dialog(accessor, player, dialog, None).await? {
++            tracing::warn!("A plugin's show-dialog was not sent: {error}");
++        }
++        Ok(())
++    }
+ 
+-        in_active_context(accessor, operation).await?
++    async fn show_dialog_with_layout(
++        accessor: &Accessor<PluginHostState, Self>,
++        player: Resource<pumpkin::plugin::player::JavaPlayer>,
++        dialog: Dialog,
++        layout: DialogLayout,
++    ) -> wasmtime::Result<Result<(), String>> {
++        show_java_dialog(accessor, player, dialog, Some(layout)).await
+     }
+ 
+     async fn clear_dialog(
+@@ -5035,3 +5000,84 @@ impl pumpkin::plugin::player::HostBedrockPlayerWithStore<PluginHostState>
+         in_active_context(accessor, operation).await?
+     }
+ }
++
++async fn show_java_dialog(
++    accessor: &Accessor<PluginHostState, HasSelf<PluginHostState>>,
++    player: Resource<pumpkin::plugin::player::JavaPlayer>,
++    dialog: Dialog,
++    layout: Option<DialogLayout>,
++) -> wasmtime::Result<Result<(), String>> {
++    let (player, protocol_dialog) = accessor.with(|mut host| -> wasmtime::Result<_> {
++        let state = host.get();
++        let player = state.get(&player)?.clone();
++        let mut protocol_dialog =
++            super::events::dialog::protocol_dialog_from_wasm(state, &dialog);
++        super::events::cleanup_dialog(state, &dialog);
++        if let Some(layout) = &layout {
++            let count = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
++            protocol_dialog.columns = layout.columns.map(count);
++            protocol_dialog.body_width = layout.body_width.map(count);
++            if let Some(button) = &layout.exit_button {
++                protocol_dialog.exit_action = Some(
++                    super::events::dialog::protocol_button_from_wasm(state, button),
++                );
++                super::events::cleanup_text_component(state, &button.text);
++                if let Some(tooltip) = &button.tooltip {
++                    super::events::cleanup_text_component(state, tooltip);
++                }
++            }
++        }
++        if let Err(error) = protocol_dialog.to_nbt(&pumpkin_data::packet::CURRENT_MC_VERSION) {
++            return Ok((player, Err(error)));
++        }
++        let protocol_dialog = Ok(protocol_dialog);
++        Ok((player, protocol_dialog))
++    })?;
++
++    let protocol_dialog = match protocol_dialog {
++        Ok(dialog) => dialog,
++        Err(error) => return Ok(Err(error)),
++    };
++
++    let operation = async move {
++        if let Some(server) = player.world().server.upgrade() {
++            let mut event =
++                pumpkin_core::plugin::api::events::dialog::dialog_show::DialogShowEvent::new(
++                    player.clone(),
++                    protocol_dialog.clone(),
++                );
++            event = server.plugin_manager.fire(&server, event).await;
++            if event.cancelled {
++                return Ok(Ok(()));
++            }
++        }
++
++        if let pumpkin_core::net::ClientPlatform::Java(client) = player.client.as_ref() {
++            match client.connection_state.load() {
++                pumpkin_protocol::ConnectionState::Config => {
++                    client.try_send_packet(
++                        &pumpkin_protocol::java::client::config::CConfigShowDialog::new(
++                            pumpkin_protocol::IdOr::Value(DialogNBT::from_dialog(
++                                &protocol_dialog,
++                            )),
++                        ),
++                    );
++                }
++                pumpkin_protocol::ConnectionState::Play => {
++                    client.try_send_packet(
++                        &pumpkin_protocol::java::client::play::CPlayShowDialog::new(
++                            pumpkin_protocol::IdOr::Value(DialogNBT::from_dialog(
++                                &protocol_dialog,
++                            )),
++                        ),
++                    );
++                }
++                _ => {}
++            }
++        }
++
++        Ok::<_, wasmtime::Error>(Ok(()))
++    };
++
++    in_active_context(accessor, operation).await?
++}

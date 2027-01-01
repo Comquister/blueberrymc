@@ -1,0 +1,411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 17:25:00 +0000
+Subject: [PATCH 45/48] ganchos: pacotes recebidos filtrados por tipo no host
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- feat(wasm): register-packet-handler nomeia os pacotes Java que o plugin lê
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  13 ++
+ crates/pumpkin-plugin-api/src/events.rs       |  29 +++++
+ crates/pumpkin-plugin-wit/v0.2/context.wit    |   5 +
+ crates/pumpkin-wasm-host/src/context.rs       |  89 +++++++++----
+ crates/pumpkin-wasm-host/src/events/mod.rs    |  17 +++
+ crates/pumpkin-wasm-host/src/lib.rs           |   1 +
+ crates/pumpkin-wasm-host/src/packet_names.rs  | 123 ++++++++++++++++++
+ 7 files changed, 252 insertions(+), 25 deletions(-)
+ create mode 100644 crates/pumpkin-wasm-host/src/packet_names.rs
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index c82ae3269..6dcb28c0a 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -6,6 +6,7 @@ use pumpkin_plugin_api::{
+     common::BlockPos,
+     client_view::{self, ClientOverride, EntityChange, EntityProperty, OverrideKind},
+     command::CommandNode,
++    events::{EventHandler, EventPriority, EventRef, PacketReceivedEvent},
+     java_packets::ClientboundPacket,
+     text::TextComponent,
+ };
+@@ -34,11 +35,23 @@ impl Plugin for Fixture {
+         let _ = context.get_config_folder();
+         let server = context.get_server();
+         use_extensions(&server);
++        context.register_packet_event_handler(
++            MenuInput,
++            &["use-item-on"],
++            EventPriority::Normal,
++            false,
++        )?;
+         CommandNode::literal("admin").require_permission("blueberry-fixture:admin");
+         Ok(())
+     }
+ }
+ 
++struct MenuInput;
++
++impl EventHandler<PacketReceivedEvent> for MenuInput {
++    async fn handle(&self, _server: Server, _event: EventRef<'_, PacketReceivedEvent>) {}
++}
++
+ fn use_extensions(server: &Server) {
+     server.set_distance_limits(Some(8), None);
+     server.set_mob_limits(server.get_mob_limits());
+diff --git a/crates/pumpkin-plugin-api/src/events.rs b/crates/pumpkin-plugin-api/src/events.rs
+index 156b52390..9bea145f3 100644
+--- a/crates/pumpkin-plugin-api/src/events.rs
++++ b/crates/pumpkin-plugin-api/src/events.rs
+@@ -259,6 +259,35 @@ impl Context {
+     }
+ }
+ 
++impl crate::Context {
++    /// Registers a handler of `PacketReceivedEvent` for the named Java play packets only, such as
++    /// `"use-item-on"` or `"player-rotation"`. The host drops every other packet before it
++    /// reaches the plugin.
++    pub fn register_packet_event_handler<H>(
++        &self,
++        handler: H,
++        packets: &[&str],
++        event_priority: EventPriority,
++        blocking: bool,
++    ) -> Result<u32, String>
++    where
++        H: EventHandler<PacketReceivedEvent>,
++    {
++        let id = EVENT_HANDLERS.register(Arc::new(HandlerWrapper {
++            handler,
++            _kind: PhantomData::<fn() -> PacketReceivedEvent>,
++        }));
++        let packets: Vec<String> = packets.iter().map(ToString::to_string).collect();
++        match self.register_packet_handler(id, &packets, event_priority, blocking) {
++            Ok(()) => Ok(id),
++            Err(error) => {
++                EVENT_HANDLERS.take(id);
++                Err(error)
++            }
++        }
++    }
++}
++
+ /// Drops the handler registered under `handler_id` and returns whether there was one
+ ///
+ /// The handler, and everything its struct owns, is released; a dispatch already running keeps its
+diff --git a/crates/pumpkin-plugin-wit/v0.2/context.wit b/crates/pumpkin-plugin-wit/v0.2/context.wit
+index 4f3f02092..fb82f7a27 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/context.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/context.wit
+@@ -54,6 +54,11 @@ interface context {
+         ///   handler may suspend
+         register-event: func(handler-id: u32, event-type: event-type, event-priority: event-priority, blocking: bool);
+ 
++        /// Like `register-event` for `packet-received-event`, but only the Java play packets
++        /// named cross into the plugin: the cases of `serverbound-packet` without the `s-`, such
++        /// as `use-item-on`. Bedrock packets never reach this handler. Fails on an unknown name.
++        register-packet-handler: func(handler-id: u32, packets: list<string>, event-priority: event-priority, blocking: bool) -> result<_, string>;
++
+         /// Registers a new command.
+         ///
+         /// * `command`: The command definition.
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index 15535426a..0fe77a342 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -1,3 +1,4 @@
++use pumpkin_core::plugin::PacketIds;
+ use std::{collections::HashMap, sync::Arc};
+ use wasmtime::component::{Accessor, HasSelf, Resource};
+ 
+@@ -683,34 +684,30 @@ impl pumpkin::plugin::context::HostContext for PluginHostState {
+         event_priority: EventPriority,
+         blocking: bool,
+     ) -> wasmtime::Result<()> {
+-        let priority = match event_priority {
+-            EventPriority::Highest => pumpkin_core::plugin::EventPriority::Highest,
+-            EventPriority::High => pumpkin_core::plugin::EventPriority::High,
+-            EventPriority::Normal => pumpkin_core::plugin::EventPriority::Normal,
+-            EventPriority::Low => pumpkin_core::plugin::EventPriority::Low,
+-            EventPriority::Lowest => pumpkin_core::plugin::EventPriority::Lowest,
+-        };
+-
+-        // Use ? to trap if the plugin was dropped or the context handle is dead
+-        let plugin = self
+-            .plugin
+-            .as_ref()
+-            .ok_or_else(|| wasmtime::Error::msg("Plugin state uninitialized"))?
+-            .upgrade()
+-            .ok_or_else(|| wasmtime::Error::msg("Plugin has been dropped"))?;
++        self.add_event_handler(context, handler_id, event_type, event_priority, blocking, None)
++    }
+ 
+-        let ctx: &Context = self.get(&context)?.as_ref();
+-        let handler: Arc<dyn DynEventHandler> = Arc::new(WasmPluginEventHandler {
++    fn register_packet_handler(
++        &mut self,
++        context: Resource<WitContext>,
++        handler_id: u32,
++        packets: Vec<String>,
++        event_priority: EventPriority,
++        blocking: bool,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let packets = match crate::packet_names::ids_of(&packets) {
++            Ok(packets) => packets,
++            Err(error) => return Ok(Err(error)),
++        };
++        self.add_event_handler(
++            context,
+             handler_id,
+-            priority,
++            EventType::PacketReceived,
++            event_priority,
+             blocking,
+-            plugin,
+-            source: ctx.get_metadata().name.clone(),
+-        });
+-
+-        ctx.register_event_dyn(event_type_to_name(event_type), &handler);
+-
+-        Ok(())
++            Some(packets),
++        )?;
++        Ok(Ok(()))
+     }
+ 
+     fn register_permission(
+@@ -881,3 +878,45 @@ impl pumpkin::plugin::context::HostContextWithStore<PluginHostState> for HasSelf
+         .await
+     }
+ }
++
++impl PluginHostState {
++    fn add_event_handler(
++        &mut self,
++        context: Resource<WitContext>,
++        handler_id: u32,
++        event_type: EventType,
++        event_priority: EventPriority,
++        blocking: bool,
++        packets: Option<PacketIds>,
++    ) -> wasmtime::Result<()> {
++        let priority = match event_priority {
++            EventPriority::Highest => pumpkin_core::plugin::EventPriority::Highest,
++            EventPriority::High => pumpkin_core::plugin::EventPriority::High,
++            EventPriority::Normal => pumpkin_core::plugin::EventPriority::Normal,
++            EventPriority::Low => pumpkin_core::plugin::EventPriority::Low,
++            EventPriority::Lowest => pumpkin_core::plugin::EventPriority::Lowest,
++        };
++
++        // Use ? to trap if the plugin was dropped or the context handle is dead
++        let plugin = self
++            .plugin
++            .as_ref()
++            .ok_or_else(|| wasmtime::Error::msg("Plugin state uninitialized"))?
++            .upgrade()
++            .ok_or_else(|| wasmtime::Error::msg("Plugin has been dropped"))?;
++
++        let ctx: &Context = self.get(&context)?.as_ref();
++        let handler: Arc<dyn DynEventHandler> = Arc::new(WasmPluginEventHandler {
++            handler_id,
++            priority,
++            blocking,
++            plugin,
++            packets,
++            source: ctx.get_metadata().name.clone(),
++        });
++
++        ctx.register_event_dyn(event_type_to_name(event_type), &handler);
++
++        Ok(())
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index 0441a399b..b559887b9 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -1,3 +1,5 @@
++use pumpkin_core::net::ClientPlatform;
++use pumpkin_core::plugin::{PacketIds, PacketInterest, server::packet::PacketReceivedEvent};
+ use std::sync::Arc;
+ 
+ use pumpkin_data::item_stack::ItemStack;
+@@ -1706,6 +1708,9 @@ pub struct WasmPluginEventHandler {
+     pub blocking: bool,
+     pub plugin: Arc<WasmPlugin>,
+     pub source: String,
++    /// For a handler of `PacketReceivedEvent` that named what it reads: only Java packets with
++    /// these ids cross into the plugin.
++    pub packets: Option<PacketIds>,
+ }
+ 
+ pub trait ToFromWasmEvent {
+@@ -1907,6 +1912,14 @@ pub(super) fn consume_world(
+ impl DynEventHandler for WasmPluginEventHandler {
+     fn handle_dyn<'a>(&'a self, server: &'a Arc<Server>, event: QueuedEvent) -> BoxFuture<'a, ()> {
+         Box::pin(async move {
++            if let Some(packets) = self.packets
++                && event.read::<PacketReceivedEvent>().is_some_and(|event| {
++                    !matches!(event.player.client.as_ref(), ClientPlatform::Java(_))
++                        || !packets.contains(event.packet_id)
++                })
++            {
++                return;
++            }
+             let server = Arc::clone(server);
+             let handler_id = self.handler_id;
+             let plugin = Arc::clone(&self.plugin);
+@@ -1954,4 +1967,8 @@ impl DynEventHandler for WasmPluginEventHandler {
+     fn source(&self) -> Option<&str> {
+         Some(&self.source)
+     }
++
++    fn packet_interest(&self) -> PacketInterest {
++        self.packets.map_or(PacketInterest::ALL, PacketInterest::both)
++    }
+ }
+diff --git a/crates/pumpkin-wasm-host/src/lib.rs b/crates/pumpkin-wasm-host/src/lib.rs
+index d5b165a03..bd4f4979e 100644
+--- a/crates/pumpkin-wasm-host/src/lib.rs
++++ b/crates/pumpkin-wasm-host/src/lib.rs
+@@ -50,6 +50,7 @@ pub mod forms;
+ pub mod gametest;
+ pub mod generated_packets;
+ pub mod packet_extra;
++pub mod packet_names;
+ pub mod gui;
+ pub mod i18n;
+ pub mod inventory;
+diff --git a/crates/pumpkin-wasm-host/src/packet_names.rs b/crates/pumpkin-wasm-host/src/packet_names.rs
+new file mode 100644
+index 000000000..563368195
+--- /dev/null
++++ b/crates/pumpkin-wasm-host/src/packet_names.rs
+@@ -0,0 +1,123 @@
++//! Names for the Java play packets a plugin may ask to receive: the cases of
++//! `serverbound-packet` without the `s-`.
++
++use pumpkin_core::plugin::PacketIds;
++use pumpkin_data::packet::CURRENT_MC_VERSION;
++use pumpkin_protocol::java::server::play::{
++    SAttack, SBlockEntityTagQuery, SBundleItemSelected, SChangeDifficulty, SChangeGameMode, SChatAck, SChatCommand, SChatCommandSigned, SChatMessage, SChunkBatch, SClickSlot, SClientCommand, SClientInformationPlay, SClientTickEnd, SCloseContainer, SCommandSuggestion, SConfigurationAcknowledged, SContainerButtonClick, SContainerSlotStateChanged, SCookieResponse, SCustomClickAction, SCustomPayload, SDebugSampleSubscription, SDebugSubscriptionRequest, SEditBook, SEntityTagQuery, SInteract, SJigsawGenerate, SKeepAlive, SLockDifficulty, SMoveVehicle, SPaddleBoat, SPickItemFromBlock, SPickItemFromEntity, SPlaceRecipe, SPlayPingRequest, SPlayPong, SPlayResourcePack, SPlayerAbilities, SPlayerAction, SPlayerCommand, SPlayerInput, SPlayerLoaded, SPlayerPosition, SPlayerPositionRotation, SPlayerRotation, SPlayerSession, SRecipeBookChangeSettings, SRecipeBookSeenRecipe, SRenameItem, SSeenAdvancement, SSelectTrade, SSetBeacon, SSetCommandBlock, SSetCommandMinecart, SSetCreativeSlot, SSetGameRule, SSetHeldItem, SSetJigsawBlock, SSetPlayerGround, SSetStructureBlock, SSetTestBlock, SSpectateEntity, STeleportToEntity, STestInstanceBlockAction, SUpdateSign, SUseItem, SUseItemOn,
++};
++use pumpkin_protocol::packet::MultiVersionJavaPacket;
++use pumpkin_util::version::JavaMinecraftVersion;
++
++const PLAY_PACKETS: &[(&str, fn(JavaMinecraftVersion) -> i32)] = &[
++    ("attack", <SAttack as MultiVersionJavaPacket>::to_id),
++    ("block-entity-tag-query", <SBlockEntityTagQuery as MultiVersionJavaPacket>::to_id),
++    ("bundle-item-selected", <SBundleItemSelected as MultiVersionJavaPacket>::to_id),
++    ("change-difficulty", <SChangeDifficulty as MultiVersionJavaPacket>::to_id),
++    ("change-game-mode", <SChangeGameMode as MultiVersionJavaPacket>::to_id),
++    ("chat-ack", <SChatAck as MultiVersionJavaPacket>::to_id),
++    ("chat-command", <SChatCommand as MultiVersionJavaPacket>::to_id),
++    ("chat-command-signed", <SChatCommandSigned as MultiVersionJavaPacket>::to_id),
++    ("chat-message", <SChatMessage as MultiVersionJavaPacket>::to_id),
++    ("chunk-batch", <SChunkBatch as MultiVersionJavaPacket>::to_id),
++    ("click-slot", <SClickSlot as MultiVersionJavaPacket>::to_id),
++    ("client-command", <SClientCommand as MultiVersionJavaPacket>::to_id),
++    ("client-information-play", <SClientInformationPlay as MultiVersionJavaPacket>::to_id),
++    ("client-tick-end", <SClientTickEnd as MultiVersionJavaPacket>::to_id),
++    ("close-container", <SCloseContainer as MultiVersionJavaPacket>::to_id),
++    ("command-suggestion", <SCommandSuggestion as MultiVersionJavaPacket>::to_id),
++    ("configuration-acknowledged", <SConfigurationAcknowledged as MultiVersionJavaPacket>::to_id),
++    ("container-button-click", <SContainerButtonClick as MultiVersionJavaPacket>::to_id),
++    ("container-slot-state-changed", <SContainerSlotStateChanged as MultiVersionJavaPacket>::to_id),
++    ("cookie-response", <SCookieResponse as MultiVersionJavaPacket>::to_id),
++    ("custom-click-action", <SCustomClickAction as MultiVersionJavaPacket>::to_id),
++    ("custom-payload", <SCustomPayload as MultiVersionJavaPacket>::to_id),
++    ("debug-sample-subscription", <SDebugSampleSubscription as MultiVersionJavaPacket>::to_id),
++    ("debug-subscription-request", <SDebugSubscriptionRequest as MultiVersionJavaPacket>::to_id),
++    ("edit-book", <SEditBook as MultiVersionJavaPacket>::to_id),
++    ("entity-tag-query", <SEntityTagQuery as MultiVersionJavaPacket>::to_id),
++    ("interact", <SInteract as MultiVersionJavaPacket>::to_id),
++    ("jigsaw-generate", <SJigsawGenerate as MultiVersionJavaPacket>::to_id),
++    ("keep-alive", <SKeepAlive as MultiVersionJavaPacket>::to_id),
++    ("lock-difficulty", <SLockDifficulty as MultiVersionJavaPacket>::to_id),
++    ("move-vehicle", <SMoveVehicle as MultiVersionJavaPacket>::to_id),
++    ("paddle-boat", <SPaddleBoat as MultiVersionJavaPacket>::to_id),
++    ("pick-item-from-block", <SPickItemFromBlock as MultiVersionJavaPacket>::to_id),
++    ("pick-item-from-entity", <SPickItemFromEntity as MultiVersionJavaPacket>::to_id),
++    ("place-recipe", <SPlaceRecipe as MultiVersionJavaPacket>::to_id),
++    ("play-ping-request", <SPlayPingRequest as MultiVersionJavaPacket>::to_id),
++    ("play-pong", <SPlayPong as MultiVersionJavaPacket>::to_id),
++    ("play-resource-pack", <SPlayResourcePack as MultiVersionJavaPacket>::to_id),
++    ("player-abilities", <SPlayerAbilities as MultiVersionJavaPacket>::to_id),
++    ("player-action", <SPlayerAction as MultiVersionJavaPacket>::to_id),
++    ("player-command", <SPlayerCommand as MultiVersionJavaPacket>::to_id),
++    ("player-input", <SPlayerInput as MultiVersionJavaPacket>::to_id),
++    ("player-loaded", <SPlayerLoaded as MultiVersionJavaPacket>::to_id),
++    ("player-position", <SPlayerPosition as MultiVersionJavaPacket>::to_id),
++    ("player-position-rotation", <SPlayerPositionRotation as MultiVersionJavaPacket>::to_id),
++    ("player-rotation", <SPlayerRotation as MultiVersionJavaPacket>::to_id),
++    ("player-session", <SPlayerSession as MultiVersionJavaPacket>::to_id),
++    ("recipe-book-change-settings", <SRecipeBookChangeSettings as MultiVersionJavaPacket>::to_id),
++    ("recipe-book-seen-recipe", <SRecipeBookSeenRecipe as MultiVersionJavaPacket>::to_id),
++    ("rename-item", <SRenameItem as MultiVersionJavaPacket>::to_id),
++    ("seen-advancement", <SSeenAdvancement as MultiVersionJavaPacket>::to_id),
++    ("select-trade", <SSelectTrade as MultiVersionJavaPacket>::to_id),
++    ("set-beacon", <SSetBeacon as MultiVersionJavaPacket>::to_id),
++    ("set-command-block", <SSetCommandBlock as MultiVersionJavaPacket>::to_id),
++    ("set-command-minecart", <SSetCommandMinecart as MultiVersionJavaPacket>::to_id),
++    ("set-creative-slot", <SSetCreativeSlot as MultiVersionJavaPacket>::to_id),
++    ("set-game-rule", <SSetGameRule as MultiVersionJavaPacket>::to_id),
++    ("set-held-item", <SSetHeldItem as MultiVersionJavaPacket>::to_id),
++    ("set-jigsaw-block", <SSetJigsawBlock as MultiVersionJavaPacket>::to_id),
++    ("set-player-ground", <SSetPlayerGround as MultiVersionJavaPacket>::to_id),
++    ("set-structure-block", <SSetStructureBlock as MultiVersionJavaPacket>::to_id),
++    ("set-test-block", <SSetTestBlock as MultiVersionJavaPacket>::to_id),
++    ("spectate-entity", <SSpectateEntity as MultiVersionJavaPacket>::to_id),
++    ("teleport-to-entity", <STeleportToEntity as MultiVersionJavaPacket>::to_id),
++    ("test-instance-block-action", <STestInstanceBlockAction as MultiVersionJavaPacket>::to_id),
++    ("update-sign", <SUpdateSign as MultiVersionJavaPacket>::to_id),
++    ("use-item", <SUseItem as MultiVersionJavaPacket>::to_id),
++    ("use-item-on", <SUseItemOn as MultiVersionJavaPacket>::to_id),
++];
++
++/// The ids of the named packets, numbered as in `CURRENT_MC_VERSION`.
++pub fn ids_of(names: &[String]) -> Result<PacketIds, String> {
++    let ids = names
++        .iter()
++        .map(|name| {
++            let wanted = name.strip_prefix("s-").unwrap_or(name);
++            PLAY_PACKETS
++                .iter()
++                .find(|(known, _)| *known == wanted)
++                .map(|(_, to_id)| to_id(CURRENT_MC_VERSION))
++                .ok_or_else(|| format!("no Java play packet is named {name}"))
++        })
++        .collect::<Result<Vec<_>, _>>()?;
++    Ok(PacketIds::of(ids))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn names_resolve_to_ids() {
++        let asked = [
++            "attack",
++            "spectate-entity",
++            "player-rotation",
++            "player-position-rotation",
++            "set-held-item",
++            "player-action",
++            "player-input",
++            "seen-advancement",
++            "s-use-item-on",
++            "use-item",
++        ]
++        .map(String::from);
++        let ids = ids_of(&asked).unwrap();
++        assert!(ids.contains(SUseItem::to_id(CURRENT_MC_VERSION)));
++        assert!(!ids.contains(SKeepAlive::to_id(CURRENT_MC_VERSION)));
++        assert!(ids_of(&["nothing".to_string()]).is_err());
++    }
++}

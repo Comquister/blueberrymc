@@ -25,6 +25,14 @@ A interface `client-view` mostra entidades virtuais (displays, interactions, ite
 
 ## Outras adições
 
+- `server.may-use` com `player-use-check-event`: o par de `may-build` para abrir e clicar.
+- `server.send-system-message-to`: uma mensagem para vários jogadores, codificada uma vez.
+- `world.set-placed-by-player`: marca um bloco como posto por jogador (a pedra de um gerador).
+- `context.register-packet-handler` (`register_packet_event_handler` no SDK): `packet-received-event` só para os pacotes Java nomeados, filtrados pelo host.
+- `natural-monster-spawn-event`: cancelável, impede monstros naturais num lugar. `world.wake-redstone`: o redstone de um chunk relê o sinal depois que o `redstone-signal-event` o segurou.
+- `i18n.add-item-text-components`: textos de item como componentes com estilo, com `%s` dentro de qualquer trecho.
+- `java-player.show-dialog-with-layout`: colunas de botões, largura do texto e botão de saída separado. Diálogos de plugins agora chegam ao cliente (o `show-dialog` nunca os enviava). Os campos têm as chaves `input0`, `input1`, na ordem.
+- `java-player.try-send-packet` (e o de bedrock): como `send-packet`, mas devolve por que o pacote não pôde ser enviado. O `send-packet` agora registra isso no log em vez de descartar em silêncio. Pacotes de times, objetivos, pontuação e tempo passaram a ser enviados.
 - `command-node.require-permission`: esconde um subcomando de quem não tem a permissão.
 - `context.get-config-folder`: `configs/<plugin>/`, montada como `config/` no sandbox, com as mesmas permissões da pasta de dados.
 - `player`: nós de permissão por prefixo, reenvio da árvore de comandos, linhas do baú do fim, limite de visão, morrer ao sair, esconder da lista do servidor, se está no tab.

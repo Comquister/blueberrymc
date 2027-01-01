@@ -25,6 +25,14 @@ The `client-view` interface shows virtual entities (displays, interactions, item
 
 ## Other additions
 
+- `server.may-use` with `player-use-check-event`: the pair of `may-build` for opening and clicking.
+- `server.send-system-message-to`: one message to many players, encoded once.
+- `world.set-placed-by-player`: marks a block as placed by a player (a generator's stone).
+- `context.register-packet-handler` (`register_packet_event_handler` in the SDK): `packet-received-event` only for the Java play packets named, filtered by the host.
+- `natural-monster-spawn-event`: cancellable, keeps natural monsters off a place. `world.wake-redstone`: redstone in a chunk reads its signal again after `redstone-signal-event` held it back.
+- `i18n.add-item-text-components`: item texts as styled components, with `%s` inside any text run.
+- `java-player.show-dialog-with-layout`: button columns, body width and a separate exit button. Dialogs from plugins now reach the client (`show-dialog` never sent them). Inputs are keyed `input0`, `input1`, in order.
+- `java-player.try-send-packet` (and the bedrock one): like `send-packet`, but returns why a packet could not be sent. `send-packet` now logs it instead of dropping it in silence. Team, objective, score and time packets can now be sent.
 - `command-node.require-permission`: hides a subcommand from senders without the permission.
 - `context.get-config-folder`: `configs/<plugin>/`, mounted as `config/` in the sandbox, with the same permissions as the data folder.
 - `player`: permission nodes by prefix, command tree refresh, ender chest rows, view limit, die on leave, hidden from the server list, tab list listed.

@@ -1,0 +1,426 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 17:20:43 +0000
+Subject: [PATCH 44/48] =?UTF-8?q?ganchos:=20uso=20de=20blocos,=20marca=20d?=
+ =?UTF-8?q?e=20posto=20por=20jogador=20e=20mensagem=20a=20v=C3=A1rios?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- feat(wasm): server.may-use e player-use-check-event
+- feat(wasm): world.set-placed-by-player
+- feat(wasm): server.send-system-message-to codifica uma vez
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  7 ++++
+ crates/pumpkin-core/src/hooks.rs              | 18 +++++++++
+ .../src/plugin/api/events/player/mod.rs       |  2 +
+ .../api/events/player/player_use_check.rs     | 30 ++++++++++++++
+ crates/pumpkin-core/src/server/mod.rs         | 12 ++++++
+ crates/pumpkin-plugin-api/src/events/kinds.rs |  1 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      | 13 +++++++
+ crates/pumpkin-plugin-wit/v0.2/server.wit     |  9 +++++
+ crates/pumpkin-plugin-wit/v0.2/world.wit      |  5 +++
+ crates/pumpkin-wasm-host/src/context.rs       |  2 +
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |  7 ++++
+ crates/pumpkin-wasm-host/src/events/mod.rs    |  5 +++
+ crates/pumpkin-wasm-host/src/events/player.rs | 28 +++++++++++++
+ crates/pumpkin-wasm-host/src/server.rs        | 39 +++++++++++++++++++
+ crates/pumpkin-wasm-host/src/world.rs         | 11 ++++++
+ 15 files changed, 189 insertions(+)
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/player/player_use_check.rs
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 58445f497..c82ae3269 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -3,6 +3,7 @@
+ use blueberry_plugin_api::{BlueberryPlugin, register_blueberry_plugin};
+ use pumpkin_plugin_api::{
+     Context, Plugin, PluginMetadata, Server,
++    common::BlockPos,
+     client_view::{self, ClientOverride, EntityChange, EntityProperty, OverrideKind},
+     command::CommandNode,
+     java_packets::ClientboundPacket,
+@@ -61,7 +62,13 @@ fn use_extensions(server: &Server) {
+     let _ = client_view::override_state(&viewers, &[ClientOverride::CloseScreen]);
+     client_view::restore_state(&viewers, &[OverrideKind::Inventory]);
+ 
++    server.send_system_message_to(&[], TextComponent::text("fixture"), false);
+     for player in &players {
++        for world in &server.get_all_worlds() {
++            let position = BlockPos { x: 0, y: 0, z: 0 };
++            let _ = server.may_use(player, world, position);
++            world.set_placed_by_player(position, false);
++        }
+         let _ = player.get_set_permissions_with_prefix("blueberry-fixture:");
+         player.refresh_commands();
+         let _ = player.is_tab_list_listed();
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index 8810208cd..17f289037 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -292,6 +292,24 @@ pub fn may_build(
+     !server.plugin_manager.fire_blocking(server, event).cancelled
+ }
+ 
++/// Whether `player` may use (open, click, interact with) what is at `position`: yes unless a
++/// handler of `PlayerUseCheckEvent` cancels it.
++#[must_use]
++pub fn may_use(
++    server: &Arc<crate::server::Server>,
++    player: &Arc<Player>,
++    world: &Arc<World>,
++    position: BlockPos,
++) -> bool {
++    let event = crate::plugin::player::PlayerUseCheckEvent {
++        player: player.clone(),
++        world: world.clone(),
++        position,
++        cancelled: false,
++    };
++    !server.plugin_manager.fire_blocking(server, event).cancelled
++}
++
+ /// Hands `event` to the plugins from a task of the server, so the caller never waits for them.
+ fn queue_event<E: crate::plugin::Payload + 'static>(server: &Arc<crate::server::Server>, event: E) {
+     let server = server.clone();
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+index 0ca55e453..c86502f0a 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+@@ -14,6 +14,7 @@ pub mod player_armor_stand_manipulate;
+ pub mod player_bed;
+ pub mod player_bucket;
+ pub mod player_build_check;
++pub mod player_use_check;
+ pub mod player_bucket_entity;
+ pub mod player_change_world;
+ pub mod player_chunk_watch;
+@@ -101,6 +102,7 @@ pub use player_armor_stand_manipulate::*;
+ pub use player_bed::*;
+ pub use player_bucket::*;
+ pub use player_build_check::*;
++pub use player_use_check::*;
+ pub use player_bucket_entity::*;
+ pub use player_change_world::*;
+ pub use player_changed_world::*;
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/player_use_check.rs b/crates/pumpkin-core/src/plugin/api/events/player/player_use_check.rs
+new file mode 100644
+index 000000000..569867c87
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/player/player_use_check.rs
+@@ -0,0 +1,30 @@
++use pumpkin_macros::{Event, cancellable};
++use pumpkin_util::math::position::BlockPos;
++use std::sync::Arc;
++
++use super::PlayerEvent;
++use crate::entity::player::Player;
++use crate::world::World;
++
++/// Somebody asks whether a player may use what is at a place (`hooks::may_use`).
++///
++/// Using is opening, clicking or otherwise interacting, which whoever protects land may allow
++/// where building is not. It is asked by plugins, and cancelled to say no.
++#[cancellable]
++#[derive(Event, Clone)]
++pub struct PlayerUseCheckEvent {
++    /// The player who would use it.
++    pub player: Arc<Player>,
++
++    /// The world of the place.
++    pub world: Arc<World>,
++
++    /// The place.
++    pub position: BlockPos,
++}
++
++impl PlayerEvent for PlayerUseCheckEvent {
++    fn get_player(&self) -> &Arc<Player> {
++        &self.player
++    }
++}
+diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
+index 6b0b3cbcb..22dc8a2a1 100644
+--- a/crates/pumpkin-core/src/server/mod.rs
++++ b/crates/pumpkin-core/src/server/mod.rs
+@@ -1999,6 +1999,18 @@ impl Server {
+     /// # Returns
+     ///
+     /// An `Option<Arc<Player>>` containing the player if found, or `None` if not found.
++    /// The same system message to several players, encoded once for the Java ones.
++    pub fn send_system_message_to(&self, players: &[Arc<Player>], text: &TextComponent, overlay: bool) {
++        use crate::net::ClientPlatform;
++        let packet = pumpkin_protocol::java::client::play::CSystemChatMessage::new(text, overlay);
++        World::broadcast_java_players(&packet, players.iter());
++        for player in players {
++            if matches!(player.client.as_ref(), ClientPlatform::Bedrock(_)) {
++                player.send_system_message_raw(text, overlay);
++            }
++        }
++    }
++
+     pub fn get_player_by_uuid(&self, id: uuid::Uuid) -> Option<Arc<Player>> {
+         for world in self.worlds.load().iter() {
+             if let Some(player) = world.get_online_player_by_uuid(id) {
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index 76df05304..1df09f7fa 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -114,6 +114,7 @@ event_kinds! {
+         EntitiesUnloadEvent => EntitiesUnload, get_entities_unload, set_entities_unload;
+         TimeSkipEvent => TimeSkip, get_time_skip, set_time_skip;
+         PlayerBuildCheckEvent => PlayerBuildCheck, get_player_build_check, set_player_build_check;
++        PlayerUseCheckEvent => PlayerUseCheck, get_player_use_check, set_player_use_check;
+         PlayerReadyEvent => PlayerReady, get_player_ready, set_player_ready;
+         PlayerVehicleMoveEvent => PlayerVehicleMove, get_player_vehicle_move, set_player_vehicle_move;
+         PlayerPongEvent => PlayerPong, get_player_pong, set_player_pong;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index a1bcb2b2b..14c99f40c 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -1984,6 +1984,15 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// Somebody asks whether a player may use (open, click, interact with) what is at a place
++    /// (`server.may-use`). Whoever protects land cancels it to say no.
++    record player-use-check-event {
++        player: player,
++        target-world: %world,
++        position: block-pos,
++        cancelled: bool
++    }
++
+     record player-ready-event {
+         player: player
+     }
+@@ -2414,6 +2423,7 @@ interface event {
+         world-init,
+         player-ready,
+         player-build-check,
++        player-use-check,
+         player-profile-change,
+         game-rules-change,
+         player-vehicle-move,
+@@ -2964,6 +2974,9 @@ interface event {
+         get-player-build-check: func() -> result<player-build-check-event>;
+         set-player-build-check: func(data: player-build-check-event) -> result;
+ 
++        get-player-use-check: func() -> result<player-use-check-event>;
++        set-player-use-check: func(data: player-use-check-event) -> result;
++
+         get-player-ready: func() -> result<player-ready-event>;
+         set-player-ready: func(data: player-ready-event) -> result;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index 73a1bfacc..76f396ece 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -224,6 +224,15 @@ interface server {
+         /// land answer by handling `player-build-check-event`; with none, the answer is yes.
+         may-build: async func(player: borrow<player>, target-world: borrow<%world>, position: block-pos) -> bool;
+ 
++        /// Like `may-build`, for using what is there (opening, clicking, interacting). Plugins
++        /// answer by handling `player-use-check-event`; with none, the answer is yes.
++        may-use: async func(player: borrow<player>, target-world: borrow<%world>, position: block-pos) -> bool;
++
++        /// Sends the same system message to the players with these ids, encoding it once for
++        /// the Java clients. Ids of nobody online are skipped. `overlay` puts it above the
++        /// hotbar.
++        send-system-message-to: func(players: list<uuid>, message: text-component, overlay: bool);
++
+         /// Returns the total number of players currently connected to the server.
+         get-player-count: func() -> u32;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/world.wit b/crates/pumpkin-plugin-wit/v0.2/world.wit
+index 7481bcd6b..4d830843c 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/world.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/world.wit
+@@ -1231,6 +1231,11 @@ interface %world {
+         /// `false` where the chunk is not loaded.
+         is-placed-by-player: func(pos: block-pos) -> bool;
+ 
++        /// Marks or unmarks the block at this position as placed by a player, for blocks that
++        /// should not count as natural although no hand put them there (a generator's stone).
++        /// The mark goes when the block turns into another one. Ignored where the chunk is not loaded.
++        set-placed-by-player: func(pos: block-pos, placed: bool);
++
+         /// Sets a custom chunk generator for this world using a registered generator ID.
+         set-chunk-generator: func(generator-id: u32);
+ 
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index 9c985cfaf..15535426a 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -251,6 +251,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+             player_pong::PlayerPongEvent,
+             player_ready::PlayerReadyEvent,
+             player_build_check::PlayerBuildCheckEvent,
++            player_use_check::PlayerUseCheckEvent,
+             player_vehicle_move::PlayerVehicleMoveEvent,
+             player_recipe_book_click::PlayerRecipeBookClickEvent,
+             player_recipe_book_settings_change::PlayerRecipeBookSettingsChangeEvent,
+@@ -658,6 +659,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         EventType::ThunderChange => ThunderChangeEvent::get_name_static(),
+         EventType::WeatherChange => WeatherChangeEvent::get_name_static(),
+         EventType::PlayerBuildCheck => PlayerBuildCheckEvent::get_name_static(),
++        EventType::PlayerUseCheck => PlayerUseCheckEvent::get_name_static(),
+         EventType::PlayerReady => PlayerReadyEvent::get_name_static(),
+         EventType::PlayerVehicleMove => PlayerVehicleMoveEvent::get_name_static(),
+         EventType::PlayerPong => PlayerPongEvent::get_name_static(),
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index 4a2dd8756..f8ce76d13 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -747,6 +747,13 @@ impl CleanupEvent for wit_event::PlayerBuildCheckEvent {
+     }
+ }
+ 
++impl CleanupEvent for wit_event::PlayerUseCheckEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_player(state, &self.player);
++        cleanup_world(state, &self.target_world);
++    }
++}
++
+ impl CleanupEvent for wit_event::PlayerVehicleMoveEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_player(state, &self.player);
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index cefe3e1c9..0441a399b 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -783,6 +783,11 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_time_skip,
+         set_time_skip
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::player::PlayerUseCheckEvent,
++        get_player_use_check,
++        set_player_use_check
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::player::PlayerBuildCheckEvent,
+         get_player_build_check,
+diff --git a/crates/pumpkin-wasm-host/src/events/player.rs b/crates/pumpkin-wasm-host/src/events/player.rs
+index da6e87247..4f56be9ea 100644
+--- a/crates/pumpkin-wasm-host/src/events/player.rs
++++ b/crates/pumpkin-wasm-host/src/events/player.rs
+@@ -2251,6 +2251,34 @@ impl ToFromWasmEvent for pumpkin_core::plugin::events::player::PlayerBuildCheckE
+     }
+ }
+ 
++impl ToFromWasmEvent for pumpkin_core::plugin::events::player::PlayerUseCheckEvent {
++    type Wit = crate::pumpkin::plugin::event::PlayerUseCheckEvent;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let player = state
++            .add(self.player.clone())
++            .expect("failed to add player resource");
++        let target_world = state
++            .add(self.world.clone())
++            .expect("failed to add world resource");
++        Self::Wit {
++            player,
++            target_world,
++            position: to_wasm_block_position(self.position),
++            cancelled: self.cancelled,
++        }
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            player: consume_player(state, &data.player),
++            world: consume_world(state, &data.target_world),
++            position: from_wasm_block_position(data.position),
++            cancelled: data.cancelled,
++        }
++    }
++}
++
+ impl ToFromWasmEvent for PlayerShowEntityEvent {
+     type Wit = PlayerShowEntityEventData;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index 6ead89cef..f4898a821 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -168,6 +168,23 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
+             .transpose()
+     }
+ 
++    fn send_system_message_to(
++        &mut self,
++        _rep: Resource<Server>,
++        players: Vec<WitUuid>,
++        message: Resource<pumpkin::plugin::text::TextComponent>,
++        overlay: bool,
++    ) -> wasmtime::Result<()> {
++        let message = self.take(message)?;
++        let server = self.require_server()?;
++        let players: Vec<_> = players
++            .iter()
++            .filter_map(|id| server.get_player_by_uuid(WitUuid::from_wit(id)))
++            .collect();
++        server.send_system_message_to(&players, &message, overlay);
++        Ok(())
++    }
++
+     fn get_all_worlds(
+         &mut self,
+         _rep: Resource<Server>,
+@@ -795,6 +812,28 @@ impl pumpkin::plugin::server::HostServerWithStore<PluginHostState> for HasSelf<P
+         .await
+     }
+ 
++    async fn may_use(
++        accessor: &Accessor<PluginHostState, Self>,
++        _rep: Resource<Server>,
++        player: Resource<Player>,
++        target_world: Resource<crate::pumpkin::plugin::world::World>,
++        position: crate::pumpkin::plugin::common::BlockPos,
++    ) -> wasmtime::Result<bool> {
++        let (player, world, server) = accessor.with(|mut host| -> wasmtime::Result<_> {
++            let state = host.get();
++            Ok((
++                state.get(&player)?.clone(),
++                state.get(&target_world)?.clone(),
++                state.require_server().cloned()?,
++            ))
++        })?;
++        let position = crate::events::from_wasm_block_position(position);
++        run_blocking(accessor, move || {
++            pumpkin_core::hooks::may_use(&server, &player, &world, position)
++        })
++        .await
++    }
++
+     async fn set_difficulty_locked(
+         accessor: &Accessor<PluginHostState, Self>,
+         _rep: Resource<Server>,
+diff --git a/crates/pumpkin-wasm-host/src/world.rs b/crates/pumpkin-wasm-host/src/world.rs
+index ef137aa8a..8a6f74c96 100644
+--- a/crates/pumpkin-wasm-host/src/world.rs
++++ b/crates/pumpkin-wasm-host/src/world.rs
+@@ -778,6 +778,17 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
+         Ok(self.get(&world)?.is_player_placed(&pos))
+     }
+ 
++    fn set_placed_by_player(
++        &mut self,
++        world: Resource<World>,
++        pos: WitBlockPos,
++        placed: bool,
++    ) -> wasmtime::Result<()> {
++        let pos = BlockPos::new(pos.x, pos.y, pos.z);
++        self.get(&world)?.set_player_placed(&pos, placed);
++        Ok(())
++    }
++
+     fn is_chunk_force_loaded(
+         &mut self,
+         world: Resource<World>,
