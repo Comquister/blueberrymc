@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 19:54:26 +0000
+Subject: [PATCH 49/49] motor: aceitar todas as permissoes de plugins
+
+- feat(plugin): accept-all-permissions in blueberry.yml grants every plugin what it asks for, without a question
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommSwzvXw4TexDb1mLrW
+---
+ crates/pumpkin-config/src/blueberry.rs  | 77 ++++++++++++++++++++++++-
+ crates/pumpkin-core/src/plugin/mod.rs   | 21 ++++++-
+ crates/pumpkin-core/src/plugin/tests.rs | 25 +++++++-
+ 3 files changed, 118 insertions(+), 5 deletions(-)
+
+diff --git a/crates/pumpkin-config/src/blueberry.rs b/crates/pumpkin-config/src/blueberry.rs
+index 1bb6c7970..bf0c3ff9d 100644
+--- a/crates/pumpkin-config/src/blueberry.rs
++++ b/crates/pumpkin-config/src/blueberry.rs
+@@ -30,12 +30,38 @@ const WORLD_TEMPLATE: &str = "\
+ #   engine-mode: 2
+ ";
+ 
++/// Written above `plugins:` in a new `blueberry.yml`.
++const PLUGINS_WARNING: &str = "\
++# accept-all-permissions: every plugin gets every permission it asks for, without
++# a question, even one refused before. `blocked_permissions` in pumpkin.toml
++# still applies. Only this file is read for it, not blueberry-world.yml.
++# WARNING: with it on, every plugin has full access to Blueberry. A native plugin
++# (.dll, .so, .dylib) has no sandbox at all: if the server does not run in a
++# container, it can reach your whole machine. A WebAssembly plugin stays inside
++# its sandbox, but can be given the network and the environment variables.
++";
++
+ /// What `blueberry.yml` and `blueberry-world.yml` can say.
+ #[derive(Deserialize, Serialize, Clone, Debug, Default)]
+ #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+ pub struct BlueberryConfig {
+     /// Hides what is buried from clients.
+     pub anti_xray: AntiXrayConfig,
++    /// What plugins may do. Of the whole server: a world cannot change it.
++    pub plugins: BlueberryPluginsConfig,
++}
++
++/// The `plugins` section of `blueberry.yml`.
++#[derive(Deserialize, Serialize, Clone, Debug, Default)]
++#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
++pub struct BlueberryPluginsConfig {
++    /// Every plugin gets every permission it asks for, without a question, even one
++    /// refused before. `blocked_permissions` in `pumpkin.toml` still applies.
++    ///
++    /// With it on, every plugin has full access to the server. A native plugin has no
++    /// sandbox: outside a container it can reach the whole machine. A WebAssembly
++    /// plugin stays sandboxed, but can be given the network and the environment variables.
++    pub accept_all_permissions: bool,
+ }
+ 
+ impl BlueberryConfig {
+@@ -52,10 +78,21 @@ impl BlueberryConfig {
+         serde_norway::from_value(settings).unwrap_or_default()
+     }
+ 
++    /// The settings of the whole server: those of `blueberry.yml` alone.
++    #[must_use]
++    pub fn load_server(config_file: &Path) -> Self {
++        read(config_file)
++            .and_then(|settings| serde_norway::from_value(settings).ok())
++            .unwrap_or_default()
++    }
++
+     /// Writes `blueberry.yml` with every setting, unless there is one.
+     pub fn create_file(config_file: &Path) {
+         match serde_norway::to_string(&Self::default()) {
+-            Ok(text) => create(config_file, &text),
++            Ok(text) => {
++                let warned = format!("{PLUGINS_WARNING}plugins:\n");
++                create(config_file, &text.replacen("plugins:\n", &warned, 1));
++            }
+             Err(err) => error!("Failed to write {}: {err}", config_file.display()),
+         }
+     }
+@@ -149,6 +186,44 @@ mod tests {
+         assert!(config.enabled);
+     }
+ 
++    #[test]
++    fn only_the_file_of_the_server_accepts_all_permissions() {
++        let folder = tempfile::tempdir().unwrap();
++        let file = folder.path().join(CONFIG_FILE);
++        assert!(
++            !BlueberryConfig::load_server(&file)
++                .plugins
++                .accept_all_permissions
++        );
++        fs::write(
++            folder.path().join(WORLD_CONFIG_FILE),
++            "plugins:\n  accept-all-permissions: true\n",
++        )
++        .unwrap();
++        assert!(
++            !BlueberryConfig::load_server(&file)
++                .plugins
++                .accept_all_permissions
++        );
++        fs::write(&file, "plugins:\n  accept-all-permissions: true\n").unwrap();
++        assert!(
++            BlueberryConfig::load_server(&file)
++                .plugins
++                .accept_all_permissions
++        );
++    }
++
++    #[test]
++    fn a_new_file_warns_about_accepting_all_permissions() {
++        let folder = tempfile::tempdir().unwrap();
++        let file = folder.path().join(CONFIG_FILE);
++        BlueberryConfig::create_file(&file);
++        let text = fs::read_to_string(&file).unwrap();
++        assert!(text.contains(&format!(
++            "{PLUGINS_WARNING}plugins:\n  accept-all-permissions: false\n"
++        )));
++    }
++
+     #[test]
+     fn the_files_written_say_nothing_new() {
+         let folder = tempfile::tempdir().unwrap();
+diff --git a/crates/pumpkin-core/src/plugin/mod.rs b/crates/pumpkin-core/src/plugin/mod.rs
+index 21c8d91fe..5130cf0d1 100644
+--- a/crates/pumpkin-core/src/plugin/mod.rs
++++ b/crates/pumpkin-core/src/plugin/mod.rs
+@@ -1,7 +1,10 @@
+ use arc_swap::ArcSwap;
+ use futures::{FutureExt, future::join_all};
+ use loader::{HashedPluginData, LoaderError, PluginLoader, native::NativePluginLoader};
+-use pumpkin_config::PluginsConfig;
++use pumpkin_config::{
++    PluginsConfig,
++    blueberry::{BlueberryConfig, CONFIG_FILE},
++};
+ use pumpkin_macros::Event;
+ use std::{
+     any::Any,
+@@ -79,6 +82,13 @@ const PLUGIN_DIR: &str = "./plugins";
+ // Older decisions were keyed by a declared name or a separate read of the path.
+ const PERMISSION_CACHE_DIR: &str = "permission_cache/loaded";
+ 
++/// Read at each load, so a change reaches the next plugin loaded.
++fn accepts_all_permissions() -> bool {
++    BlueberryConfig::load_server(Path::new(CONFIG_FILE))
++        .plugins
++        .accept_all_permissions
++}
++
+ /// Access to an event whose handler can continue running after its caller stops waiting.
+ pub struct QueuedEvent(QueuedEventInner);
+ 
+@@ -1598,6 +1608,7 @@ impl PluginManager {
+                         &metadata,
+                         Path::new(PLUGIN_DIR),
+                         &server.advanced_config.plugins,
++                        accepts_all_permissions(),
+                     )
+                     .await;
+ 
+@@ -1659,6 +1670,7 @@ impl PluginManager {
+         metadata: &PluginMetadata,
+         plugin_dir: &Path,
+         plugin_config: &PluginsConfig,
++        accept_all: bool,
+     ) -> (Option<Vec<String>>, std::time::Duration) {
+         let plugin_override = plugin_config.overrides.get(&metadata.name);
+ 
+@@ -1679,6 +1691,12 @@ impl PluginManager {
+             }
+         }
+ 
++        // `accept-all-permissions`: nothing is asked or remembered, so turning it off
++        // brings back what the operator had decided
++        if accept_all {
++            return (Some(requested), std::time::Duration::ZERO);
++        }
++
+         // A restriction, not a capability: dropping it would widen the plugin's network access
+         let is_restriction = |p: &str| p == permissions::NETWORK_LOOPBACK;
+ 
+@@ -1889,6 +1907,7 @@ impl PluginManager {
+                         &metadata,
+                         Path::new(PLUGIN_DIR),
+                         &server.advanced_config.plugins,
++                        accepts_all_permissions(),
+                     )
+                     .await;
+ 
+diff --git a/crates/pumpkin-core/src/plugin/tests.rs b/crates/pumpkin-core/src/plugin/tests.rs
+index 95980bdf0..e714c9de9 100644
+--- a/crates/pumpkin-core/src/plugin/tests.rs
++++ b/crates/pumpkin-core/src/plugin/tests.rs
+@@ -215,7 +215,7 @@ async fn permission_decisions_use_the_loaded_artifact() {
+     // A loader without a snapshot can still load, but cannot create reusable approvals.
+     let library = PendingLibrary::new(&loader, data);
+     let (grants, _) = manager
+-        .check_permissions_cached(&library, &metadata, plugins.path(), &config)
++        .check_permissions_cached(&library, &metadata, plugins.path(), &config, false)
+         .await;
+     assert_eq!(grants.as_ref(), Some(&metadata.permissions));
+     let data = library.claim().unwrap();
+@@ -244,7 +244,7 @@ async fn permission_decisions_use_the_loaded_artifact() {
+         .unwrap();
+     let library = PendingLibrary::new(&loader, Box::new(HashedPluginData::new(b"abc", data)));
+     let (grants, _) = manager
+-        .check_permissions_cached(&library, &metadata, plugins.path(), &config)
++        .check_permissions_cached(&library, &metadata, plugins.path(), &config, false)
+         .await;
+     assert_eq!(grants.as_ref(), Some(&metadata.permissions));
+     let entry_path = plugins
+@@ -259,9 +259,28 @@ async fn permission_decisions_use_the_loaded_artifact() {
+     cached.load = false;
+     cached.save(&entry_path).await.unwrap();
+     let (grants, _) = manager
+-        .check_permissions_cached(&library, &metadata, plugins.path(), &config)
++        .check_permissions_cached(&library, &metadata, plugins.path(), &config, false)
+         .await;
+     assert!(grants.is_none());
++
++    // Accepting everything overrides the refusal, leaves it remembered and keeps blocks.
++    let (grants, _) = manager
++        .check_permissions_cached(&library, &metadata, plugins.path(), &config, true)
++        .await;
++    assert_eq!(grants.as_ref(), Some(&metadata.permissions));
++    let remembered = cache::PermissionCacheEntry::load(&entry_path)
++        .await
++        .unwrap()
++        .unwrap();
++    assert!(!remembered.load);
++    let blocking = PluginsConfig {
++        blocked_permissions: metadata.permissions.clone(),
++        ..Default::default()
++    };
++    let (grants, _) = manager
++        .check_permissions_cached(&library, &metadata, plugins.path(), &blocking, true)
++        .await;
++    assert_eq!(grants, Some(Vec::new()));
+     library.discard(instance).await;
+ }
+ 
