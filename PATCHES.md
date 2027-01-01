@@ -298,6 +298,18 @@ Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
 Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
+### ganchos: redstone, troca atomica de slot, bancada de blocos, salvar jogador e mensagens maiores
+
+- feat(wasm): block-redstone-event nos componentes, block-place-event com item, mao e dados do bloco, container replace-stack/take-stack, player.save-data e can-see-entity, server.set-custom-payload-limit.
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: desempenho, limpeza no proximo inicio e edicao em massa
+
+- feat(wasm): limites de geracao e compressao, tempos de carga e tarefas lentas, clear-on-next-start, secoes de chunk, blocos em lote, biomas e entidades como NBT.
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
 ## desempenho
 
 ### desempenho: chunks e mundo

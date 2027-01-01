@@ -1,0 +1,792 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 20:09:02 +0000
+Subject: [PATCH 53/53] ganchos: desempenho, limpeza no proximo inicio e edicao
+ em massa
+
+- feat(wasm): limites de geracao e compressao, tempos de carga e tarefas lentas, clear-on-next-start, secoes de chunk, blocos em lote, biomas e entidades como NBT.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  13 ++
+ .../src/entity/decoration/armor_stand.rs      |   4 +
+ crates/pumpkin-core/src/entity/mod.rs         |   5 +
+ crates/pumpkin-core/src/lib.rs                |   3 +
+ crates/pumpkin-core/src/plugin/mod.rs         |  33 +++++
+ crates/pumpkin-core/src/plugin/permissions.rs |   8 +
+ crates/pumpkin-core/src/reset.rs              | 105 +++++++++++++
+ crates/pumpkin-plugin-api/src/permissions.rs  |   3 +
+ crates/pumpkin-plugin-wit/v0.2/server.wit     |  21 +++
+ crates/pumpkin-plugin-wit/v0.2/world.wit      |  19 ++-
+ crates/pumpkin-wasm-host/src/entity.rs        |  18 +++
+ crates/pumpkin-wasm-host/src/scheduler.rs     |  62 +++++++-
+ crates/pumpkin-wasm-host/src/server.rs        |  71 +++++++++
+ crates/pumpkin-wasm-host/src/world.rs         | 140 ++++++++++++++++++
+ 14 files changed, 499 insertions(+), 6 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/reset.rs
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index db87c7ab7..3837fe45f 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -74,6 +74,19 @@ async fn offline_inventory(server: &Server) {
+ }
+ 
+ fn use_extensions(server: &Server) {
++    let _ = server.get_biome_names();
++    for world in server.get_all_worlds() {
++        let _ = world.get_chunk_section(0, 0, 0);
++    }
++    let _ = server.clear_on_next_start(&[]);
++    server.set_generation_limit(None);
++    server.set_idle_chunk_compression(true);
++    let _ = server.get_plugin_load_times();
++    server.set_slow_task_threshold(None);
++    let _ = server.take_slow_tasks();
++    for entity in server.get_all_players().iter().map(|player| player.as_entity()) {
++        let _ = entity.get_armor_stand_marker();
++    }
+     server.set_custom_payload_limit("blueberry-fixture:data", Some(65_536));
+     server.set_distance_limits(Some(8), None);
+     server.set_mob_limits(server.get_mob_limits());
+diff --git a/crates/pumpkin-core/src/entity/decoration/armor_stand.rs b/crates/pumpkin-core/src/entity/decoration/armor_stand.rs
+index b397e3b41..d904886fe 100644
+--- a/crates/pumpkin-core/src/entity/decoration/armor_stand.rs
++++ b/crates/pumpkin-core/src/entity/decoration/armor_stand.rs
+@@ -250,6 +250,10 @@ impl ArmorStandEntity {
+ }
+ 
+ impl EntityBase for ArmorStandEntity {
++    fn armor_stand_marker(&self) -> Option<bool> {
++        Some(self.is_marker())
++    }
++
+     fn ignore_explosion(
+         &self,
+         explosion: &crate::world::Explosion<'_>,
+diff --git a/crates/pumpkin-core/src/entity/mod.rs b/crates/pumpkin-core/src/entity/mod.rs
+index 7151a444f..093c30745 100644
+--- a/crates/pumpkin-core/src/entity/mod.rs
++++ b/crates/pumpkin-core/src/entity/mod.rs
+@@ -487,6 +487,11 @@ pub trait EntityBase: Send + Sync + std::any::Any {
+         self
+     }
+ 
++    /// For an armor stand, whether it is a marker.
++    fn armor_stand_marker(&self) -> Option<bool> {
++        None
++    }
++
+     fn get_item_steerable(&self) -> Option<&dyn crate::entity::item_steerable::ItemSteerable> {
+         None
+     }
+diff --git a/crates/pumpkin-core/src/lib.rs b/crates/pumpkin-core/src/lib.rs
+index 74fed3b44..2dd0c3319 100644
+--- a/crates/pumpkin-core/src/lib.rs
++++ b/crates/pumpkin-core/src/lib.rs
+@@ -59,6 +59,7 @@ pub mod enchantment;
+ pub mod entity;
+ pub mod error;
+ pub mod hooks;
++pub mod reset;
+ pub mod item;
+ pub mod logging;
+ pub mod net;
+@@ -330,6 +331,8 @@ impl PumpkinServer {
+         // Before the worlds open: they size their cache of region files by this limit.
+         #[cfg(target_family = "unix")]
+         adjust_file_descriptor_limit();
++        // Before anything reads the files a plugin asked to have cleared.
++        reset::apply(std::path::Path::new("."));
+ 
+         let server = Server::new(
+             basic_config,
+diff --git a/crates/pumpkin-core/src/plugin/mod.rs b/crates/pumpkin-core/src/plugin/mod.rs
+index 21c8d91fe..4915fde68 100644
+--- a/crates/pumpkin-core/src/plugin/mod.rs
++++ b/crates/pumpkin-core/src/plugin/mod.rs
+@@ -624,6 +624,8 @@ pub struct PluginManager {
+     pub java_versions: Arc<JavaVersions>,
+     pub bedrock_versions: Arc<BedrockVersions>,
+     unloaded_files: RwLock<HashSet<PathBuf>>,
++    /// Milliseconds each plugin took from its file being read to `on_load` returning.
++    load_times: SyncMutex<HashMap<String, u64>>,
+     /// Plugin files that are known but not running, by path
+     inactive: SyncRwLock<HashMap<PathBuf, PluginEntry>>,
+     services: Arc<RwLock<Services>>,
+@@ -715,6 +717,7 @@ impl PluginManager {
+             packet_gates_update: SyncMutex::new(()),
+             java_versions: Arc::new(JavaVersions::new()),
+             bedrock_versions: Arc::new(BedrockVersions::new()),
++            load_times: SyncMutex::default(),
+             unloaded_files: RwLock::new(HashSet::new()),
+             inactive: SyncRwLock::new(HashMap::new()),
+             services: Arc::new(RwLock::new(Services::default())),
+@@ -1169,6 +1172,7 @@ impl PluginManager {
+         };
+         let loader_clone = loader.clone();
+ 
++        let started = std::time::Instant::now();
+         let task = server.spawn_task(async move {
+             // A panic must still reach the failure path, or the plugin stays Loading forever
+             let result = INITIALIZING_PLUGIN
+@@ -1180,6 +1184,9 @@ impl PluginManager {
+                 )
+                 .await
+                 .unwrap_or_else(|_| Err("on_load panicked".to_string()));
++            if result.is_ok() {
++                self_ref_clone.note_load_time(&plugin_name, started.elapsed(), true);
++            }
+             match result {
+                 Ok(()) => {
+                     // Update plugin state to loaded
+@@ -1822,6 +1829,7 @@ impl PluginManager {
+                     )));
+                 }
+ 
++                let started = std::time::Instant::now();
+                 let (instance, mut metadata, loader_data) = match loader.load(path).await {
+                     Ok(loaded) => loaded,
+                     Err(err) => {
+@@ -1830,6 +1838,7 @@ impl PluginManager {
+                         return Err(err.into());
+                     }
+                 };
++                self.note_load_time(&metadata.name, started.elapsed(), false);
+                 // A cancelled load keeps the library, the waits below can take long
+                 let library = PendingLibrary::new(loader, loader_data);
+                 // Declared after `library`, so a cancelled load drops it before its library
+@@ -2070,6 +2079,30 @@ impl PluginManager {
+ 
+     /// Get list of active plugins
+     #[must_use]
++    /// Adds `took` to the plugin's load time, or starts it over.
++    fn note_load_time(&self, name: &str, took: std::time::Duration, add: bool) {
++        let millis = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
++        let mut times = self
++            .load_times
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        let time = times.entry(name.to_string()).or_default();
++        *time = if add { time.saturating_add(millis) } else { millis };
++    }
++
++    /// How long each plugin loaded so far took, in milliseconds.
++    pub fn load_times(&self) -> Vec<(String, u64)> {
++        let mut times: Vec<_> = self
++            .load_times
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .iter()
++            .map(|(name, millis)| (name.clone(), *millis))
++            .collect();
++        times.sort();
++        times
++    }
++
+     pub fn active_plugins(&self) -> Vec<PluginMetadata> {
+         let plugins = self
+             .plugins
+diff --git a/crates/pumpkin-core/src/plugin/permissions.rs b/crates/pumpkin-core/src/plugin/permissions.rs
+index 5270e06c8..8f2cef166 100644
+--- a/crates/pumpkin-core/src/plugin/permissions.rs
++++ b/crates/pumpkin-core/src/plugin/permissions.rs
+@@ -65,6 +65,11 @@ pub const SYS_INFO_RAM: &str = "sys.info.ram";
+ /// Allows the plugin to read OS information.
+ pub const SYS_INFO_OS: &str = "sys.info.os";
+ 
++/// Allows the plugin to have files of the server deleted at the next start.
++///
++/// **Warning:** it reaches worlds, player data and other plugins.
++pub const SERVER_RESET_FILES: &str = "server.reset-files";
++
+ /// Allows the plugin to initiate a server shutdown.
+ pub const SERVER_SHUTDOWN: &str = "server.shutdown";
+ 
+@@ -106,6 +111,9 @@ pub fn get_permission_description(permission: &str) -> Option<&'static str> {
+         SYS_INFO_RAM => Some("Allows the plugin to read RAM information."),
+         SYS_INFO_OS => Some("Allows the plugin to read OS information."),
+         SERVER_SHUTDOWN => Some("Allows the plugin to initiate a server shutdown."),
++        SERVER_RESET_FILES => Some(
++            "Allows the plugin to delete server files, worlds included, at the next start. (POWERFUL)",
++        ),
+         p if p.starts_with(SYS_ENV_PREFIX) => {
+             Some("Allows the plugin to read specific environment variables.")
+         }
+diff --git a/crates/pumpkin-core/src/reset.rs b/crates/pumpkin-core/src/reset.rs
+new file mode 100644
+index 000000000..4ef25ea68
+--- /dev/null
++++ b/crates/pumpkin-core/src/reset.rs
+@@ -0,0 +1,105 @@
++//! Clearing server files on the next start, before anything reads them.
++
++use std::path::{Component, Path, PathBuf};
++
++use tracing::{error, info};
++
++/// Holds the paths to clear, one per line, relative to the server's directory.
++const PENDING: &str = ".pending-clear";
++
++/// A path that names something inside the server's directory, and nothing else.
++fn checked(path: &str) -> Result<PathBuf, String> {
++    let path = Path::new(path);
++    let inside = !path.as_os_str().is_empty()
++        && path
++            .components()
++            .all(|part| matches!(part, Component::Normal(_)))
++        && path.as_os_str() != PENDING;
++    if !inside {
++        return Err(format!(
++            "`{}` is not a relative path inside the server's directory",
++            path.display()
++        ));
++    }
++    Ok(path.to_path_buf())
++}
++
++/// Adds `paths` to what the next start of the server in `root` deletes. Nothing is added if one
++/// of them is refused.
++pub fn queue(root: &Path, paths: &[String]) -> Result<(), String> {
++    for path in paths {
++        if path.contains(['\n', '\r']) {
++            return Err("a path cannot hold a line break".into());
++        }
++        checked(path)?;
++    }
++    let file = root.join(PENDING);
++    let mut pending = std::fs::read_to_string(&file).unwrap_or_default();
++    for path in paths {
++        pending.push_str(path);
++        pending.push('\n');
++    }
++    std::fs::write(file, pending).map_err(|error| error.to_string())
++}
++
++fn remove(root: &Path, path: &Path) -> std::io::Result<()> {
++    let target = root.join(path);
++    // A link among the parents could lead out of the server's directory.
++    if let Some(parent) = target.parent()
++        && !parent.canonicalize()?.starts_with(root.canonicalize()?)
++    {
++        return Err(std::io::Error::other("it leads out of the server's directory"));
++    }
++    // A link itself is removed, not what it points to.
++    if std::fs::symlink_metadata(&target)?.is_dir() {
++        std::fs::remove_dir_all(target)
++    } else {
++        std::fs::remove_file(target)
++    }
++}
++
++/// Deletes what was queued. Each path is tried once.
++pub fn apply(root: &Path) {
++    let file = root.join(PENDING);
++    let Ok(pending) = std::fs::read_to_string(&file) else {
++        return;
++    };
++    // Taken off first: a path that cannot be removed must not be tried again at every start.
++    if let Err(err) = std::fs::remove_file(&file) {
++        error!("Not clearing anything: {PENDING} cannot be removed: {err}");
++        return;
++    }
++    for line in pending.lines() {
++        match checked(line) {
++            Ok(path) => match remove(root, &path) {
++                Ok(()) => info!("Cleared {line}, as a plugin asked"),
++                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
++                Err(err) => error!("Failed to clear {line}: {err}"),
++            },
++            Err(err) => error!("Not clearing: {err}"),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_paths_inside_the_server_are_cleared() {
++        let dir = tempfile::tempdir().unwrap();
++        let root = dir.path().join("server");
++        std::fs::create_dir_all(root.join("world/region")).unwrap();
++        std::fs::write(root.join("keep"), "").unwrap();
++        std::fs::write(dir.path().join("outside"), "").unwrap();
++        for bad in ["..", "../outside", "/etc", "", ".", "world/../..", PENDING] {
++            assert!(queue(&root, &[bad.to_string()]).is_err(), "{bad}");
++        }
++        queue(&root, &["world".to_string(), "missing".to_string()]).unwrap();
++        assert!(root.join("world").exists(), "only at the next start");
++        apply(&root);
++        assert!(!root.join("world").exists());
++        assert!(root.join("keep").exists() && dir.path().join("outside").exists());
++        assert!(!root.join(PENDING).exists());
++    }
++}
+diff --git a/crates/pumpkin-plugin-api/src/permissions.rs b/crates/pumpkin-plugin-api/src/permissions.rs
+index f71617c1e..2dac8bbae 100644
+--- a/crates/pumpkin-plugin-api/src/permissions.rs
++++ b/crates/pumpkin-plugin-api/src/permissions.rs
+@@ -64,3 +64,6 @@ pub const SYS_INFO_OS: &str = "sys.info.os";
+ 
+ /// Initiate a server shutdown
+ pub const SERVER_SHUTDOWN: &str = "server.shutdown";
++
++/// Allows the plugin to have files of the server deleted at the next start.
++pub const SERVER_RESET_FILES: &str = "server.reset-files";
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index 41b602509..c173438b2 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -244,6 +244,27 @@ interface server {
+         /// instead of the 32767 the server takes by default. `none` goes back to it.
+         set-custom-payload-limit: func(channel: string, bytes: option<u32>);
+ 
++        /// Deletes these files or folders of the server at its next start, before worlds and
++        /// plugin data are read. Paths are relative to the server's directory. Needs the
++        /// `server.reset-files` permission.
++        clear-on-next-start: func(paths: list<string>) -> result<_, string>;
++
++        /// How many chunks each world generates at once, from 1 up to the server's own limit;
++        /// `none` goes back to it. Loading from disk is not limited.
++        set-generation-limit: func(chunks: option<u16>);
++        /// With `false`, chunks nobody simulates stay uncompressed in RAM.
++        set-idle-chunk-compression: func(enabled: bool);
++        /// How long each plugin took to load, in milliseconds.
++        get-plugin-load-times: func() -> list<tuple<string, u64>>;
++        /// From how many milliseconds a scheduled task of any plugin is slow; `none` is 50, one
++        /// server tick.
++        set-slow-task-threshold: func(millis: option<u32>);
++        /// The slow tasks since the last call, as plugin and milliseconds. At most 256 are kept.
++        take-slow-tasks: func() -> list<tuple<string, u64>>;
++
++        /// Every biome's name, custom ones included.
++        get-biome-names: func() -> list<string>;
++
+         may-build: async func(player: borrow<player>, target-world: borrow<%world>, position: block-pos) -> bool;
+ 
+         /// Like `may-build`, for using what is there (opening, clicking, interacting). Plugins
+diff --git a/crates/pumpkin-plugin-wit/v0.2/world.wit b/crates/pumpkin-plugin-wit/v0.2/world.wit
+index 29f5527a7..22ad8c735 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/world.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/world.wit
+@@ -1,6 +1,6 @@
+ @since(version = 0.1.0)
+ interface %world {
+-    use common.{position, entity-pose, block-pos, nbt-tree, hand};
++    use common.{position, entity-pose, block-pos, nbt-tree, hand, nbt-entry, nbt-tag};
+     use block-entity.{block-entity, command-block-entity, block-entity-type};
+     use text.{text-component};
+     use scoreboard.{scoreboard};
+@@ -427,6 +427,10 @@ interface %world {
+         is-saved: func() -> bool;
+ 
+         get-uuid: func() -> uuid;
++        /// For an armor stand, whether it is a marker (no hitbox); `none` for anything else.
++        get-armor-stand-marker: func() -> option<bool>;
++        /// The entity as it would be saved, passengers included. `none` for a player.
++        to-nbt: func() -> option<nbt-tree>;
+         get-type: func() -> entity-type;
+ 
+         get-position: func() -> position;
+@@ -1315,6 +1319,19 @@ interface %world {
+         spawn-particle-raw: func(particle: particle, force: bool, pos: position, offset: position, max-speed: f32, count: s32, data: list<u8>);
+ 
+         /// Spawns an entity of the specified type at the given position and rotation using an explicit UUID.
++        /// The 4096 block state ids of the 16x16x16 section at chunk `x`, `z` and section
++        /// height `y` (block height divided by 16), ordered by `x + 16*z + 256*y` inside it.
++        /// `none` if the chunk is not loaded or the world has no such section.
++        get-chunk-section: func(x: s32, y: s32, z: s32) -> option<list<u16>>;
++        /// Sets many blocks in one call, each as `set-block-state` would. Gives how many changed.
++        /// Load the chunks first (`load-chunk`; `set-chunk-force-loaded` keeps them).
++        set-block-states: async func(changes: list<tuple<block-pos, u16>>, update-flags: block-flags) -> u32;
++        /// Sets the biome by its network id (`server.get-biome-raw-id`), custom ones included.
++        /// `false` if the chunk is not loaded or the position is outside the world.
++        set-biome-raw-id: func(pos: block-pos, id: u8) -> bool;
++        /// Spawns the entity saved by `entity.to-nbt`, with its passengers, at `pos`. It gets a
++        /// new UUID. `none` if the data names no entity or the spawn was cancelled.
++        spawn-entity-from-nbt: async func(data: nbt-tree, pos: position) -> option<entity>;
+         spawn-entity-with-uuid: async func(entity-type: entity-type, pos: position, id: uuid, yaw: f32, pitch: f32) -> option<entity>;
+ 
+         /// Spawns a dropped item entity with an explicit UUID, position, and rotation.
+diff --git a/crates/pumpkin-wasm-host/src/entity.rs b/crates/pumpkin-wasm-host/src/entity.rs
+index fa56d92dc..77025b15b 100644
+--- a/crates/pumpkin-wasm-host/src/entity.rs
++++ b/crates/pumpkin-wasm-host/src/entity.rs
+@@ -1,3 +1,4 @@
++use crate::common::to_wit_nbt_tree;
+ use super::{AccessorExt, run_blocking};
+ use crate::LockIgnorePoison;
+ use crate::pumpkin::plugin::world::HostEntityWithStore;
+@@ -122,6 +123,23 @@ impl HostEntity for PluginHostState {
+             .load(std::sync::atomic::Ordering::Relaxed))
+     }
+ 
++    fn get_armor_stand_marker(
++        &mut self,
++        entity: Resource<Entity>,
++    ) -> wasmtime::Result<Option<bool>> {
++        Ok(self.get(&entity)?.armor_stand_marker())
++    }
++
++    fn to_nbt(&mut self, entity: Resource<Entity>) -> wasmtime::Result<Option<WitNbtTree>> {
++        let entity = self.get(&entity)?;
++        if entity.get_player().is_some() {
++            return Ok(None);
++        }
++        let mut nbt = pumpkin_nbt::compound::NbtCompound::new();
++        entity.write_nbt(&mut nbt);
++        Ok(Some(to_wit_nbt_tree(pumpkin_nbt::tag::NbtTag::Compound(nbt))))
++    }
++
+     fn get_uuid(&mut self, entity: Resource<Entity>) -> wasmtime::Result<Uuid> {
+         let entity = self.get(&entity)?;
+         Ok(Uuid::to_wit(&entity.get_entity().entity_uuid))
+diff --git a/crates/pumpkin-wasm-host/src/scheduler.rs b/crates/pumpkin-wasm-host/src/scheduler.rs
+index 9c3abdda2..e20393010 100644
+--- a/crates/pumpkin-wasm-host/src/scheduler.rs
++++ b/crates/pumpkin-wasm-host/src/scheduler.rs
+@@ -5,7 +5,7 @@ use crate::plugin::WasmPlugin;
+ use crate::pumpkin::plugin::scheduler;
+ use crate::state::PluginHostState;
+ use pumpkin_core::server::Server;
+-use std::collections::{BinaryHeap, HashSet};
++use std::collections::{BinaryHeap, HashSet, VecDeque};
+ 
+ use crate::runtime::guest_exports;
+ pub type TaskId = u32;
+@@ -44,8 +44,15 @@ pub struct TaskScheduler {
+     cancelled_tasks: Mutex<HashSet<TaskId>>,
+     disabled_plugins: Mutex<Vec<Weak<WasmPlugin>>>,
+     next_task_id: std::sync::atomic::AtomicU32,
++    /// Milliseconds from which a task is slow; 0 for the default.
++    slow_after: std::sync::atomic::AtomicU64,
++    /// The latest slow tasks nobody took yet: plugin and milliseconds.
++    slow: Mutex<VecDeque<(String, u64)>>,
+ }
+ 
++/// How many slow tasks are kept until a plugin takes them.
++const SLOW_KEPT: usize = 256;
++
+ impl Default for TaskScheduler {
+     fn default() -> Self {
+         Self::new()
+@@ -60,6 +67,8 @@ impl TaskScheduler {
+             cancelled_tasks: Mutex::new(HashSet::new()),
+             disabled_plugins: Mutex::new(Vec::new()),
+             next_task_id: std::sync::atomic::AtomicU32::new(0),
++            slow_after: std::sync::atomic::AtomicU64::new(0),
++            slow: Mutex::new(VecDeque::new()),
+         }
+     }
+ 
+@@ -122,6 +131,40 @@ impl TaskScheduler {
+         id
+     }
+ 
++    /// From how long on a task is slow; `None` for a server tick.
++    pub fn set_slow_task_threshold(&self, millis: Option<u32>) {
++        self.slow_after.store(
++            millis.map_or(0, |millis| u64::from(millis.max(1))),
++            AtomicOrdering::Relaxed,
++        );
++    }
++
++    fn slow_task_threshold(&self) -> std::time::Duration {
++        match self.slow_after.load(AtomicOrdering::Relaxed) {
++            0 => SLOW_TASK,
++            millis => std::time::Duration::from_millis(millis),
++        }
++    }
++
++    pub fn take_slow_tasks(&self) -> Vec<(String, u64)> {
++        self.slow
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .drain(..)
++            .collect()
++    }
++
++    fn note_slow_task(&self, plugin: String, millis: u64) {
++        let mut slow = self
++            .slow
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        if slow.len() == SLOW_KEPT {
++            slow.pop_front();
++        }
++        slow.push_back((plugin, millis));
++    }
++
+     pub fn cancel_task(&self, id: TaskId) {
+         self.cancelled_tasks
+             .lock()
+@@ -258,13 +301,22 @@ fn run_task(server: &Arc<Server>, task: &ScheduledTask) {
+             tracing::error!(handler_id, %error, "Wasm scheduled task failed");
+         }
+         let elapsed = started.elapsed();
+-        if elapsed >= SLOW_TASK {
+-            let name = plugin.store.call(|state| state.name.clone()).await;
++        if elapsed >= plugin.task_scheduler.slow_task_threshold() {
++            let name = plugin
++                .store
++                .call(|state| state.name.clone())
++                .await
++                .ok()
++                .flatten();
++            plugin.task_scheduler.note_slow_task(
++                name.clone().unwrap_or_default(),
++                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
++            );
+             tracing::warn!(
+-                plugin = name.ok().flatten(),
++                plugin = name,
+                 handler_id,
+                 millis = elapsed.as_millis(),
+-                "Slow plugin task: it took longer than a server tick"
++                "Slow plugin task"
+             );
+         }
+     });
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index 7d22fbcec..1363cd118 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -347,6 +347,77 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
+         Ok(())
+     }
+ 
++    fn clear_on_next_start(
++        &mut self,
++        _rep: Resource<Server>,
++        paths: Vec<String>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let permission = pumpkin_core::plugin::permissions::SERVER_RESET_FILES;
++        if !self.permissions.iter().any(|p| p == permission) {
++            return Ok(Err(format!(
++                "Plugin lacks required `{permission}` permission to clear server files"
++            )));
++        }
++        Ok(pumpkin_core::reset::queue(std::path::Path::new("."), &paths))
++    }
++
++    fn set_generation_limit(
++        &mut self,
++        _rep: Resource<Server>,
++        chunks: Option<u16>,
++    ) -> wasmtime::Result<()> {
++        pumpkin_world::chunk_system::set_generation_in_flight(chunks);
++        Ok(())
++    }
++
++    fn set_idle_chunk_compression(
++        &mut self,
++        _rep: Resource<Server>,
++        enabled: bool,
++    ) -> wasmtime::Result<()> {
++        pumpkin_world::chunk::set_keep_idle_chunks_raw(!enabled);
++        Ok(())
++    }
++
++    fn get_plugin_load_times(
++        &mut self,
++        _rep: Resource<Server>,
++    ) -> wasmtime::Result<Vec<(String, u64)>> {
++        Ok(self.require_server()?.plugin_manager.load_times())
++    }
++
++    fn set_slow_task_threshold(
++        &mut self,
++        _rep: Resource<Server>,
++        millis: Option<u32>,
++    ) -> wasmtime::Result<()> {
++        if let Some(plugin) = self.plugin.as_ref().and_then(std::sync::Weak::upgrade) {
++            plugin.task_scheduler.set_slow_task_threshold(millis);
++        }
++        Ok(())
++    }
++
++    fn take_slow_tasks(&mut self, _rep: Resource<Server>) -> wasmtime::Result<Vec<(String, u64)>> {
++        Ok(self
++            .plugin
++            .as_ref()
++            .and_then(std::sync::Weak::upgrade)
++            .map(|plugin| plugin.task_scheduler.take_slow_tasks())
++            .unwrap_or_default())
++    }
++
++    fn get_biome_names(&mut self, _rep: Resource<Server>) -> wasmtime::Result<Vec<String>> {
++        Ok(pumpkin_data::biome::Biome::ALL
++            .iter()
++            .map(|biome| format!("minecraft:{}", biome.registry_id))
++            .chain(
++                pumpkin_data::biome_extra::extras()
++                    .into_iter()
++                    .map(|biome| biome.registry_id.to_string()),
++            )
++            .collect())
++    }
++
+     fn get_mob_limits(&mut self, _rep: Resource<Server>) -> wasmtime::Result<WitMobLimits> {
+         let limits = self.require_server()?.mob_limits.load();
+         Ok(WitMobLimits {
+diff --git a/crates/pumpkin-wasm-host/src/world.rs b/crates/pumpkin-wasm-host/src/world.rs
+index 58dd53dc0..e7a5a7e58 100644
+--- a/crates/pumpkin-wasm-host/src/world.rs
++++ b/crates/pumpkin-wasm-host/src/world.rs
+@@ -1254,6 +1254,65 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
+         Self::get_wit_biome(biome)
+     }
+ 
++    fn get_chunk_section(
++        &mut self,
++        world: Resource<World>,
++        x: i32,
++        y: i32,
++        z: i32,
++    ) -> wasmtime::Result<Option<Vec<u16>>> {
++        let world = self.get(&world)?;
++        let chunk_pos = pumpkin_util::math::vector2::Vector2::new(x, z);
++        let Some(chunk) = world.level.loaded_chunks.get(&chunk_pos) else {
++            return Ok(None);
++        };
++        let Some(base) = y.checked_mul(16) else {
++            return Ok(None);
++        };
++        let mut states = Vec::with_capacity(4096);
++        for dy in 0..16 {
++            for dz in 0..16 {
++                for dx in 0..16 {
++                    let Some(state) =
++                        chunk
++                            .section
++                            .get_block_absolute_y(dx, base.saturating_add(dy), dz)
++                    else {
++                        return Ok(None);
++                    };
++                    states.push(state.as_u16());
++                }
++            }
++        }
++        Ok(Some(states))
++    }
++
++    fn set_biome_raw_id(
++        &mut self,
++        world: Resource<World>,
++        pos: WitBlockPos,
++        id: u8,
++    ) -> wasmtime::Result<bool> {
++        let world = self.get(&world)?;
++        let chunk_pos =
++            pumpkin_util::math::vector2::Vector2::new(pos.x.div_euclid(16), pos.z.div_euclid(16));
++        let Some(chunk) = world.level.loaded_chunks.get(&chunk_pos) else {
++            return Ok(false);
++        };
++        let y = pos.y - chunk.section.min_y;
++        if y < 0 || y as usize >= chunk.section.count * 16 {
++            return Ok(false);
++        }
++        chunk.section.set_relative_biome(
++            (pos.x.rem_euclid(16) as usize) >> 2,
++            y as usize >> 2,
++            (pos.z.rem_euclid(16) as usize) >> 2,
++            id,
++        );
++        chunk.mark_dirty(true);
++        Ok(true)
++    }
++
+     fn set_biome(
+         &mut self,
+         world: Resource<World>,
+@@ -2491,6 +2550,87 @@ impl pumpkin::plugin::world::HostWorldWithStore<PluginHostState> for HasSelf<Plu
+         .await
+     }
+ 
++    async fn set_block_states(
++        accessor: &Accessor<PluginHostState, Self>,
++        world: Resource<World>,
++        changes: Vec<(WitBlockPos, u16)>,
++        update_flags: WitBlockFlags,
++    ) -> wasmtime::Result<u32> {
++        let changes = changes
++            .into_iter()
++            .map(|(pos, state)| {
++                BlockStateId::new(state)
++                    .map(|state| (BlockPos::new(pos.x, pos.y, pos.z), state))
++                    .ok_or_else(|| wasmtime::Error::msg("Invalid BlockStateId"))
++            })
++            .collect::<wasmtime::Result<Vec<_>>>()?;
++        let flags = from_wit_block_flags(update_flags);
++        let world = accessor.with(|mut host| world_from_state(host.get(), &world))?;
++        run_blocking(accessor, move || {
++            world.batch_entity_changes(|| {
++                let mut changed = 0;
++                for (pos, state) in changes {
++                    let chunk = pos.chunk_and_chunk_relative_position().0;
++                    if world.level.loaded_chunks.contains_key(&chunk)
++                        && world.set_block_state(&pos, state, flags) != state
++                    {
++                        changed += 1;
++                    }
++                }
++                changed
++            })
++        })
++        .await
++    }
++
++    async fn spawn_entity_from_nbt(
++        accessor: &Accessor<PluginHostState, Self>,
++        world: Resource<World>,
++        data: crate::common::WitNbtTree,
++        pos: WitPosition,
++    ) -> wasmtime::Result<Option<Resource<pumpkin::plugin::world::Entity>>> {
++        use pumpkin_nbt::tag::NbtTag;
++        /// A copy is a new entity: neither its place nor its identity is the original's.
++        fn as_new(nbt: &mut pumpkin_nbt::compound::NbtCompound) {
++            nbt.child_tags.remove("Pos");
++            nbt.child_tags.remove("UUID");
++            if let Some(NbtTag::List(passengers)) = nbt.child_tags.get_mut("Passengers") {
++                for passenger in passengers {
++                    if let NbtTag::Compound(passenger) = passenger {
++                        as_new(passenger);
++                    }
++                }
++            }
++        }
++        let NbtTag::Compound(mut nbt) =
++            crate::common::from_wit_nbt_tree(&data).map_err(wasmtime::Error::msg)?
++        else {
++            return Ok(None);
++        };
++        as_new(&mut nbt);
++        let world = accessor.with(|mut host| world_from_state(host.get(), &world))?;
++        let pos = super::events::from_wasm_position(pos);
++        let spawned = run_blocking(accessor, move || {
++            let root = pumpkin_core::entity::r#type::load_entity_from_nbt(&nbt, pos, &world)?;
++            let mut all = pumpkin_core::entity::r#type::self_and_passengers(&root).into_iter();
++            let root = all.next()?;
++            if !world.spawn_entity(root.clone()) {
++                return None;
++            }
++            for passenger in all {
++                world.spawn_entity(passenger);
++            }
++            Some(root)
++        })
++        .await?;
++        accessor.with(|mut host| {
++            spawned
++                .map(|entity| host.get().add(entity))
++                .transpose()
++                .map_err(Into::into)
++        })
++    }
++
+     async fn spawn_entity_with_uuid(
+         accessor: &Accessor<PluginHostState, Self>,
+         world: Resource<World>,
