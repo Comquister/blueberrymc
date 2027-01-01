@@ -1,0 +1,1298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 14:03:50 +0000
+Subject: [PATCH 39/42] ganchos: entidades virtuais e estado so do cliente no
+ WebAssembly
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- feat(wasm): interface `client-view`: entidades que só os jogadores escolhidos veem (criar, metadados, mover, passageiros, remover, em um bundle)
+- feat(wasm): mostrar a um jogador estado que o servidor não muda (modo de jogo, experiência, efeitos, inventário, cursor, voo, cama, cores de mapa e outros) e restaurar
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  51 +-
+ crates/pumpkin-plugin-api/src/lib.rs          |   7 +
+ .../pumpkin-plugin-wit/v0.2/client-view.wit   | 222 +++++
+ crates/pumpkin-plugin-wit/v0.2/plugin.wit     |   1 +
+ crates/pumpkin-wasm-host/src/client_view.rs   | 921 ++++++++++++++++++
+ crates/pumpkin-wasm-host/src/lib.rs           |   1 +
+ 6 files changed, 1202 insertions(+), 1 deletion(-)
+ create mode 100644 crates/pumpkin-plugin-wit/v0.2/client-view.wit
+ create mode 100644 crates/pumpkin-wasm-host/src/client_view.rs
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 516f4a2dd..b3e759184 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -1,7 +1,12 @@
+ //! The blueberry plugin the host's loading test builds and loads.
+ 
+ use blueberry_plugin_api::{BlueberryPlugin, register_blueberry_plugin};
+-use pumpkin_plugin_api::{Plugin, PluginMetadata};
++use pumpkin_plugin_api::{
++    Context, Plugin, PluginMetadata, Server,
++    client_view::{self, ClientOverride, EntityChange, EntityProperty, OverrideKind},
++    command::CommandNode,
++    text::TextComponent,
++};
+ 
+ struct Fixture;
+ 
+@@ -20,6 +25,50 @@ impl Plugin for Fixture {
+             permissions: Vec::new(),
+         }
+     }
++
++    // Never run by the loading test. It makes the component import the extensions, so that
++    // loading it checks the host provides each of them with the same types.
++    async fn on_load(&self, context: Context) -> Result<(), String> {
++        let _ = context.get_config_folder();
++        let server = context.get_server();
++        use_extensions(&server);
++        CommandNode::literal("admin").require_permission("blueberry-fixture:admin");
++        Ok(())
++    }
++}
++
++fn use_extensions(server: &Server) {
++    server.set_distance_limits(Some(8), None);
++    server.set_mob_limits(server.get_mob_limits());
++    let _ = server.get_process_memory();
++
++    let players = server.get_all_players();
++    let viewers: Vec<_> = players.iter().collect();
++    let text = TextComponent::text("menu");
++    let id = client_view::reserve_entity_ids(1);
++    let _ = client_view::change_entities(
++        &viewers,
++        &[
++            EntityChange::Update(client_view::EntityUpdate {
++                id,
++                entity_type: "text_display".to_string(),
++                properties: vec![EntityProperty::Text(&text), EntityProperty::Item(None)],
++            }),
++            EntityChange::Remove(vec![id]),
++        ],
++    );
++    let _ = client_view::override_state(&viewers, &[ClientOverride::CloseScreen]);
++    client_view::restore_state(&viewers, &[OverrideKind::Inventory]);
++
++    for player in &players {
++        let _ = player.get_set_permissions_with_prefix("blueberry-fixture:");
++        player.refresh_commands();
++        let _ = player.is_tab_list_listed();
++        player.set_hidden_from_server_list(false);
++        player.set_die_on_leave(false);
++        player.set_view_limit(player.get_view_limit());
++        player.set_ender_chest_rows(player.get_ender_chest_rows());
++    }
+ }
+ 
+ impl BlueberryPlugin for Fixture {
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index 5100e32dd..296798ac5 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -66,6 +66,8 @@ pub mod wit {
+         // write state. Functions that can run a plugin callback before returning stay
+         // async, because a plugin blocked in a synchronous call cannot be re-entered.
+         sync: [
++            "pumpkin:plugin/client-view@0.2.1#change-entities",
++            "pumpkin:plugin/client-view@0.2.1#override-state",
+             "pumpkin:plugin/block-entity@0.2.1#[method]container-block-entity.set-stack",
+             "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.get-title",
+             "pumpkin:plugin/boss-bar@0.2.1#[method]boss-bar.set-title",
+@@ -218,6 +220,11 @@ pub mod wit {
+ /// Host interfaces, with the async and synchronous functions the WIT declares
+ pub use wit::pumpkin::plugin as host;
+ 
++/// Virtual entities and client-only state.
++pub mod client_view {
++    pub use crate::wit::pumpkin::plugin::client_view::*;
++}
++
+ impl Clone for wit::pumpkin::plugin::text::TextComponent {
+     fn clone(&self) -> Self {
+         // The inherent method, which asks the host for the copy
+diff --git a/crates/pumpkin-plugin-wit/v0.2/client-view.wit b/crates/pumpkin-plugin-wit/v0.2/client-view.wit
+new file mode 100644
+index 000000000..d43bace59
+--- /dev/null
++++ b/crates/pumpkin-plugin-wit/v0.2/client-view.wit
+@@ -0,0 +1,222 @@
++package pumpkin:plugin@0.2.1;
++
++/// What only some clients see: virtual entities and overridden state.
++///
++/// Nothing here exists on the server. Packets are only sent to the Java players listed, and
++/// a player who joins, changes world or walks back into view is not sent anything again.
++@since(version = 0.1.0)
++interface client-view {
++    use common.{block-pos, position, game-mode};
++    use text.{text-component};
++    use item-stack.{item-stack};
++    use player.{player};
++    use display.{billboard-mode, item-display-mode, text-alignment, display-transformation};
++
++    /// Base flags of an entity. Both are always written together.
++    record shared-flags {
++        invisible: bool,
++        glowing: bool,
++    }
++
++    record interpolation {
++        /// Ticks from now until the client starts interpolating.
++        start: s32,
++        /// Ticks the interpolation lasts.
++        duration: s32,
++    }
++
++    record brightness {
++        block: u8,
++        sky: u8,
++    }
++
++    record text-style {
++        shadow: bool,
++        see-through: bool,
++        default-background: bool,
++        alignment: text-alignment,
++    }
++
++    /// One metadata value of a virtual entity. Only the values listed in an update change.
++    variant entity-property {
++        base-flags(shared-flags),
++        custom-name(option<borrow<text-component>>),
++        custom-name-visible(bool),
++        no-gravity(bool),
++
++        /// Display entities.
++        transformation(display-transformation),
++        interpolation(interpolation),
++        teleport-duration(s32),
++        billboard(billboard-mode),
++        /// `none` uses the light of the place.
++        brightness(option<brightness>),
++        view-range(f32),
++        shadow-radius(f32),
++        shadow-strength(f32),
++        culling-width(f32),
++        culling-height(f32),
++        /// RGB glow color, `none` for the default.
++        glow-color(option<u32>),
++
++        /// Item displays and item frames.
++        item(option<borrow<item-stack>>),
++        /// Item displays.
++        item-display-mode(item-display-mode),
++        /// Block displays.
++        block-state(u16),
++
++        /// Text displays.
++        text(borrow<text-component>),
++        line-width(s32),
++        /// ARGB.
++        background(u32),
++        text-opacity(u8),
++        text-style(text-style),
++
++        /// Interactions.
++        interaction-width(f32),
++        interaction-height(f32),
++        interaction-response(bool),
++
++        /// Item frames, 0 to 7.
++        frame-rotation(u8),
++    }
++
++    record virtual-entity {
++        /// An id from `reserve-entity-ids`.
++        id: s32,
++        /// For example `minecraft:text_display`.
++        entity-type: string,
++        position: position,
++        yaw: f32,
++        pitch: f32,
++        /// The type-specific spawn data, such as the face an item frame hangs on.
++        data: s32,
++        properties: list<entity-property>,
++    }
++
++    record entity-update {
++        id: s32,
++        /// The type the entity was spawned with: it decides what the properties mean.
++        entity-type: string,
++        properties: list<entity-property>,
++    }
++
++    record entity-move {
++        id: s32,
++        position: position,
++        yaw: f32,
++        pitch: f32,
++        head-yaw: f32,
++    }
++
++    record entity-passengers {
++        vehicle: s32,
++        passengers: list<s32>,
++    }
++
++    variant entity-change {
++        spawn(virtual-entity),
++        update(entity-update),
++        move(entity-move),
++        remove(list<s32>),
++        set-passengers(entity-passengers),
++    }
++
++    record fake-experience {
++        progress: f32,
++        level: s32,
++        total: s32,
++    }
++
++    record fake-effect {
++        /// For example `minecraft:blindness`.
++        effect: string,
++        amplifier: u8,
++        /// Ticks, -1 for infinite.
++        duration: s32,
++        particles: bool,
++        icon: bool,
++    }
++
++    record fake-inventory-slot {
++        /// Slot of the player inventory: 0-8 hotbar, 9-35 main, 36-39 armor, 40 off hand.
++        slot: u8,
++        stack: option<borrow<item-stack>>,
++    }
++
++    record fake-rotation {
++        yaw: f32,
++        pitch: f32,
++    }
++
++    record fake-flight {
++        allow: bool,
++        flying: bool,
++        /// 0 holds a flying player still.
++        fly-speed: f32,
++        walk-speed: f32,
++    }
++
++    record map-colors {
++        map-id: s32,
++        x: u8,
++        y: u8,
++        width: u8,
++        height: u8,
++        /// `width * height` map color ids, row by row.
++        colors: list<u8>,
++    }
++
++    /// State shown to a client without changing it on the server. The server sends the real
++    /// value again whenever it next changes it.
++    variant client-override {
++        game-mode(game-mode),
++        experience(fake-experience),
++        effect(fake-effect),
++        remove-effect(string),
++        selected-slot(u8),
++        cursor-item(option<borrow<item-stack>>),
++        inventory-slot(fake-inventory-slot),
++        /// Turns the player's camera. The client reports the new look back, so this one is
++        /// not undone by `restore`.
++        rotation(fake-rotation),
++        flight(fake-flight),
++        /// Value of the `block_break_speed` attribute, 1 is normal, 0 stops mining.
++        block-break-speed(f32),
++        /// Lies the player down in the bed at this block, on their own screen.
++        bed(block-pos),
++        /// Closes the screen on the client only. To close a container for real, use
++        /// `close-inventory`.
++        close-screen,
++        stop-block-sounds,
++        map-colors(map-colors),
++    }
++
++    enum override-kind {
++        game-mode,
++        experience,
++        effects,
++        selected-slot,
++        inventory,
++        flight,
++        block-break-speed,
++        bed,
++    }
++
++    /// Reserves `count` (1 to 4096) consecutive entity ids that no server entity will use,
++    /// and returns the first.
++    reserve-entity-ids: func(count: u32) -> s32;
++
++    /// Applies the changes, in order, for every viewer, as one bundle. Nothing is sent when
++    /// any change is invalid.
++    change-entities: async func(viewers: list<borrow<player>>, changes: list<entity-change>) -> result<_, string>;
++
++    /// Shows the overrides to every viewer. Nothing is sent when any of them is invalid.
++    override-state: async func(viewers: list<borrow<player>>, overrides: list<client-override>) -> result<_, string>;
++
++    /// Sends the viewers their real state again. `effects` re-adds the real ones but cannot
++    /// know which fake ones to take away: use `remove-effect` for those.
++    restore-state: func(viewers: list<borrow<player>>, kinds: list<override-kind>);
++}
+diff --git a/crates/pumpkin-plugin-wit/v0.2/plugin.wit b/crates/pumpkin-plugin-wit/v0.2/plugin.wit
+index 3e61e8e74..0c6c48218 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/plugin.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/plugin.wit
+@@ -23,6 +23,7 @@ world plugin {
+     import scoreboard;
+     /// Provides global server information and player lookup.
+     import server;
++    import client-view;
+     /// Provides text component building and formatting.
+     import text;
+     /// Provides command registration and argument parsing.
+diff --git a/crates/pumpkin-wasm-host/src/client_view.rs b/crates/pumpkin-wasm-host/src/client_view.rs
+new file mode 100644
+index 000000000..43fd83890
+--- /dev/null
++++ b/crates/pumpkin-wasm-host/src/client_view.rs
+@@ -0,0 +1,921 @@
++//! What only some clients see: virtual entities and overridden state. See `client-view.wit`.
++
++use wasmtime::component::{Accessor, HasSelf, Resource};
++
++use pumpkin_core::entity::{Entity, player::Player};
++use pumpkin_data::{
++    attributes::Attributes,
++    effect::StatusEffect,
++    entity::{EntityPose, EntityType},
++    sound::SoundCategory,
++    tracked_data::{
++        TrackedData, block_display, display, entity, interaction, item_display, item_frame,
++        living_entity, text_display,
++    },
++};
++use pumpkin_data::{item_stack::ItemStack, packet::CURRENT_MC_VERSION};
++use pumpkin_protocol::codec::var_int::VarInt;
++use pumpkin_protocol::{
++    codec::{item_stack_seralizer::ItemStackSerializer, item_view},
++    java::client::play::{
++        CBundleDelimiter, CCloseContainer, CEntityPositionSync, CGameEvent, CHeadRot, CMapItemData,
++        CPlayerAbilities, CPlayerRotation, CRemoveEntities, CRemoveMobEffect, CSetCursorItem,
++        CSetEntityMetadata, CSetExperience, CSetPassengers, CSetPlayerInventory, CSetSelectedSlot,
++        CSpawnEntity, CStopSound, CUpdateAttributes, CUpdateMobEffect, GameEvent, MapPatch,
++        Metadata, MetadataSerializer, Property,
++    },
++};
++use pumpkin_util::{
++    GameMode, math::position::BlockPos, math::vector3::Vector3, text::TextComponent,
++};
++use std::sync::{Arc, atomic::Ordering};
++
++use super::AccessorExt;
++use crate::pumpkin::plugin::{
++    client_view::{
++        ClientOverride, EntityChange, EntityProperty, Host, HostWithStore, OverrideKind,
++    },
++    common,
++    display::{BillboardMode, ItemDisplayMode, TextAlignment},
++    player::Player as WitPlayer,
++};
++use crate::state::PluginHostState;
++
++const MAX_RESERVED_IDS: u32 = 4096;
++
++/// An [`EntityProperty`] with its resources read out.
++enum Value {
++    Flags {
++        invisible: bool,
++        glowing: bool,
++    },
++    CustomName(Option<TextComponent>),
++    CustomNameVisible(bool),
++    NoGravity(bool),
++    Transformation {
++        translation: Vector3<f32>,
++        scale: Vector3<f32>,
++        left: [f32; 4],
++        right: [f32; 4],
++    },
++    Interpolation {
++        start: i32,
++        duration: i32,
++    },
++    TeleportDuration(i32),
++    Billboard(u8),
++    Brightness(i32),
++    ViewRange(f32),
++    ShadowRadius(f32),
++    ShadowStrength(f32),
++    CullingWidth(f32),
++    CullingHeight(f32),
++    GlowColor(i32),
++    Item(ItemStack),
++    ItemDisplayMode(u8),
++    BlockState(u16),
++    Text(TextComponent),
++    LineWidth(i32),
++    Background(u32),
++    TextOpacity(u8),
++    TextFlags(i8),
++    InteractionWidth(f32),
++    InteractionHeight(f32),
++    InteractionResponse(bool),
++    FrameRotation(u8),
++}
++
++/// Which type-specific properties an entity type takes.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Kind {
++    TextDisplay,
++    ItemDisplay,
++    BlockDisplay,
++    Interaction,
++    ItemFrame,
++    Other,
++}
++
++impl Kind {
++    fn of(entity_type: &EntityType) -> Self {
++        match entity_type.resource_name {
++            "text_display" => Self::TextDisplay,
++            "item_display" => Self::ItemDisplay,
++            "block_display" => Self::BlockDisplay,
++            "interaction" => Self::Interaction,
++            "item_frame" | "glow_item_frame" => Self::ItemFrame,
++            _ => Self::Other,
++        }
++    }
++
++    const fn is_display(self) -> bool {
++        matches!(
++            self,
++            Self::TextDisplay | Self::ItemDisplay | Self::BlockDisplay
++        )
++    }
++}
++
++fn put<T: MetadataSerializer>(
++    out: &mut Vec<u8>,
++    tracked: TrackedData,
++    value: T,
++) -> Result<(), String> {
++    Metadata::new(tracked, value)
++        .write(out, &CURRENT_MC_VERSION)
++        .map_err(|error| format!("could not encode entity metadata: {error}"))
++}
++
++/// The body of an entity metadata packet, terminator included.
++fn encode(kind: Kind, values: &[Value]) -> Result<Vec<u8>, String> {
++    let mut out = Vec::new();
++    for value in values {
++        let display_only = matches!(
++            value,
++            Value::Transformation { .. }
++                | Value::Interpolation { .. }
++                | Value::TeleportDuration(_)
++                | Value::Billboard(_)
++                | Value::Brightness(_)
++                | Value::ViewRange(_)
++                | Value::ShadowRadius(_)
++                | Value::ShadowStrength(_)
++                | Value::CullingWidth(_)
++                | Value::CullingHeight(_)
++                | Value::GlowColor(_)
++        );
++        if display_only && !kind.is_display() {
++            return Err(format!("a display property was given to {kind:?}"));
++        }
++        let o = &mut out;
++        match (value, kind) {
++            (Value::Flags { invisible, glowing }, _) => {
++                let bits = (i8::from(*invisible) << 5) | (i8::from(*glowing) << 6);
++                put(o, entity::DATA_SHARED_FLAGS_ID, bits)?;
++            }
++            (Value::CustomName(name), _) => put(o, entity::CUSTOM_NAME, name.clone())?,
++            (Value::CustomNameVisible(v), _) => put(o, entity::CUSTOM_NAME_VISIBLE, *v)?,
++            (Value::NoGravity(v), _) => put(o, entity::NO_GRAVITY, *v)?,
++            (
++                Value::Transformation {
++                    translation,
++                    scale,
++                    left,
++                    right,
++                },
++                _,
++            ) => {
++                put(o, display::TRANSLATION, *translation)?;
++                put(o, display::SCALE, *scale)?;
++                put(o, display::LEFT_ROTATION, *left)?;
++                put(o, display::RIGHT_ROTATION, *right)?;
++            }
++            (Value::Interpolation { start, duration }, _) => {
++                put(o, display::START_INTERPOLATION, VarInt(*start))?;
++                put(o, display::INTERPOLATION_DURATION, VarInt(*duration))?;
++            }
++            (Value::TeleportDuration(v), _) => put(o, display::TELEPORT_DURATION, VarInt(*v))?,
++            (Value::Billboard(v), _) => put(o, display::BILLBOARD, *v)?,
++            (Value::Brightness(v), _) => put(o, display::BRIGHTNESS, VarInt(*v))?,
++            (Value::ViewRange(v), _) => put(o, display::VIEW_RANGE, *v)?,
++            (Value::ShadowRadius(v), _) => put(o, display::SHADOW_RADIUS, *v)?,
++            (Value::ShadowStrength(v), _) => put(o, display::SHADOW_STRENGTH, *v)?,
++            (Value::CullingWidth(v), _) => put(o, display::WIDTH, *v)?,
++            (Value::CullingHeight(v), _) => put(o, display::HEIGHT, *v)?,
++            (Value::GlowColor(v), _) => put(o, display::GLOW_COLOR_OVERRIDE, VarInt(*v))?,
++            (Value::Item(stack), Kind::ItemDisplay) => put(
++                o,
++                item_display::ITEM,
++                ItemStackSerializer::from(stack.clone()),
++            )?,
++            (Value::Item(stack), Kind::ItemFrame) => put(
++                o,
++                item_frame::ITEM,
++                ItemStackSerializer::from(stack.clone()),
++            )?,
++            (Value::ItemDisplayMode(v), Kind::ItemDisplay) => {
++                put(o, item_display::ITEM_DISPLAY, *v)?;
++            }
++            (Value::BlockState(v), Kind::BlockDisplay) => {
++                put(o, block_display::BLOCK_STATE, VarInt(i32::from(*v)))?;
++            }
++            (Value::Text(text), Kind::TextDisplay) => put(o, text_display::TEXT, text.clone())?,
++            (Value::LineWidth(v), Kind::TextDisplay) => {
++                put(o, text_display::LINE_WIDTH, VarInt(*v))?;
++            }
++            (Value::Background(v), Kind::TextDisplay) => {
++                put(o, text_display::BACKGROUND, VarInt(v.cast_signed()))?;
++            }
++            (Value::TextOpacity(v), Kind::TextDisplay) => {
++                put(o, text_display::TEXT_OPACITY, v.cast_signed())?;
++            }
++            (Value::TextFlags(v), Kind::TextDisplay) => {
++                put(o, text_display::TEXT_DISPLAY_FLAGS, *v)?;
++            }
++            (Value::InteractionWidth(v), Kind::Interaction) => put(o, interaction::WIDTH, *v)?,
++            (Value::InteractionHeight(v), Kind::Interaction) => put(o, interaction::HEIGHT, *v)?,
++            (Value::InteractionResponse(v), Kind::Interaction) => {
++                put(o, interaction::RESPONSE, *v)?;
++            }
++            (Value::FrameRotation(v), Kind::ItemFrame) => {
++                put(o, item_frame::ROTATION, VarInt(i32::from(*v % 8)))?;
++            }
++            _ => return Err(format!("property does not apply to {kind:?}")),
++        }
++    }
++    out.push(0xff);
++    Ok(out)
++}
++
++type StateAccessor = Accessor<PluginHostState, HasSelf<PluginHostState>>;
++
++async fn read_item(
++    accessor: &StateAccessor,
++    stack: Option<&Resource<crate::pumpkin::plugin::item_stack::ItemStack>>,
++) -> wasmtime::Result<ItemStack> {
++    match stack {
++        Some(stack) => Ok(accessor.get_res(stack)?.lock().await.clone()),
++        None => Ok(ItemStack::EMPTY.clone()),
++    }
++}
++
++async fn read_property(
++    accessor: &StateAccessor,
++    property: EntityProperty,
++) -> wasmtime::Result<Value> {
++    use EntityProperty as P;
++    Ok(match property {
++        P::BaseFlags(f) => Value::Flags {
++            invisible: f.invisible,
++            glowing: f.glowing,
++        },
++        P::CustomName(name) => {
++            Value::CustomName(name.map(|name| accessor.get_res(&name)).transpose()?)
++        }
++        P::CustomNameVisible(v) => Value::CustomNameVisible(v),
++        P::NoGravity(v) => Value::NoGravity(v),
++        P::Transformation(t) => {
++            let vector = |v: crate::pumpkin::plugin::display::Vector3f| Vector3::new(v.x, v.y, v.z);
++            let quaternion = |q: crate::pumpkin::plugin::display::Quaternionf| [q.x, q.y, q.z, q.w];
++            Value::Transformation {
++                translation: vector(t.translation),
++                scale: vector(t.scale),
++                left: quaternion(t.left_rotation),
++                right: quaternion(t.right_rotation),
++            }
++        }
++        P::Interpolation(i) => Value::Interpolation {
++            start: i.start,
++            duration: i.duration,
++        },
++        P::TeleportDuration(v) => Value::TeleportDuration(v),
++        P::Billboard(mode) => Value::Billboard(match mode {
++            BillboardMode::Fixed => 0,
++            BillboardMode::Vertical => 1,
++            BillboardMode::Horizontal => 2,
++            BillboardMode::Center => 3,
++        }),
++        P::Brightness(b) => Value::Brightness(b.map_or(-1, |b| {
++            (i32::from(b.block.min(15)) << 4) | (i32::from(b.sky.min(15)) << 20)
++        })),
++        P::ViewRange(v) => Value::ViewRange(v),
++        P::ShadowRadius(v) => Value::ShadowRadius(v),
++        P::ShadowStrength(v) => Value::ShadowStrength(v),
++        P::CullingWidth(v) => Value::CullingWidth(v),
++        P::CullingHeight(v) => Value::CullingHeight(v),
++        P::GlowColor(color) => Value::GlowColor(color.map_or(-1, |c| (c & 0x00ff_ffff) as i32)),
++        P::Item(stack) => Value::Item(read_item(accessor, stack.as_ref()).await?),
++        P::ItemDisplayMode(mode) => Value::ItemDisplayMode(match mode {
++            ItemDisplayMode::None => 0,
++            ItemDisplayMode::ThirdpersonLefthand => 1,
++            ItemDisplayMode::ThirdpersonRighthand => 2,
++            ItemDisplayMode::FirstpersonLefthand => 3,
++            ItemDisplayMode::FirstpersonRighthand => 4,
++            ItemDisplayMode::Head => 5,
++            ItemDisplayMode::Gui => 6,
++            ItemDisplayMode::Ground => 7,
++            ItemDisplayMode::Fixed => 8,
++        }),
++        P::BlockState(v) => Value::BlockState(v),
++        P::Text(text) => Value::Text(accessor.get_res(&text)?),
++        P::LineWidth(v) => Value::LineWidth(v),
++        P::Background(v) => Value::Background(v),
++        P::TextOpacity(v) => Value::TextOpacity(v),
++        P::TextStyle(style) => {
++            let alignment = match style.alignment {
++                TextAlignment::Center => 0,
++                TextAlignment::Left => 8,
++                TextAlignment::Right => 16,
++            };
++            Value::TextFlags(
++                i8::from(style.shadow)
++                    | (i8::from(style.see_through) << 1)
++                    | (i8::from(style.default_background) << 2)
++                    | alignment,
++            )
++        }
++        P::InteractionWidth(v) => Value::InteractionWidth(v),
++        P::InteractionHeight(v) => Value::InteractionHeight(v),
++        P::InteractionResponse(v) => Value::InteractionResponse(v),
++        P::FrameRotation(v) => Value::FrameRotation(v),
++    })
++}
++
++/// A change with everything read out and validated, ready to be sent to each viewer.
++enum Change {
++    Spawn(Box<CSpawnEntity>),
++    Metadata {
++        id: i32,
++        kind: Kind,
++        values: Vec<Value>,
++    },
++    Move {
++        id: i32,
++        position: Vector3<f64>,
++        yaw: f32,
++        pitch: f32,
++        head_yaw: f32,
++    },
++    Remove(Vec<VarInt>),
++    Passengers {
++        vehicle: i32,
++        passengers: Vec<VarInt>,
++    },
++}
++
++fn entity_type(name: &str) -> Result<&'static EntityType, String> {
++    EntityType::from_name(name.strip_prefix("minecraft:").unwrap_or(name))
++        .ok_or_else(|| format!("unknown entity type {name}"))
++}
++
++async fn read_change(
++    accessor: &StateAccessor,
++    change: EntityChange,
++    out: &mut Vec<Change>,
++) -> wasmtime::Result<Result<(), String>> {
++    match change {
++        EntityChange::Spawn(spawn) => {
++            let entity_type = match entity_type(&spawn.entity_type) {
++                Ok(entity_type) => entity_type,
++                Err(error) => return Ok(Err(error)),
++            };
++            let (x, y, z) = spawn.position;
++            out.push(Change::Spawn(Box::new(CSpawnEntity::new(
++                VarInt(spawn.id),
++                uuid::Uuid::new_v4(),
++                VarInt(i32::from(entity_type.id)),
++                Vector3::new(x, y, z),
++                spawn.pitch,
++                spawn.yaw,
++                spawn.yaw,
++                VarInt(spawn.data),
++                Vector3::new(0.0, 0.0, 0.0),
++            ))));
++            let mut values = Vec::with_capacity(spawn.properties.len());
++            for property in spawn.properties {
++                values.push(read_property(accessor, property).await?);
++            }
++            if !values.is_empty() {
++                let kind = Kind::of(entity_type);
++                if let Err(error) = encode(kind, &values) {
++                    return Ok(Err(error));
++                }
++                out.push(Change::Metadata {
++                    id: spawn.id,
++                    kind,
++                    values,
++                });
++            }
++        }
++        EntityChange::Update(update) => {
++            let kind = match entity_type(&update.entity_type) {
++                Ok(entity_type) => Kind::of(entity_type),
++                Err(error) => return Ok(Err(error)),
++            };
++            let mut values = Vec::with_capacity(update.properties.len());
++            for property in update.properties {
++                values.push(read_property(accessor, property).await?);
++            }
++            if let Err(error) = encode(kind, &values) {
++                return Ok(Err(error));
++            }
++            out.push(Change::Metadata {
++                id: update.id,
++                kind,
++                values,
++            });
++        }
++        EntityChange::Move(m) => {
++            let (x, y, z) = m.position;
++            out.push(Change::Move {
++                id: m.id,
++                position: Vector3::new(x, y, z),
++                yaw: m.yaw,
++                pitch: m.pitch,
++                head_yaw: m.head_yaw,
++            });
++        }
++        EntityChange::Remove(ids) => {
++            out.push(Change::Remove(ids.into_iter().map(VarInt).collect()));
++        }
++        EntityChange::SetPassengers(set) => out.push(Change::Passengers {
++            vehicle: set.vehicle,
++            passengers: set.passengers.into_iter().map(VarInt).collect(),
++        }),
++    }
++    Ok(Ok(()))
++}
++
++fn java_viewers(
++    accessor: &StateAccessor,
++    viewers: &[Resource<WitPlayer>],
++) -> wasmtime::Result<Vec<Arc<Player>>> {
++    let mut players = Vec::with_capacity(viewers.len());
++    for viewer in viewers {
++        let player = accessor.get_res(viewer)?;
++        if player.client.java().is_some() {
++            players.push(player);
++        }
++    }
++    Ok(players)
++}
++
++fn send_changes(viewers: &[Arc<Player>], changes: &[Change]) {
++    // Metadata is encoded once, and again per viewer only when an item in it looks
++    // different to different players.
++    let shared: Vec<Option<(Box<[u8]>, bool)>> = changes
++        .iter()
++        .map(|change| match change {
++            Change::Metadata { kind, values, .. } => {
++                let (bytes, differs) =
++                    item_view::with_viewer(uuid::Uuid::nil(), || encode(*kind, values));
++                bytes.ok().map(|bytes| (bytes.into_boxed_slice(), differs))
++            }
++            _ => None,
++        })
++        .collect();
++
++    for player in viewers {
++        player.try_send_client_packet(&CBundleDelimiter);
++        for (change, shared) in changes.iter().zip(&shared) {
++            match change {
++                Change::Spawn(packet) => player.try_send_client_packet(packet.as_ref()),
++                Change::Metadata { id, kind, values } => {
++                    let bytes = match shared {
++                        Some((bytes, false)) => Some(bytes.clone()),
++                        _ => {
++                            item_view::with_viewer(player.gameprofile.id, || encode(*kind, values))
++                                .0
++                                .ok()
++                                .map(Vec::into_boxed_slice)
++                        }
++                    };
++                    if let Some(bytes) = bytes {
++                        player.try_send_client_packet(&CSetEntityMetadata::new(VarInt(*id), bytes));
++                    }
++                }
++                Change::Move {
++                    id,
++                    position,
++                    yaw,
++                    pitch,
++                    head_yaw,
++                } => {
++                    player.try_send_client_packet(&CEntityPositionSync::new(
++                        VarInt(*id),
++                        *position,
++                        Vector3::new(0.0, 0.0, 0.0),
++                        *yaw,
++                        *pitch,
++                        *head_yaw,
++                        false,
++                    ));
++                    player.try_send_client_packet(&CHeadRot::new(
++                        VarInt(*id),
++                        pumpkin_util::math::pack_degrees(*head_yaw),
++                    ));
++                }
++                Change::Remove(ids) => player.try_send_client_packet(&CRemoveEntities::new(ids)),
++                Change::Passengers {
++                    vehicle,
++                    passengers,
++                } => player
++                    .try_send_client_packet(&CSetPassengers::new(VarInt(*vehicle), passengers)),
++            }
++        }
++        player.try_send_client_packet(&CBundleDelimiter);
++    }
++}
++
++const fn game_mode(mode: common::GameMode) -> GameMode {
++    match mode {
++        common::GameMode::Survival => GameMode::Survival,
++        common::GameMode::Creative => GameMode::Creative,
++        common::GameMode::Adventure => GameMode::Adventure,
++        common::GameMode::Spectator => GameMode::Spectator,
++    }
++}
++
++/// An override with everything read out and validated.
++enum Override {
++    GameMode(GameMode),
++    Experience {
++        progress: f32,
++        level: i32,
++        total: i32,
++    },
++    Effect {
++        id: i32,
++        amplifier: u8,
++        duration: i32,
++        flags: i8,
++    },
++    RemoveEffect(i32),
++    SelectedSlot(i8),
++    CursorItem(ItemStack),
++    InventorySlot(u8, ItemStack),
++    Rotation {
++        yaw: f32,
++        pitch: f32,
++    },
++    Flight {
++        flags: i8,
++        fly_speed: f32,
++        walk_speed: f32,
++    },
++    BlockBreakSpeed(f64),
++    Bed(BlockPos),
++    CloseScreen,
++    StopBlockSounds,
++    MapColors {
++        id: i32,
++        x: u8,
++        y: u8,
++        width: u8,
++        height: u8,
++        colors: Vec<u8>,
++    },
++}
++
++fn effect_id(name: &str) -> Result<i32, String> {
++    StatusEffect::from_name(name.strip_prefix("minecraft:").unwrap_or(name))
++        .map(|effect| i32::from(effect.id))
++        .ok_or_else(|| format!("unknown effect {name}"))
++}
++
++fn check_map_patch(x: u8, y: u8, width: u8, height: u8, colors: usize) -> Result<(), String> {
++    if width == 0
++        || height == 0
++        || u16::from(x) + u16::from(width) > 128
++        || u16::from(y) + u16::from(height) > 128
++    {
++        return Err("the map patch must be a non-empty area inside 128x128".to_string());
++    }
++    let expected = usize::from(width) * usize::from(height);
++    if colors != expected {
++        return Err(format!("expected {expected} map colors, got {colors}"));
++    }
++    Ok(())
++}
++
++async fn read_override(
++    accessor: &StateAccessor,
++    value: ClientOverride,
++) -> wasmtime::Result<Result<Override, String>> {
++    use ClientOverride as O;
++    Ok(Ok(match value {
++        O::GameMode(mode) => Override::GameMode(game_mode(mode)),
++        O::Experience(e) => Override::Experience {
++            progress: e.progress.clamp(0.0, 1.0),
++            level: e.level,
++            total: e.total,
++        },
++        O::Effect(e) => match effect_id(&e.effect) {
++            Ok(id) => Override::Effect {
++                id,
++                amplifier: e.amplifier,
++                duration: e.duration,
++                flags: (i8::from(e.particles) << 1) | (i8::from(e.icon) << 2),
++            },
++            Err(error) => return Ok(Err(error)),
++        },
++        O::RemoveEffect(name) => match effect_id(&name) {
++            Ok(id) => Override::RemoveEffect(id),
++            Err(error) => return Ok(Err(error)),
++        },
++        O::SelectedSlot(slot) => match i8::try_from(slot) {
++            Ok(slot) if slot < 9 => Override::SelectedSlot(slot),
++            _ => return Ok(Err(format!("hotbar slot {slot} is not 0 to 8"))),
++        },
++        O::CursorItem(stack) => Override::CursorItem(read_item(accessor, stack.as_ref()).await?),
++        O::InventorySlot(s) => {
++            if s.slot > 40 {
++                return Ok(Err(format!("inventory slot {} is not 0 to 40", s.slot)));
++            }
++            Override::InventorySlot(s.slot, read_item(accessor, s.stack.as_ref()).await?)
++        }
++        O::Rotation(r) => Override::Rotation {
++            yaw: r.yaw,
++            pitch: r.pitch,
++        },
++        O::Flight(f) => Override::Flight {
++            flags: (i8::from(f.flying) << 1) | (i8::from(f.allow) << 2),
++            fly_speed: f.fly_speed,
++            walk_speed: f.walk_speed,
++        },
++        O::BlockBreakSpeed(v) => Override::BlockBreakSpeed(f64::from(v)),
++        O::Bed(pos) => Override::Bed(BlockPos::new(pos.x, pos.y, pos.z)),
++        O::CloseScreen => Override::CloseScreen,
++        O::StopBlockSounds => Override::StopBlockSounds,
++        O::MapColors(m) => {
++            if let Err(error) = check_map_patch(m.x, m.y, m.width, m.height, m.colors.len()) {
++                return Ok(Err(error));
++            }
++            Override::MapColors {
++                id: m.map_id,
++                x: m.x,
++                y: m.y,
++                width: m.width,
++                height: m.height,
++                colors: m.colors,
++            }
++        }
++    }))
++}
++
++fn send_slot(player: &Player, slot: u8, stack: &ItemStack) {
++    let stack = ItemStackSerializer::from(stack.clone());
++    player.try_send_client_packet(&CSetPlayerInventory::new(VarInt(i32::from(slot)), &stack));
++}
++
++/// Pose and sleeping position of the player, as its own client is told them.
++fn send_pose(player: &Player, pose: EntityPose, bed: Option<BlockPos>) {
++    let mut out = Vec::new();
++    if put(&mut out, entity::DATA_POSE, VarInt(pose as i32)).is_err()
++        || put(&mut out, living_entity::SLEEPING_POS, bed).is_err()
++    {
++        return;
++    }
++    out.push(0xff);
++    player.try_send_client_packet(&CSetEntityMetadata::new(
++        player.entity_id().into(),
++        out.into(),
++    ));
++}
++
++fn send_block_break_speed(player: &Player, value: f64) {
++    player.try_send_client_packet(&CUpdateAttributes::new(
++        player.entity_id().into(),
++        vec![Property::new(
++            VarInt(i32::from(Attributes::BLOCK_BREAK_SPEED.id)),
++            value,
++            Vec::new(),
++        )],
++    ));
++}
++
++fn send_override(player: &Player, value: &Override) {
++    match value {
++        Override::GameMode(mode) => player.try_send_client_packet(&CGameEvent::new(
++            GameEvent::ChangeGameMode,
++            *mode as i32 as f32,
++        )),
++        Override::Experience {
++            progress,
++            level,
++            total,
++        } => player.try_send_client_packet(&CSetExperience::new(
++            *progress,
++            VarInt(*level),
++            VarInt(*total),
++        )),
++        Override::Effect {
++            id,
++            amplifier,
++            duration,
++            flags,
++        } => player.try_send_client_packet(&CUpdateMobEffect::new(
++            player.entity_id().into(),
++            VarInt(*id),
++            VarInt(i32::from(*amplifier)),
++            VarInt(*duration),
++            *flags,
++        )),
++        Override::RemoveEffect(id) => player.try_send_client_packet(&CRemoveMobEffect::new(
++            player.entity_id().into(),
++            VarInt(*id),
++        )),
++        Override::SelectedSlot(slot) => {
++            player.try_send_client_packet(&CSetSelectedSlot::new(*slot));
++        }
++        Override::CursorItem(stack) => {
++            let stack = ItemStackSerializer::from(stack.clone());
++            player.try_send_client_packet(&CSetCursorItem::new(&stack));
++        }
++        Override::InventorySlot(slot, stack) => send_slot(player, *slot, stack),
++        Override::Rotation { yaw, pitch } => {
++            player.try_send_client_packet(&CPlayerRotation::new(*yaw, *pitch));
++        }
++        Override::Flight {
++            flags,
++            fly_speed,
++            walk_speed,
++        } => player.try_send_client_packet(&CPlayerAbilities::new(*flags, *fly_speed, *walk_speed)),
++        Override::BlockBreakSpeed(value) => send_block_break_speed(player, *value),
++        Override::Bed(pos) => send_pose(player, EntityPose::Sleeping, Some(*pos)),
++        Override::CloseScreen => {
++            let sync_id = player
++                .current_screen_handler
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .sync_id();
++            player.try_send_client_packet(&CCloseContainer::new(VarInt(i32::from(sync_id))));
++        }
++        Override::StopBlockSounds => {
++            player.try_send_client_packet(&CStopSound::new(None, Some(SoundCategory::Blocks)));
++        }
++        Override::MapColors {
++            id,
++            x,
++            y,
++            width,
++            height,
++            colors,
++        } => player.try_send_client_packet(&CMapItemData::new(
++            VarInt(*id),
++            0,
++            false,
++            false,
++            None,
++            Some(MapPatch::new(
++                *width,
++                *height,
++                x.cast_signed(),
++                y.cast_signed(),
++                colors,
++            )),
++        )),
++    }
++}
++
++fn restore(player: &Player, kind: OverrideKind) {
++    match kind {
++        OverrideKind::GameMode => player.try_send_client_packet(&CGameEvent::new(
++            GameEvent::ChangeGameMode,
++            player.gamemode.load() as i32 as f32,
++        )),
++        OverrideKind::Experience => player.try_send_client_packet(&CSetExperience::new(
++            player.experience_progress.load(),
++            VarInt(player.experience_level.load(Ordering::Relaxed)),
++            VarInt(player.experience_points.load(Ordering::Relaxed)),
++        )),
++        OverrideKind::Effects => player.send_active_effects(),
++        OverrideKind::SelectedSlot => player.try_send_client_packet(&CSetSelectedSlot::new(
++            player.inventory.get_selected_slot().cast_signed(),
++        )),
++        OverrideKind::Inventory => {
++            player
++                .current_screen_handler
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .sync_state();
++            for slot in 0..=40u8 {
++                let stack = player.inventory.get_slot(usize::from(slot));
++                player.try_send_slot_set_packet(&CSetPlayerInventory::new(
++                    VarInt(i32::from(slot)),
++                    &ItemStackSerializer::from(stack),
++                ));
++            }
++        }
++        OverrideKind::Flight => player.send_abilities_update(),
++        OverrideKind::BlockBreakSpeed => {
++            let living = &player.living_entity;
++            let mut packet_value = living.get_attribute_value(&Attributes::BLOCK_BREAK_SPEED);
++            if !packet_value.is_finite() {
++                packet_value = 1.0;
++            }
++            send_block_break_speed(player, packet_value);
++        }
++        OverrideKind::Bed => {
++            let entity: &Entity = &player.living_entity.entity;
++            send_pose(player, entity.pose.load(), None);
++        }
++    }
++}
++
++impl Host for PluginHostState {
++    fn reserve_entity_ids(&mut self, count: u32) -> wasmtime::Result<i32> {
++        if count == 0 || count > MAX_RESERVED_IDS {
++            return Err(wasmtime::Error::msg(format!(
++                "reserve 1 to {MAX_RESERVED_IDS} entity ids at a time, not {count}"
++            )));
++        }
++        Ok(Entity::reserve_ids(count.cast_signed()))
++    }
++
++    fn restore_state(
++        &mut self,
++        viewers: Vec<Resource<WitPlayer>>,
++        kinds: Vec<OverrideKind>,
++    ) -> wasmtime::Result<()> {
++        for viewer in viewers {
++            let player = self.get(&viewer)?;
++            if player.client.java().is_none() {
++                continue;
++            }
++            for kind in &kinds {
++                restore(player, *kind);
++            }
++        }
++        Ok(())
++    }
++}
++
++impl HostWithStore<PluginHostState> for HasSelf<PluginHostState> {
++    async fn change_entities(
++        accessor: &Accessor<PluginHostState, Self>,
++        viewers: Vec<Resource<WitPlayer>>,
++        changes: Vec<EntityChange>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let mut prepared = Vec::with_capacity(changes.len());
++        for change in changes {
++            if let Err(error) = read_change(accessor, change, &mut prepared).await? {
++                return Ok(Err(error));
++            }
++        }
++        send_changes(&java_viewers(accessor, &viewers)?, &prepared);
++        Ok(Ok(()))
++    }
++
++    async fn override_state(
++        accessor: &Accessor<PluginHostState, Self>,
++        viewers: Vec<Resource<WitPlayer>>,
++        overrides: Vec<ClientOverride>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let mut prepared = Vec::with_capacity(overrides.len());
++        for value in overrides {
++            match read_override(accessor, value).await? {
++                Ok(value) => prepared.push(value),
++                Err(error) => return Ok(Err(error)),
++            }
++        }
++        for player in java_viewers(accessor, &viewers)? {
++            for value in &prepared {
++                send_override(&player, value);
++            }
++        }
++        Ok(Ok(()))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn entity_types_decide_which_properties_apply() {
++        let text = Kind::of(entity_type("minecraft:text_display").unwrap());
++        assert_eq!(text, Kind::TextDisplay);
++        assert_eq!(
++            Kind::of(entity_type("glow_item_frame").unwrap()),
++            Kind::ItemFrame
++        );
++        assert!(entity_type("minecraft:nothing").is_err());
++
++        assert!(encode(text, &[Value::LineWidth(100), Value::ViewRange(2.0)]).is_ok());
++        assert!(encode(Kind::Interaction, &[Value::LineWidth(100)]).is_err());
++        assert!(encode(Kind::Interaction, &[Value::ViewRange(2.0)]).is_err());
++        assert!(encode(Kind::Other, &[Value::FrameRotation(1)]).is_err());
++    }
++
++    #[test]
++    fn metadata_holds_only_what_was_given_and_ends_with_the_terminator() {
++        assert_eq!(encode(Kind::Other, &[]).unwrap(), [0xff]);
++
++        let bytes = encode(
++            Kind::Other,
++            &[Value::Flags {
++                invisible: true,
++                glowing: true,
++            }],
++        )
++        .unwrap();
++        // Index, serializer type, value, terminator.
++        assert_eq!(bytes.len(), 4);
++        assert_eq!(bytes[0], entity::DATA_SHARED_FLAGS_ID.id.0);
++        assert_eq!(bytes[2], 0x60);
++        assert_eq!(bytes[3], 0xff);
++    }
++
++    #[test]
++    fn map_patches_must_fit_the_map() {
++        assert!(check_map_patch(0, 0, 128, 128, 128 * 128).is_ok());
++        assert!(check_map_patch(127, 0, 2, 1, 2).is_err());
++        assert!(check_map_patch(0, 0, 2, 2, 3).is_err());
++        assert!(check_map_patch(0, 0, 0, 1, 0).is_err());
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/lib.rs b/crates/pumpkin-wasm-host/src/lib.rs
+index 579c50259..33dd01e94 100644
+--- a/crates/pumpkin-wasm-host/src/lib.rs
++++ b/crates/pumpkin-wasm-host/src/lib.rs
+@@ -36,6 +36,7 @@ pub mod args;
+ mod bindings;
+ pub mod block_entity;
+ pub mod boss_bar;
++pub mod client_view;
+ pub mod commands;
+ pub mod common;
+ pub mod concurrent_store;

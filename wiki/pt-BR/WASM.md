@@ -18,3 +18,16 @@ As funções que podem chamar um plugin de volta antes de retornar (teleporte, d
 Um plugin se declara Blueberry usando `register_blueberry_plugin!` (crate `blueberry-plugin-api`) no lugar de `register_plugin!`. A macro exporta `blueberry:plugin/metadata`, e é só isso que o identifica: o `/plugins` lista os plugins Blueberry e os Pumpkin em grupos separados. O arquivo pode terminar em `.wasm` ou em `.bbmc`; os dois carregam da mesma forma, e `.bbmc` serve apenas para quem organiza os arquivos.
 
 Hoje só carregam os plugins Pumpkin compilados com o SDK deste repositório. Um plugin compilado com o SDK oficial é recusado, porque as extensões do Blueberry alteraram o pacote `pumpkin:plugin`.
+
+## O que só um cliente vê
+
+A interface `client-view` mostra entidades virtuais (displays, interactions, item frames e afins) e estados falsos aos jogadores Java que você listar, sem mudar nada no servidor. O host codifica os pacotes, então o plugin nunca lida com índices de metadado. Nada é reenviado sozinho: quando o jogador entra, troca de mundo ou volta a ficar perto, envie de novo. Jogadores Bedrock são ignorados.
+
+## Outras adições
+
+- `command-node.require-permission`: esconde um subcomando de quem não tem a permissão.
+- `context.get-config-folder`: `configs/<plugin>/`, montada como `config/` no sandbox, com as mesmas permissões da pasta de dados.
+- `player`: nós de permissão por prefixo, reenvio da árvore de comandos, linhas do baú do fim, limite de visão, morrer ao sair, esconder da lista do servidor, se está no tab.
+- `server`: limites de distância, limites de mobs, memória do processo.
+
+A causa do teleporte do `player-teleport-event` está em `teleport-details` no evento, e a lista de blocos do `block-explode-event` já pode ser editada.

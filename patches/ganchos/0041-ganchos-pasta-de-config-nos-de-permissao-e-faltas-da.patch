@@ -1,0 +1,606 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 14:22:00 +0000
+Subject: [PATCH 41/42] ganchos: pasta de config, nos de permissao e faltas da
+ conversao no WebAssembly
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- feat(wasm): `context.get-config-folder` (`configs/<plugin>/`)
+- feat(wasm): listar os nós de permissão de um jogador por prefixo e reenviar a árvore de comandos
+- feat(wasm): morrer ao sair, esconder da lista do servidor, ler se está no tab, limite de visão por jogador e do servidor, limites de mobs, memória do processo
+- feat(wasm): aviso no log quando uma tarefa agendada demora mais que um tick
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ crates/pumpkin-core/src/entity/player.rs      | 67 +++++++++++++++++++
+ crates/pumpkin-core/src/plugin/api/context.rs | 10 +++
+ crates/pumpkin-core/src/server/mod.rs         | 58 +++++++++++++++-
+ crates/pumpkin-plugin-wit/v0.2/context.wit    |  4 ++
+ crates/pumpkin-plugin-wit/v0.2/player.wit     | 23 +++++++
+ crates/pumpkin-plugin-wit/v0.2/server.wit     | 23 +++++++
+ crates/pumpkin-wasm-host/src/context.rs       |  7 ++
+ crates/pumpkin-wasm-host/src/player.rs        | 61 +++++++++++++++++
+ crates/pumpkin-wasm-host/src/runtime.rs       | 29 ++++----
+ crates/pumpkin-wasm-host/src/scheduler.rs     | 14 ++++
+ crates/pumpkin-wasm-host/src/server.rs        | 57 ++++++++++++++++
+ crates/pumpkin-wasm-host/src/state.rs         |  2 +
+ 12 files changed, 342 insertions(+), 13 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index 84f6e72ec..a15b947b3 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -822,6 +822,10 @@ pub struct Player {
+     ready_told: AtomicBool,
+     /// See [`Player::set_hands_hidden`].
+     hands_hidden: AtomicBool,
++    /// See [`Player::set_hidden_from_server_list`].
++    hidden_from_server_list: AtomicBool,
++    /// See [`Player::set_die_on_leave`].
++    die_on_leave: AtomicBool,
+     /// Not 0 while their own client still has to build their player with new profile properties:
+     /// one more than the ticks in a row that found them free for it.
+     own_rebuild: AtomicU8,
+@@ -1192,6 +1196,8 @@ impl Player {
+             click: Default::default(),
+             ready_told: AtomicBool::new(false),
+             hands_hidden: AtomicBool::new(false),
++            hidden_from_server_list: AtomicBool::new(false),
++            die_on_leave: AtomicBool::new(false),
+             own_rebuild: AtomicU8::new(0),
+             bedrock_spawned: AtomicBool::new(false),
+             client_loaded_timeout: AtomicU32::new(if initially_loaded { 0 } else { 60 }),
+@@ -1973,6 +1979,16 @@ impl Player {
+             self.on_handled_screen_closed();
+         }
+ 
++        if self.die_on_leave.swap(false, Ordering::AcqRel)
++            && self
++                .world()
++                .server
++                .upgrade()
++                .is_some_and(|server| !server.admission_closed())
++        {
++            self.kill();
++        }
++
+         let vehicle = self.living_entity.entity.get_vehicle();
+         if let Some(vehicle) = vehicle {
+             self.root_vehicle_uuid
+@@ -2539,6 +2555,57 @@ impl Player {
+         self.hands_hidden.load(Ordering::Acquire)
+     }
+ 
++    /// Kills the player, dropping their items, if they disconnect while this is set.
++    pub fn set_die_on_leave(&self, die: bool) {
++        self.die_on_leave.store(die, Ordering::Release);
++    }
++
++    /// Leaves the player out of the sample and the player count of the server list ping.
++    pub fn set_hidden_from_server_list(&self, server: &Server, hidden: bool) {
++        let mut listing = server
++            .get_status()
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        self.hidden_from_server_list
++            .store(hidden, Ordering::Release);
++        if hidden {
++            listing.remove_player(self);
++        } else if self.config.load().server_listing {
++            listing.add_player(self);
++        }
++    }
++
++    #[must_use]
++    pub fn hidden_from_server_list(&self) -> bool {
++        self.hidden_from_server_list.load(Ordering::Acquire)
++    }
++
++    /// Sends the command tree again, off the caller's thread: building it checks permissions,
++    /// which can call into plugins.
++    pub fn refresh_commands(self: &Arc<Self>, server: &Arc<Server>) {
++        let player = self.clone();
++        let server_handle = server.clone();
++        server.spawn_task(async move {
++            let _ = tokio::task::spawn_blocking(move || {
++                let dispatcher = server_handle.command_dispatcher.load();
++                if let ClientPlatform::Bedrock(_) = player.client.as_ref() {
++                    crate::command::client_suggestions::send_bedrock_commands_packet(
++                        &player,
++                        &server_handle,
++                        &dispatcher,
++                    );
++                } else {
++                    crate::command::client_suggestions::send_c_commands_packet(
++                        &player,
++                        &server_handle,
++                        &dispatcher,
++                    );
++                }
++            })
++            .await;
++        });
++    }
++
+     pub fn try_send_slot_set_packet(&self, packet: &CSetPlayerInventory) {
+         match self.client.as_ref() {
+             ClientPlatform::Java(java) => {
+diff --git a/crates/pumpkin-core/src/plugin/api/context.rs b/crates/pumpkin-core/src/plugin/api/context.rs
+index 1b7a7386e..a1179565a 100644
+--- a/crates/pumpkin-core/src/plugin/api/context.rs
++++ b/crates/pumpkin-core/src/plugin/api/context.rs
+@@ -158,6 +158,16 @@ impl Context {
+         path
+     }
+ 
++    /// The folder for what the server owner edits, created if missing.
++    #[must_use]
++    pub fn get_config_folder(&self) -> PathBuf {
++        let path = Path::new("configs").join(&self.metadata.name);
++        if !path.exists() {
++            let _ = fs::create_dir_all(&path);
++        }
++        path
++    }
++
+     /// Asynchronously retrieves a player by their name.
+     ///
+     /// # Arguments
+diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
+index c186a9a97..6b0b3cbcb 100644
+--- a/crates/pumpkin-core/src/server/mod.rs
++++ b/crates/pumpkin-core/src/server/mod.rs
+@@ -1410,7 +1410,7 @@ impl Server {
+                     // TODO: Config if we want increase online
+                     if let Some(config) = config {
+                         // TODO: Config so we can also just ignore this hehe
+-                        if config.server_listing {
++                        if config.server_listing && !player.hidden_from_server_list() {
+                             self.listing
+                                 .lock()
+                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+@@ -1593,6 +1593,15 @@ impl Server {
+         player.client.clear_player();
+     }
+ 
++    /// Whether the server stopped taking players in, which it does when it shuts down.
++    #[must_use]
++    pub fn admission_closed(&self) -> bool {
++        *self
++            .admission_closed
++            .read()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++    }
++
+     /// Adds the player to `world` unless shutdown already closed admission.
+     pub(crate) fn admit_player(&self, world: &World, player: &Arc<Player>) -> bool {
+         let closed = self
+@@ -2744,6 +2753,53 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[tokio::test]
++    async fn die_on_leave_kills_and_hidden_players_are_not_listed()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use crate::entity::ai::test_support::{java_sound_recipient, server};
++
++        let folder = tempfile::tempdir()?;
++        let server = server(&folder).await?;
++        let world = server
++            .worlds
++            .load()
++            .first()
++            .cloned()
++            .ok_or("missing overworld")?;
++        let (player, _peer) = java_sound_recipient(&server, &world, "combat")?;
++        let online = || {
++            server
++                .get_status()
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .status_response
++                .players
++                .as_ref()
++                .map_or(0, |players| players.online)
++        };
++        server
++            .get_status()
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .add_player(&player);
++        assert_eq!(online(), 1);
++        player.set_hidden_from_server_list(&server, true);
++        assert_eq!(online(), 0);
++
++        player.set_die_on_leave(true);
++        let client = player.client.java().ok_or("expected Java client")?;
++        client.close();
++        client.await_tasks().await;
++        player.remove().await;
++        assert!(player.living_entity.health.load() <= 0.0);
++
++        server.remove_player(&player);
++        for world in server.worlds.load().iter() {
++            world.shutdown().await?;
++        }
++        Ok(())
++    }
++
+     struct ReopenRegionOnUnload {
+         pos: Vector2<i32>,
+         ran: AtomicBool,
+diff --git a/crates/pumpkin-plugin-wit/v0.2/context.wit b/crates/pumpkin-plugin-wit/v0.2/context.wit
+index 3f52416a5..4f3f02092 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/context.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/context.wit
+@@ -88,6 +88,10 @@ interface context {
+         /// Returns the path to the plugin's private data folder.
+         get-data-folder: func() -> string;
+ 
++        /// Returns the path to the folder for what the server owner edits, `configs/<plugin>/`.
++        /// It takes the same filesystem permissions as the data folder.
++        get-config-folder: func() -> string;
++
+         /// Returns the global server instance.
+         get-server: func() -> server;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/player.wit b/crates/pumpkin-plugin-wit/v0.2/player.wit
+index bd1aa6f39..439d0e34b 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/player.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/player.wit
+@@ -1169,6 +1169,29 @@ interface player {
+ 
+         /// Returns the player's inventory handle for managing main storage, armor, and equipment.
+         get-inventory: func () -> player-inventory;
++        /// The permission nodes explicitly set on the player that start with `prefix`, with
++        /// their values. An empty prefix lists all of them.
++        get-set-permissions-with-prefix: func(prefix: string) -> list<tuple<string, bool>>;
++
++        /// Sends the player the command tree again, on a later moment. Use it after changing
++        /// permissions.
++        refresh-commands: func();
++
++        /// Whether the player has an entry in the tab list of the others.
++        is-tab-list-listed: func() -> bool;
++
++        /// Leaves the player out of the server list ping: its sample and its player count.
++        /// Lasts until they disconnect.
++        set-hidden-from-server-list: func(hidden: bool);
++
++        /// Kills the player, dropping their items, if they disconnect while this is set.
++        /// Not applied when the server is shutting down.
++        set-die-on-leave: func(die: bool);
++
++        /// A view distance below the server's for this player, `none` to remove it.
++        set-view-limit: func(limit: option<u8>);
++        get-view-limit: func() -> option<u8>;
++
+         /// Returns the player's ender chest inventory handle.
+         get-ender-chest: func () -> inventory;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index 2ba371898..73a1bfacc 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -160,6 +160,17 @@ interface server {
+         end,
+     }
+ 
++    record mob-limits {
++        /// Natural spawn caps as a percentage of vanilla, 100 is vanilla.
++        cap-percent: u8,
++        /// A chunk tries to spawn hostile and water mobs once in this many ticks.
++        spawn-interval: u8,
++        /// Chunks around a player's chunk where mobs tick every tick.
++        active-radius: u8,
++        /// Mobs outside `active-radius` tick once in this many ticks, 1 ticks all every tick.
++        idle-interval: u8,
++    }
++
+     record sys-info {
+         cpu-count: option<u32>,
+         total-memory: option<u64>,
+@@ -311,6 +322,18 @@ interface server {
+         /// Returns whether the server allows the End dimension.
+         get-allow-end: func() -> bool;
+ 
++        /// Lowers the view and simulation distance below the configured ones while the server
++        /// runs; `none` leaves a distance as configured.
++        set-distance-limits: func(view: option<u8>, simulation: option<u8>);
++
++        /// How far below vanilla natural spawning and mob ticking run.
++        get-mob-limits: func() -> mob-limits;
++        set-mob-limits: func(limits: mob-limits);
++
++        /// Memory in bytes resident in the server process. Needs the same permission as the
++        /// memory in `get-sys-info`.
++        get-process-memory: func() -> option<u64>;
++
+         /// Returns the server's maximum view distance.
+         get-view-distance: func() -> u8;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index 514680ce1..9c985cfaf 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -784,6 +784,13 @@ impl pumpkin::plugin::context::HostContext for PluginHostState {
+             .unwrap_or_else(|| "data".to_string()))
+     }
+ 
++    fn get_config_folder(&mut self, _context: Resource<WitContext>) -> wasmtime::Result<String> {
++        Ok(self
++            .native_config_folder
++            .clone()
++            .unwrap_or_else(|| "config".to_string()))
++    }
++
+     fn get_server(&mut self, context: Resource<WitContext>) -> wasmtime::Result<Resource<Server>> {
+         self.add(self.get(&context)?.server.clone())
+     }
+diff --git a/crates/pumpkin-wasm-host/src/player.rs b/crates/pumpkin-wasm-host/src/player.rs
+index 0156cc1ff..2256e35f4 100644
+--- a/crates/pumpkin-wasm-host/src/player.rs
++++ b/crates/pumpkin-wasm-host/src/player.rs
+@@ -1354,6 +1354,67 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+             .has_permission_set(&player.gameprofile.id, &node))
+     }
+ 
++    fn get_set_permissions_with_prefix(
++        &mut self,
++        player: Resource<Player>,
++        prefix: String,
++    ) -> wasmtime::Result<Vec<(String, bool)>> {
++        let player = self.get(&player)?;
++        let server = self.require_server()?;
++
++        let mut nodes: Vec<_> = server
++            .permission_manager
++            .get_player_permissions(&player.gameprofile.id)
++            .unwrap_or_default()
++            .into_iter()
++            .filter(|(node, _)| node.starts_with(&prefix))
++            .collect();
++        nodes.sort_unstable();
++        Ok(nodes)
++    }
++
++    fn refresh_commands(&mut self, player: Resource<Player>) -> wasmtime::Result<()> {
++        let player = self.get(&player)?;
++        player.refresh_commands(self.require_server()?);
++        Ok(())
++    }
++
++    fn is_tab_list_listed(&mut self, player: Resource<Player>) -> wasmtime::Result<bool> {
++        Ok(self
++            .get(&player)?
++            .tab_list_listed
++            .load(std::sync::atomic::Ordering::Relaxed))
++    }
++
++    fn set_hidden_from_server_list(
++        &mut self,
++        player: Resource<Player>,
++        hidden: bool,
++    ) -> wasmtime::Result<()> {
++        let player = self.get(&player)?;
++        player.set_hidden_from_server_list(self.require_server()?, hidden);
++        Ok(())
++    }
++
++    fn set_die_on_leave(&mut self, player: Resource<Player>, die: bool) -> wasmtime::Result<()> {
++        self.get(&player)?.set_die_on_leave(die);
++        Ok(())
++    }
++
++    fn set_view_limit(
++        &mut self,
++        player: Resource<Player>,
++        limit: Option<u8>,
++    ) -> wasmtime::Result<()> {
++        self.get(&player)?
++            .set_view_limit(limit.and_then(std::num::NonZero::new));
++        Ok(())
++    }
++
++    fn get_view_limit(&mut self, player: Resource<Player>) -> wasmtime::Result<Option<u8>> {
++        Ok(self.get(&player)?.view_limit().map(std::num::NonZero::get))
++    }
++
+     fn get_display_name(
+         &mut self,
+         player: Resource<Player>,
+diff --git a/crates/pumpkin-wasm-host/src/runtime.rs b/crates/pumpkin-wasm-host/src/runtime.rs
+index 811531906..f8410c511 100644
+--- a/crates/pumpkin-wasm-host/src/runtime.rs
++++ b/crates/pumpkin-wasm-host/src/runtime.rs
+@@ -518,7 +518,7 @@ pub async fn on_load(
+     let is_native = guest_exports::<crate::Plugin>(&wasm_plugin.plugin_instance)
+         .is_ok_and(crate::Plugin::is_native);
+ 
+-    let native_data_folder = if is_native {
++    let native_folders = if is_native {
+         let data_folder = context.get_data_folder();
+         if let Err(error) = fs::create_dir_all(&data_folder) {
+             tracing::warn!(
+@@ -527,20 +527,22 @@ pub async fn on_load(
+                 "Failed to create native WIT plugin data folder"
+             );
+         }
+-        Some(data_folder.to_string_lossy().into_owned())
++        let config_folder = context.get_config_folder();
++        Some((
++            data_folder.to_string_lossy().into_owned(),
++            config_folder.to_string_lossy().into_owned(),
++        ))
+     } else {
+         let may_write_data = has_permission(permissions::FS_WRITE_DATA);
+         let may_read_data = has_permission(permissions::FS_READ_DATA);
+         if may_read_data || may_write_data {
+-            builder.preopened_dir(
+-                context.get_data_folder(),
+-                "data",
+-                if may_write_data {
+-                    FsPerms::ReadWrite
+-                } else {
+-                    FsPerms::ReadOnly
+-                },
+-            )?;
++            let perms = if may_write_data {
++                FsPerms::ReadWrite
++            } else {
++                FsPerms::ReadOnly
++            };
++            builder.preopened_dir(context.get_data_folder(), "data", perms)?;
++            builder.preopened_dir(context.get_config_folder(), "config", perms)?;
+         }
+         None
+     };
+@@ -570,7 +572,10 @@ pub async fn on_load(
+                     store.data_mut().wasi_http_hooks.allow_outbound = allow_http_outbound;
+                     store.data_mut().server = Some(server);
+                     store.data_mut().name = Some(name);
+-                    store.data_mut().native_data_folder = native_data_folder;
++                    if let Some((data, config)) = native_folders {
++                        store.data_mut().native_data_folder = Some(data);
++                        store.data_mut().native_config_folder = Some(config);
++                    }
+                 });
+ 
+                 let plugin = guest_exports::<crate::Plugin>(&plugin_instance)?;
+diff --git a/crates/pumpkin-wasm-host/src/scheduler.rs b/crates/pumpkin-wasm-host/src/scheduler.rs
+index dd47c93d2..9c3abdda2 100644
+--- a/crates/pumpkin-wasm-host/src/scheduler.rs
++++ b/crates/pumpkin-wasm-host/src/scheduler.rs
+@@ -212,6 +212,9 @@ impl TaskScheduler {
+     }
+ }
+ 
++/// A scheduled task that takes this long is reported. It counts the time the task waits too.
++const SLOW_TASK: std::time::Duration = std::time::Duration::from_millis(50);
++
+ /// Runs the plugin tasks that are due on this tick.
+ pub fn tick(scheduler: &TaskScheduler, server: &Arc<Server>) {
+     let current_tick = server.tick_count.load(AtomicOrdering::Relaxed) as u64;
+@@ -227,6 +230,7 @@ fn run_task(server: &Arc<Server>, task: &ScheduledTask) {
+     let server_clone = server.clone();
+ 
+     server.spawn_task(async move {
++        let started = std::time::Instant::now();
+         let plugin_instance = plugin.plugin_instance.clone();
+         if let Err(error) = plugin
+             .store
+@@ -253,6 +257,16 @@ fn run_task(server: &Arc<Server>, task: &ScheduledTask) {
+         {
+             tracing::error!(handler_id, %error, "Wasm scheduled task failed");
+         }
++        let elapsed = started.elapsed();
++        if elapsed >= SLOW_TASK {
++            let name = plugin.store.call(|state| state.name.clone()).await;
++            tracing::warn!(
++                plugin = name.ok().flatten(),
++                handler_id,
++                millis = elapsed.as_millis(),
++                "Slow plugin task: it took longer than a server tick"
++            );
++        }
+     });
+ }
+ 
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index 46d7d0c03..6ead89cef 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -38,6 +38,20 @@ use pumpkin_core::data::SaveJSONConfiguration;
+ use pumpkin_core::data::datapack::dynamic_registry_manager::RegisterEntryError;
+ use pumpkin_core::plugin::permissions;
+ 
++use crate::pumpkin::plugin::server::MobLimits as WitMobLimits;
++use pumpkin_core::world::mob_limits::MobLimits;
++
++fn process_memory() -> Option<u64> {
++    let pid = sysinfo::get_current_pid().ok()?;
++    let mut system = sysinfo::System::new().ok()?;
++    system.refresh_processes_specifics(
++        sysinfo::ProcessesToUpdate::Some(&[pid]),
++        true,
++        sysinfo::ProcessRefreshKind::nothing().with_memory(),
++    );
++    system.process(pid).map(sysinfo::Process::memory)
++}
++
+ impl pumpkin::plugin::server::Host for PluginHostState {}
+ 
+ impl pumpkin::plugin::server::HostServer for PluginHostState {
+@@ -290,6 +304,49 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
+         Ok(server.basic_config.allow_end)
+     }
+ 
++    fn set_distance_limits(
++        &mut self,
++        _rep: Resource<Server>,
++        view: Option<u8>,
++        simulation: Option<u8>,
++    ) -> wasmtime::Result<()> {
++        self.require_server()?
++            .distance_limits
++            .set(view.unwrap_or(u8::MAX), simulation.unwrap_or(u8::MAX));
++        Ok(())
++    }
++
++    fn get_mob_limits(&mut self, _rep: Resource<Server>) -> wasmtime::Result<WitMobLimits> {
++        let limits = self.require_server()?.mob_limits.load();
++        Ok(WitMobLimits {
++            cap_percent: limits.cap_percent,
++            spawn_interval: limits.spawn_interval,
++            active_radius: limits.active_radius,
++            idle_interval: limits.idle_interval,
++        })
++    }
++
++    fn set_mob_limits(
++        &mut self,
++        _rep: Resource<Server>,
++        limits: WitMobLimits,
++    ) -> wasmtime::Result<()> {
++        self.require_server()?.mob_limits.store(MobLimits {
++            cap_percent: limits.cap_percent,
++            spawn_interval: limits.spawn_interval,
++            active_radius: limits.active_radius,
++            idle_interval: limits.idle_interval,
++        });
++        Ok(())
++    }
++
++    fn get_process_memory(&mut self, _rep: Resource<Server>) -> wasmtime::Result<Option<u64>> {
++        let allowed = self.permissions.iter().any(|p| {
++            p.as_str() == permissions::SYS_INFO || p.as_str() == permissions::SYS_INFO_RAM
++        });
++        Ok(allowed.then(process_memory).flatten())
++    }
++
+     fn get_view_distance(&mut self, _rep: Resource<Server>) -> wasmtime::Result<u8> {
+         let server = self.require_server()?;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/state.rs b/crates/pumpkin-wasm-host/src/state.rs
+index 537620146..f7f3468ba 100644
+--- a/crates/pumpkin-wasm-host/src/state.rs
++++ b/crates/pumpkin-wasm-host/src/state.rs
+@@ -145,6 +145,7 @@ pub struct PluginHostState {
+     pub marketplace_metadata: Option<crate::signature::PumpkinMetadata>,
+     /// Host filesystem data folder path for native WIT plugins (which do not run inside a WASI preopen).
+     pub native_data_folder: Option<String>,
++    pub native_config_folder: Option<String>,
+     /// Where the runtime caches compiled Wasm, for modules the plugin hands to the server.
+     pub cache_dir: Option<std::path::PathBuf>,
+ }
+@@ -174,6 +175,7 @@ impl PluginHostState {
+             name: None,
+             marketplace_metadata: None,
+             native_data_folder: None,
++            native_config_folder: None,
+             cache_dir: None,
+         }
+     }

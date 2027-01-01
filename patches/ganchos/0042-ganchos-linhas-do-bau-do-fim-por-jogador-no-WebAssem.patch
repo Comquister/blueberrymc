@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 14:22:51 +0000
+Subject: [PATCH 42/42] ganchos: linhas do bau do fim por jogador no
+ WebAssembly
+
+- feat(wasm): `player.get-ender-chest-rows` e `set-ender-chest-rows` (1 a 6)
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ crates/pumpkin-plugin-wit/v0.2/player.wit |  6 ++++++
+ crates/pumpkin-wasm-host/src/player.rs    | 13 +++++++++++++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/crates/pumpkin-plugin-wit/v0.2/player.wit b/crates/pumpkin-plugin-wit/v0.2/player.wit
+index 439d0e34b..08bca8fed 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/player.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/player.wit
+@@ -1188,6 +1188,12 @@ interface player {
+         /// Not applied when the server is shutting down.
+         set-die-on-leave: func(die: bool);
+ 
++        /// Rows of the ender chest this player can use, 1 to 6 (vanilla 3). Items past them
++        /// stay stored: their rows are still shown and they can only be taken out. Not saved:
++        /// set it again when the player joins.
++        get-ender-chest-rows: func() -> u8;
++        set-ender-chest-rows: func(rows: u8);
++
+         /// A view distance below the server's for this player, `none` to remove it.
+         set-view-limit: func(limit: option<u8>);
+         get-view-limit: func() -> option<u8>;
+diff --git a/crates/pumpkin-wasm-host/src/player.rs b/crates/pumpkin-wasm-host/src/player.rs
+index 2256e35f4..ee26c0e34 100644
+--- a/crates/pumpkin-wasm-host/src/player.rs
++++ b/crates/pumpkin-wasm-host/src/player.rs
+@@ -1401,6 +1401,19 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+         Ok(())
+     }
+ 
++    fn get_ender_chest_rows(&mut self, player: Resource<Player>) -> wasmtime::Result<u8> {
++        Ok(self.get(&player)?.ender_chest_inventory.rows())
++    }
++
++    fn set_ender_chest_rows(
++        &mut self,
++        player: Resource<Player>,
++        rows: u8,
++    ) -> wasmtime::Result<()> {
++        self.get(&player)?.ender_chest_inventory.set_rows(rows);
++        Ok(())
++    }
++
+     fn set_view_limit(
+         &mut self,
+         player: Resource<Player>,
