@@ -1,0 +1,83 @@
+{
+    "_comment": "BlueberryMC egg for Pterodactyl. Import it under Admin > Nests > Import Egg.",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2027-01-01T18:00:00+00:00",
+    "name": "BlueberryMC",
+    "author": "conquister@users.noreply.github.com",
+    "description": "Minecraft server in Rust: Pumpkin with the BlueberryMC patches. x86_64 nodes only.",
+    "features": null,
+    "docker_images": {
+        "Debian": "ghcr.io/ptero-eggs/yolks:debian",
+        "Ubuntu": "ghcr.io/ptero-eggs/yolks:ubuntu"
+    },
+    "file_denylist": [],
+    "startup": "bash start.sh",
+    "config": {
+        "files": "{}",
+        "startup": "{\"done\": \"Server is now running\"}",
+        "logs": "{}",
+        "stop": "stop"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\n# Runs in a throwaway ubuntu:26.04 container with the server folder on /mnt/server.\nset -euo pipefail\nexport DEBIAN_FRONTEND=noninteractive\napt-get update -qq\napt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null\n\nmkdir -p /mnt/server/.glibc\ncd /mnt/server\n\nrepo=\"https://github.com/Comquister/blueberrymc/releases\"\nif [ -z \"${VERSION:-}\" ] || [ \"${VERSION}\" = \"latest\" ]; then\n    url=\"${repo}/latest/download\"\nelse\n    url=\"${repo}/download/${VERSION}\"\nfi\n\necho \"Downloading BlueberryMC (${VERSION:-latest})\"\ncurl -fsSL --retry 3 -o blueberrymc-linux-x64.new \"${url}/blueberrymc-linux-x64\"\ncurl -fsSL --retry 3 -o SHA256SUMS.txt \"${url}/SHA256SUMS.txt\"\nexpected=$(awk '$2 == \"blueberrymc-linux-x64\" { print $1 }' SHA256SUMS.txt)\necho \"${expected}  blueberrymc-linux-x64.new\" | sha256sum -c -\nmv blueberrymc-linux-x64.new blueberrymc-linux-x64\nchmod +x blueberrymc-linux-x64\n\n# The release binary needs a newer glibc than the Pterodactyl runtime images have,\n# so the server folder carries its own copy.\nfor lib in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libgcc_s.so.1; do\n    cp -L \"/lib/x86_64-linux-gnu/${lib}\" \".glibc/${lib}\"\ndone\n\n# Only written on a fresh install; the server fills in every other setting.\nif [ ! -f pumpkin.toml ]; then\n    cat > pumpkin.toml <<'EOF'\n[networking.java]\naddress = \"0.0.0.0:25565\"\n\n[networking.bedrock]\nenabled = false\n\n[networking.bedrock.nethernet]\naddress = \"0.0.0.0:19132\"\n\n[networking.query]\naddress = \"0.0.0.0:25565\"\nEOF\nfi\n\ncat > start.sh <<'EOF'\n#!/bin/bash\n# Created by the egg installer. Copies the panel's settings into pumpkin.toml and starts the server.\ncd \"$(dirname \"$0\")\"\n\n# set_toml <section> <key> <raw TOML value>\nset_toml() {\n    [ -f pumpkin.toml ] || touch pumpkin.toml\n    SECTION=\"[$1]\" KEY=\"$2\" VALUE=\"$3\" awk '\n        function put() { print ENVIRON[\"KEY\"] \" = \" ENVIRON[\"VALUE\"]; done = 1 }\n        /^\\[/ { if (inside && !done) put(); inside = ($0 == ENVIRON[\"SECTION\"]); if (inside) seen = 1 }\n        inside && $1 == ENVIRON[\"KEY\"] && $2 == \"=\" { if (!done) put(); next }\n        { print }\n        END { if (!done) { if (!seen) print \"\\n\" ENVIRON[\"SECTION\"]; put() } }\n    ' pumpkin.toml > pumpkin.toml.tmp && mv pumpkin.toml.tmp pumpkin.toml\n}\n\ntoml_string() {\n    local s=${1//\\\\/\\\\\\\\}\n    printf '\"%s\"' \"${s//\\\"/\\\\\\\"}\"\n}\n\nset_toml networking.java address \"\\\"0.0.0.0:${SERVER_PORT}\\\"\"\nset_toml networking.query address \"\\\"0.0.0.0:${SERVER_PORT}\\\"\"\nset_toml networking.java online_mode \"${ONLINE_MODE:-true}\"\nset_toml networking.java max_players \"${MAX_PLAYERS:-100}\"\nset_toml networking.java motd \"$(toml_string \"${MOTD:-BlueberryMC}\")\"\n\nif [ -n \"${BEDROCK_PORT:-}\" ]; then\n    set_toml networking.bedrock enabled true\n    set_toml networking.bedrock.nethernet address \"\\\"0.0.0.0:${BEDROCK_PORT}\\\"\"\nelse\n    set_toml networking.bedrock enabled false\nfi\n\nexec ./.glibc/ld-linux-x86-64.so.2 --library-path \"$PWD/.glibc\" ./blueberrymc-linux-x64\nEOF\nchmod +x start.sh\n\necho \"BlueberryMC installed\"\n",
+            "container": "ubuntu:26.04",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Version",
+            "description": "Release to install: latest, or a tag such as build-55. Reinstall the server to apply it.",
+            "env_variable": "VERSION",
+            "default_value": "latest",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|regex:/^(latest$)?(build-[0-9]+$)?$/",
+            "field_type": "text"
+        },
+        {
+            "name": "Max players",
+            "description": "Java Edition player limit.",
+            "env_variable": "MAX_PLAYERS",
+            "default_value": "100",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:1",
+            "field_type": "text"
+        },
+        {
+            "name": "MOTD",
+            "description": "Text shown in the server list.",
+            "env_variable": "MOTD",
+            "default_value": "BlueberryMC",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:128",
+            "field_type": "text"
+        },
+        {
+            "name": "Online mode",
+            "description": "Check accounts with Mojang (true or false).",
+            "env_variable": "ONLINE_MODE",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Bedrock port",
+            "description": "Extra allocation for Bedrock Edition. Leave empty to turn Bedrock off. Use a port other than the main one.",
+            "env_variable": "BEDROCK_PORT",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|integer|between:1024,65535",
+            "field_type": "text"
+        }
+    ]
+}
