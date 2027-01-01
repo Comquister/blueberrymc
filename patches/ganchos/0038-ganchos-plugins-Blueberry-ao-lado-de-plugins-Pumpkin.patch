@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Thu, 31 Dec 2026 22:28:00 +0000
-Subject: [PATCH 36/36] ganchos: plugins Blueberry ao lado de plugins Pumpkin
+Subject: [PATCH 38/38] ganchos: plugins Blueberry ao lado de plugins Pumpkin
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -37,7 +37,7 @@ Claude-Session: https://claude.ai/code/session_01DXommRP5k6gXXmCzFQW2UV
  create mode 100644 crates/pumpkin-wasm-host/src/platform_tests.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 517685968..4b0c16b48 100644
+index 2baf558ff..18a556cc3 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -417,6 +417,14 @@ dependencies = [
@@ -56,7 +56,7 @@ index 517685968..4b0c16b48 100644
  name = "bumpalo"
  version = "3.20.4"
 diff --git a/Cargo.toml b/Cargo.toml
-index 8cd496652..5f44ae214 100644
+index 15d210bfc..52b35c83d 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -3,6 +3,7 @@ resolver = "3"
