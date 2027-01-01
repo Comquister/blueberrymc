@@ -36,7 +36,7 @@
             "default_value": "latest",
             "user_viewable": true,
             "user_editable": true,
-            "rules": "required|string|regex:/^(latest|build-[0-9]+)$/",
+            "rules": "required|string|regex:/^(latest$)?(build-[0-9]+$)?$/",
             "field_type": "text"
         },
         {
