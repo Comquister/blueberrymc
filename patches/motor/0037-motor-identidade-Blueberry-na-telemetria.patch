@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 22:05:42 +0000
+Subject: [PATCH 37/37] motor: identidade Blueberry na telemetria
+
+- feat(telemetry): o servidor se anuncia como Blueberry no heartbeat e no `pumpkin link` (server_type, server_version e User-Agent)
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+ .../src/command/commands/pumpkin.rs           | 14 ++++++-------
+ crates/pumpkin-core/src/telemetry.rs          | 21 +++++++++++++------
+ crates/pumpkin-core/src/world/tests/mod.rs    |  1 +
+ .../world/tests/telemetry_identity_tests.rs   | 20 ++++++++++++++++++
+ 4 files changed, 43 insertions(+), 13 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/world/tests/telemetry_identity_tests.rs
+
+diff --git a/crates/pumpkin-core/src/command/commands/pumpkin.rs b/crates/pumpkin-core/src/command/commands/pumpkin.rs
+index c550af1dd..5d69fe7a7 100644
+--- a/crates/pumpkin-core/src/command/commands/pumpkin.rs
++++ b/crates/pumpkin-core/src/command/commands/pumpkin.rs
+@@ -18,8 +18,9 @@ use crate::command::context::command_context::CommandContext;
+ use crate::command::node::dispatcher::CommandDispatcher;
+ use crate::command::node::{CommandExecutor, CommandExecutorResult};
+ use crate::telemetry::{
+-    HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, TelemetryClient,
+-    build_heartbeat_payload, resolve_identity_key, sign_telemetry_payload,
++    HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, SERVER_TYPE, SERVER_VERSION,
++    TelemetryClient, USER_AGENT, build_heartbeat_payload, resolve_identity_key,
++    sign_telemetry_payload,
+ };
+ 
+ const DESCRIPTION: &str = "Display information about Pumpkin.";
+@@ -641,8 +642,8 @@ async fn request_server_link(server_name: String) -> Result<ServerLinkInitRespon
+     let signing_key = resolve_identity_key();
+     let payload = ServerLinkInitRequest {
+         server_name,
+-        server_type: "pumpkin".to_string(),
+-        server_version: CARGO_PKG_VERSION.to_string(),
++        server_type: SERVER_TYPE.to_string(),
++        server_version: SERVER_VERSION.to_string(),
+         minecraft_version: CURRENT_MC_VERSION.to_string(),
+         os: detect_host_os(),
+         arch: std::env::consts::ARCH.to_string(),
+@@ -657,9 +658,8 @@ async fn request_server_link(server_name: String) -> Result<ServerLinkInitRespon
+         .to_string();
+     let (pubkey_hex, sig_hex) = sign_telemetry_payload(&signing_key, &timestamp_str, &body_bytes);
+ 
+-    let user_agent = format!("Pumpkin-Server/{CARGO_PKG_VERSION}");
+     let client = pumpkin_auth::client_builder()
+-        .user_agent(&user_agent)
++        .user_agent(USER_AGENT)
+         .timeout(HTTP_TIMEOUT)
+         .build()
+         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+@@ -740,7 +740,7 @@ fn execute_link(context: &CommandContext, custom_name: Option<&str>) -> i32 {
+     handle.spawn(async move {
+         if let Some((endpoint, hb_payload)) = immediate_heartbeat
+             && let Ok(http_client) = pumpkin_auth::client_builder()
+-                .user_agent(format!("Pumpkin-Server/{CARGO_PKG_VERSION}"))
++                .user_agent(USER_AGENT)
+                 .timeout(HTTP_TIMEOUT)
+                 .build()
+         {
+diff --git a/crates/pumpkin-core/src/telemetry.rs b/crates/pumpkin-core/src/telemetry.rs
+index 896e23ccf..b16915cb9 100644
+--- a/crates/pumpkin-core/src/telemetry.rs
++++ b/crates/pumpkin-core/src/telemetry.rs
+@@ -24,6 +24,16 @@ pub const IDENTITY_KEY_PATH: &str = ".pumpkin/identity.key";
+ /// Fallback filename used to persist the telemetry identity key across restarts.
+ pub const FALLBACK_IDENTITY_KEY_PATH: &str = "telemetry_key.bin";
+ 
++/// Name this server software reports to the telemetry backend as `server_type`.
++pub const SERVER_TYPE: &str = "blueberry";
++
++/// Software version reported to telemetry. The name is part of it because the
++/// version is what Pumpkin's statistics list as "software versions".
++pub const SERVER_VERSION: &str = concat!("Blueberry ", env!("CARGO_PKG_VERSION"));
++
++/// `User-Agent` of the requests sent to Pumpkin's telemetry and account services.
++pub const USER_AGENT: &str = concat!("Blueberry-Server/", env!("CARGO_PKG_VERSION"));
++
+ /// HTTP header name for the Ed25519 public key in lowercase hex format.
+ pub const HEADER_PUBLIC_KEY: &str = "X-Telemetry-Public-Key";
+ 
+@@ -284,9 +294,9 @@ impl TelemetrySessionTracker {
+ /// The telemetry heartbeat payload transmitted to the backend.
+ #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+ pub struct HeartbeatPayload {
+-    /// The server software implementation type (e.g. "pumpkin").
++    /// The server software implementation type ([`SERVER_TYPE`] on this server).
+     pub server_type: String,
+-    /// The Pumpkin server software version.
++    /// The server software version ([`SERVER_VERSION`] on this server).
+     pub server_version: String,
+     /// The Minecraft game version string.
+     pub minecraft_version: String,
+@@ -839,8 +849,8 @@ fn build_heartbeat_payload_inner(
+     };
+ 
+     HeartbeatPayload {
+-        server_type: "pumpkin".to_string(),
+-        server_version: env!("CARGO_PKG_VERSION").to_string(),
++        server_type: SERVER_TYPE.to_string(),
++        server_version: SERVER_VERSION.to_string(),
+         minecraft_version: pumpkin_data::packet::CURRENT_MC_VERSION.to_string(),
+         protocol_version: pumpkin_data::packet::CURRENT_MC_VERSION.protocol_version(),
+         online_players: server.get_player_count(),
+@@ -878,10 +888,9 @@ pub fn start_telemetry_with_config(server: Arc<Server>, config: &TelemetryConfig
+         config.endpoint
+     );
+ 
+-    let user_agent = format!("Pumpkin-Server/{}", env!("CARGO_PKG_VERSION"));
+     let http_client = match pumpkin_auth::client_builder()
+         .timeout(Duration::from_secs(10))
+-        .user_agent(&user_agent)
++        .user_agent(USER_AGENT)
+         .build()
+     {
+         Ok(c) => c,
+diff --git a/crates/pumpkin-core/src/world/tests/mod.rs b/crates/pumpkin-core/src/world/tests/mod.rs
+index f71813f80..390065dbf 100644
+--- a/crates/pumpkin-core/src/world/tests/mod.rs
++++ b/crates/pumpkin-core/src/world/tests/mod.rs
+@@ -1,6 +1,7 @@
+ mod keep_inventory_tests;
+ mod late_peaceful_tests;
+ mod redstone_gate_tests;
++mod telemetry_identity_tests;
+ mod tnt_bench;
+ 
+ #[tokio::test]
+diff --git a/crates/pumpkin-core/src/world/tests/telemetry_identity_tests.rs b/crates/pumpkin-core/src/world/tests/telemetry_identity_tests.rs
+new file mode 100644
+index 000000000..5d5d09eb5
+--- /dev/null
++++ b/crates/pumpkin-core/src/world/tests/telemetry_identity_tests.rs
+@@ -0,0 +1,20 @@
++//! The server names itself Blueberry in what it reports to telemetry.
++
++use super::tnt_bench::test_server;
++use crate::telemetry::{
++    SERVER_TYPE, SERVER_VERSION, USER_AGENT, build_heartbeat_payload_with_salt,
++};
++
++#[tokio::test(flavor = "multi_thread")]
++async fn heartbeat_names_the_server_blueberry() {
++    let world_dir = tempfile::tempdir().unwrap();
++    let server = test_server(world_dir.path()).await;
++
++    let payload = build_heartbeat_payload_with_salt(&server, &server.telemetry_config, &[0; 32]);
++
++    assert_eq!(SERVER_TYPE, "blueberry");
++    assert_eq!(payload.server_type, SERVER_TYPE);
++    assert_eq!(payload.server_version, SERVER_VERSION);
++    assert!(SERVER_VERSION.starts_with("Blueberry "));
++    assert!(USER_AGENT.starts_with("Blueberry-Server/"));
++}

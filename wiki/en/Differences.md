@@ -21,3 +21,37 @@ Persistent time and weather, custom worlds restored on login, event handlers in 
 
 ## Not included
 Pumpkin's WebAssembly host is still there and was not removed. The owner's plugins and the part that embeds them in the executable are not part of this repository.
+
+## Anti X-ray
+
+Built into the server, not a plugin hook, with the options and defaults of Paper's anti X-ray. A block is changed while all six neighbors are full opaque cubes. It is off by default. Like the other things Blueberry adds, it is not set in `pumpkin.toml`: `blueberry.yml`, next to it, holds the settings of every world:
+
+```yaml
+anti-xray:
+  enabled: true
+  engine-mode: 1
+  max-block-height: 64
+  update-radius: 2
+  lava-obscures: false
+  use-permission: false
+  replacement-blocks: [stone, oak_planks, deepslate]
+  # hidden-blocks: [...]
+```
+
+The `blueberry-world.yml` in the folder of each world changes them for that world alone, key by key. Nether and End have their own file:
+
+```yaml
+# world/dimensions/minecraft/the_nether/blueberry-world.yml
+anti-xray:
+  max-block-height: 128
+  hidden-blocks: [ancient_debris, nether_gold_ore, nether_quartz_ore]
+  replacement-blocks: [netherrack]
+```
+
+- `engine-mode`: 1 sends buried `hidden-blocks` as stone, deepslate, netherrack or end stone. 2 sends every buried `hidden-blocks` and `replacement-blocks` as a random one of `hidden-blocks`. 3 is like 2 with one block for each layer of a chunk.
+- `max-block-height`: rounded down to a multiple of 16.
+- `update-radius` (0 to 2): how far from a changed or hit block the real blocks are sent.
+- `lava-obscures`: whether lava buries what it touches.
+- `use-permission`: players with `pumpkin:antixray.bypass` (operators by default) see the real blocks.
+
+Changes apply after a restart. Java clients only: Bedrock players get the real blocks.

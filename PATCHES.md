@@ -305,6 +305,17 @@ Claude-Session: https://claude.ai/code/session_01DXommRP5k6gXXmCzFQW2UV
 - feat(worldgen): a layer can refuse a structure where the ground does not suit it
 - feat(worldgen): a layer can refuse a vanilla structure by where its pieces lie
 
+### motor: anti X-ray no servidor
+
+- feat(world): anti X-ray is part of the server, with the options and engine modes of Paper's, and takes the place of the chunk filter of the plugin API
+- feat(config): the settings of Blueberry are in blueberry.yml, and blueberry-world.yml in the folder of a world changes them for that world
+
+Claude-Session: https://claude.ai/code/session_01DXommQMMY7yn9Q2gxRQtUz
+
+### motor: identidade Blueberry na telemetria
+
+- feat(telemetry): o servidor se anuncia como Blueberry no heartbeat e no `pumpkin link` (server_type, server_version e User-Agent)
+
 ## correcoes
 
 ### correcoes: gerais
