@@ -36,6 +36,14 @@ A interface `client-view` mostra entidades virtuais (displays, interactions, ite
 - `player.set-spawn-rules`: spawn natural em volta de um jogador. `player.open-crafting-table`: bancada sem bloco. `player-spawn-location-event` leva `target-world` e `rotation`.
 - `player.get-profile-property` / `set-profile-properties` (os outros veem a troca) e `item-stack.set-profile` para cabeças de jogador.
 - `server.get-offline-inventory` / `set-offline-inventory`: inventário, armadura, mão secundária e baú do fim de quem não está no servidor, pelo UUID. Gravar exige a `revision` lida; se o jogador entrou ou os itens mudaram, nada é gravado. Para quem está online, o evento `player-inventory-change` diz quais slots mudaram a cada tick.
+- `block-redstone-event` também dispara quando repetidor, comparador, observador e tocha ligam ou desligam; cancelar mantém o estado. Pistões já têm o evento de extensão próprio.
+- `block-place-event` leva `item` e `hand`, e o plugin pode definir `block-entity-nbt` para o bloco novo.
+- `container-block-entity.replace-stack` e `take-stack`: mudam um slot em um passo só, sem um funil ou jogador no meio.
+- `player.save-data`: grava o arquivo do jogador na hora. `player.can-see-entity`: se o servidor mostra a entidade a esse jogador.
+- `server.set-custom-payload-limit`: permite mensagens de plugin maiores que 32767 bytes em um canal (até 1 MiB).
+- Desempenho: `server.set-generation-limit`, `set-idle-chunk-compression`, `get-plugin-load-times`, `set-slow-task-threshold` / `take-slow-tasks`, e `entity.get-armor-stand-marker`.
+- `server.clear-on-next-start` (permissão `server.reset-files`): apaga arquivos do servidor no próximo início, antes de os mundos serem lidos.
+- Edição em massa: `world.get-chunk-section`, `set-block-states`, `set-biome-raw-id`, `server.get-biome-names`, `entity.to-nbt` e `world.spawn-entity-from-nbt`.
 - `java-player.try-send-packet` (e o de bedrock): como `send-packet`, mas devolve por que o pacote não pôde ser enviado. O `send-packet` agora registra isso no log em vez de descartar em silêncio. Pacotes de times, objetivos, pontuação e tempo passaram a ser enviados.
 - `command-node.require-permission`: esconde um subcomando de quem não tem a permissão.
 - `context.get-config-folder`: `configs/<plugin>/`, montada como `config/` no sandbox, com as mesmas permissões da pasta de dados.

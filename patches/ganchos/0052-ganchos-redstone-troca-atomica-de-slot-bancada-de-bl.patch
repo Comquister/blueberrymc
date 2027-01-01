@@ -1,0 +1,610 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 19:42:18 +0000
+Subject: [PATCH 52/53] ganchos: redstone, troca atomica de slot, bancada de
+ blocos, salvar jogador e mensagens maiores
+
+- feat(wasm): block-redstone-event nos componentes, block-place-event com item, mao e dados do bloco, container replace-stack/take-stack, player.save-data e can-see-entity, server.set-custom-payload-limit.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  6 ++
+ .../src/block/blocks/redstone/comparator.rs   |  6 ++
+ .../src/block/blocks/redstone/mod.rs          | 11 ++++
+ .../src/block/blocks/redstone/observer.rs     |  6 +-
+ .../block/blocks/redstone/redstone_torch.rs   | 12 ++++
+ .../src/block/blocks/redstone/repeater.rs     |  6 ++
+ crates/pumpkin-core/src/net/java/mod.rs       |  6 ++
+ crates/pumpkin-core/src/server/mod.rs         | 31 ++++++++++
+ crates/pumpkin-plugin-api/src/events/kinds.rs |  2 +-
+ .../pumpkin-plugin-wit/v0.2/block-entity.wit  |  6 ++
+ crates/pumpkin-plugin-wit/v0.2/event.wit      | 11 +++-
+ crates/pumpkin-plugin-wit/v0.2/player.wit     |  5 ++
+ crates/pumpkin-plugin-wit/v0.2/server.wit     |  4 ++
+ .../src/java/server/play/custom_payload.rs    |  9 ++-
+ crates/pumpkin-wasm-host/src/block_entity.rs  | 58 +++++++++++++++++++
+ crates/pumpkin-wasm-host/src/events/block.rs  | 45 ++++++++++++--
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |  3 +
+ crates/pumpkin-wasm-host/src/player.rs        | 28 +++++++++
+ crates/pumpkin-wasm-host/src/server.rs        | 11 ++++
+ 19 files changed, 254 insertions(+), 12 deletions(-)
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 9717e86a7..db87c7ab7 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -59,6 +59,11 @@ impl EventHandler<PacketReceivedEvent> for MenuInput {
+ }
+ 
+ async fn offline_inventory(server: &Server) {
++    for player in server.get_all_players() {
++        if player.can_see_entity(&player.as_entity()) {
++            let _ = player.save_data().await;
++        }
++    }
+     let id = Uuid { high: 0, low: 0 };
+     if let Ok(saved) = server.get_offline_inventory(id).await {
+         let slots: Vec<_> = saved.slots.iter().map(|(slot, item)| (*slot, item)).collect();
+@@ -69,6 +74,7 @@ async fn offline_inventory(server: &Server) {
+ }
+ 
+ fn use_extensions(server: &Server) {
++    server.set_custom_payload_limit("blueberry-fixture:data", Some(65_536));
+     server.set_distance_limits(Some(8), None);
+     server.set_mob_limits(server.get_mob_limits());
+     let _ = server.get_process_memory();
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/comparator.rs b/crates/pumpkin-core/src/block/blocks/redstone/comparator.rs
+index ff490907a..0b52d2f09 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/comparator.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/comparator.rs
+@@ -346,9 +346,15 @@ impl ComparatorBlock {
+             let now_power = props.powered;
+ 
+             if now_power && !future_power {
++                if !super::component_switches(world, pos, state.id, false) {
++                    return;
++                }
+                 props.powered = false;
+                 world.set_block_state(&pos, props.to_state_id(block), BlockFlags::NOTIFY_LISTENERS);
+             } else if !now_power && future_power {
++                if !super::component_switches(world, pos, state.id, true) {
++                    return;
++                }
+                 props.powered = true;
+                 world.set_block_state(&pos, props.to_state_id(block), BlockFlags::NOTIFY_LISTENERS);
+             }
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/mod.rs b/crates/pumpkin-core/src/block/blocks/redstone/mod.rs
+index d7ca96dcb..c7ad33128 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/mod.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/mod.rs
+@@ -188,6 +188,17 @@ pub fn diode_get_input_strength(world: &World, pos: &BlockPos, facing: BlockDire
+     })
+ }
+ 
++/// Asks plugins before a component that emits a signal switches on or off. `false` if one
++/// cancelled it.
++pub(crate) fn component_switches(
++    world: &std::sync::Arc<World>,
++    pos: BlockPos,
++    state_id: pumpkin_data::BlockStateId,
++    on: bool,
++) -> bool {
++    fire_block_redstone_event(world, pos, state_id, !on, on) == Some(on)
++}
++
+ /// Fires `BlockRedstoneEvent` when a redstone-driven block changes powered state.
+ /// Returns `None` if cancelled by a plugin, or `Some(new_powered)` otherwise.
+ pub(crate) fn fire_block_redstone_event(
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/observer.rs b/crates/pumpkin-core/src/block/blocks/redstone/observer.rs
+index 2a113f2cf..dbd1cb907 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/observer.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/observer.rs
+@@ -28,6 +28,9 @@ impl BlockBehaviour for ObserverBlock {
+         let mut props = ObserverLikeProperties::from_state_id(state.id);
+ 
+         if props.powered {
++            if !super::component_switches(args.world, *args.position, state.id, false) {
++                return;
++            }
+             props.powered = false;
+             args.world.set_block_state(
+                 args.position,
+@@ -39,7 +42,8 @@ impl BlockBehaviour for ObserverBlock {
+             args.position,
+             args.block,
+             args.position,
+-        ) {
++        ) && super::component_switches(args.world, *args.position, state.id, true)
++        {
+             props.powered = true;
+             args.world.set_block_state(
+                 args.position,
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/redstone_torch.rs b/crates/pumpkin-core/src/block/blocks/redstone/redstone_torch.rs
+index 94fd10742..eaea648e0 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/redstone_torch.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/redstone_torch.rs
+@@ -273,6 +273,9 @@ impl BlockBehaviour for RedstoneTorchBlock {
+             );
+             if props.lit {
+                 if !should_be_lit_now {
++                    if !super::component_switches(args.world, *args.position, state.id, false) {
++                        return;
++                    }
+                     props.lit = false;
+                     args.world.set_block_state(
+                         args.position,
+@@ -297,6 +300,9 @@ impl BlockBehaviour for RedstoneTorchBlock {
+             } else if should_be_lit_now
+                 && !is_toggled_too_frequently(args.world, *args.position, false)
+             {
++                if !super::component_switches(args.world, *args.position, state.id, true) {
++                    return;
++                }
+                 props.lit = true;
+                 args.world.set_block_state(
+                     args.position,
+@@ -310,6 +316,9 @@ impl BlockBehaviour for RedstoneTorchBlock {
+             let should_be_lit_now = should_be_lit(args.world, args.position, BlockDirection::Down);
+             if props.lit {
+                 if !should_be_lit_now {
++                    if !super::component_switches(args.world, *args.position, state.id, false) {
++                        return;
++                    }
+                     props.lit = false;
+                     args.world.set_block_state(
+                         args.position,
+@@ -334,6 +343,9 @@ impl BlockBehaviour for RedstoneTorchBlock {
+             } else if should_be_lit_now
+                 && !is_toggled_too_frequently(args.world, *args.position, false)
+             {
++                if !super::component_switches(args.world, *args.position, state.id, true) {
++                    return;
++                }
+                 props.lit = true;
+                 args.world.set_block_state(
+                     args.position,
+diff --git a/crates/pumpkin-core/src/block/blocks/redstone/repeater.rs b/crates/pumpkin-core/src/block/blocks/redstone/repeater.rs
+index 77482eb2a..9e9e602a3 100644
+--- a/crates/pumpkin-core/src/block/blocks/redstone/repeater.rs
++++ b/crates/pumpkin-core/src/block/blocks/redstone/repeater.rs
+@@ -53,6 +53,9 @@ impl BlockBehaviour for RepeaterBlock {
+         // Vanilla's `DiodeBlock.tick` just does `setBlock(..., 2)`, which still calls the neighbor
+         // in front. Pumpkin's `placed` only sets the block-type, so `update_target` below does it.
+         if now_powered && !should_be_powered {
++            if !super::component_switches(args.world, *args.position, state.id, false) {
++                return;
++            }
+             props.powered = false;
+             args.world.set_block_state(
+                 args.position,
+@@ -67,6 +70,9 @@ impl BlockBehaviour for RepeaterBlock {
+                 block,
+             );
+         } else if !now_powered {
++            if !super::component_switches(args.world, *args.position, state.id, true) {
++                return;
++            }
+             props.powered = true;
+             args.world.set_block_state(
+                 args.position,
+diff --git a/crates/pumpkin-core/src/net/java/mod.rs b/crates/pumpkin-core/src/net/java/mod.rs
+index 7eea44032..301c7580c 100644
+--- a/crates/pumpkin-core/src/net/java/mod.rs
++++ b/crates/pumpkin-core/src/net/java/mod.rs
+@@ -1727,6 +1727,12 @@ impl JavaClient {
+             id if id == SCustomPayload::to_id(version) => {
+                 let payload = SCustomPayload::read(&mut payload, &version)?;
+                 let channel_str = payload.channel.to_string();
++                if payload.data.len() > server.custom_payload_limit(&channel_str) {
++                    return Err(Box::new(pumpkin_protocol::ser::ReadingError::TooLarge(format!(
++                        "custom payload of {} bytes on {channel_str}",
++                        payload.data.len()
++                    ))));
++                }
+                 let event = PlayerCustomPayloadEvent::new(
+                     player.clone(),
+                     channel_str.clone(),
+diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
+index 78a7ef758..de1ade553 100644
+--- a/crates/pumpkin-core/src/server/mod.rs
++++ b/crates/pumpkin-core/src/server/mod.rs
+@@ -191,6 +191,8 @@ pub struct Server {
+     pub defaultgamemode: std::sync::Mutex<DefaultGamemode>,
+     /// Manages player data storage
+     pub player_data_storage: ServerPlayerData,
++    /// See [`Server::set_custom_payload_limit`].
++    custom_payload_limits: arc_swap::ArcSwap<std::collections::HashMap<String, usize>>,
+     /// Command storage for `/data` command
+     pub command_storage:
+         std::sync::Mutex<std::collections::HashMap<String, pumpkin_nbt::compound::NbtCompound>>,
+@@ -472,6 +474,7 @@ impl Server {
+             )),
+             defaultgamemode,
+             player_data_storage,
++            custom_payload_limits: arc_swap::ArcSwap::default(),
+             command_storage: std::sync::Mutex::new(std::collections::HashMap::new()),
+             stopwatches: std::sync::Mutex::new(crate::world::stopwatches::Stopwatches::new()),
+             random_sequences: std::sync::Mutex::new(
+@@ -1288,6 +1291,34 @@ impl Server {
+     /// # Note
+     ///
+     /// You still have to spawn the `Player` in a `World` to let them join and make them visible.
++    /// How many bytes a player may send in one message on `channel`.
++    #[must_use]
++    pub fn custom_payload_limit(&self, channel: &str) -> usize {
++        use pumpkin_protocol::java::server::play::MAX_PAYLOAD_SIZE;
++        self.custom_payload_limits
++            .load()
++            .get(channel)
++            .copied()
++            .unwrap_or(MAX_PAYLOAD_SIZE)
++    }
++
++    /// Sets that limit, between nothing and 1 MiB; `None` goes back to vanilla's.
++    pub fn set_custom_payload_limit(&self, channel: &str, bytes: Option<usize>) {
++        use pumpkin_protocol::java::server::play::MAX_RAISED_PAYLOAD_SIZE;
++        self.custom_payload_limits.rcu(|limits| {
++            let mut limits = (**limits).clone();
++            match bytes {
++                Some(bytes) => {
++                    limits.insert(channel.to_string(), bytes.min(MAX_RAISED_PAYLOAD_SIZE));
++                }
++                None => {
++                    limits.remove(channel);
++                }
++            }
++            limits
++        });
++    }
++
+     fn load_player_world(
+         &self,
+         id: &uuid::Uuid,
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index db3fd6be6..b78c1a601 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -17,6 +17,7 @@ use super::{Event, EventAccessError, EventKind, EventType};
+ 
+ event_kinds! {
+     by_value {
++        BlockPlaceEvent => BlockPlace, get_block_place, set_block_place;
+         PlayerJoinEvent => PlayerJoin, get_player_join, set_player_join;
+         PlayerLeaveEvent => PlayerLeave, get_player_leave, set_player_leave;
+         PlayerTransferEvent => PlayerTransfer, get_player_transfer, set_player_transfer;
+@@ -50,7 +51,6 @@ event_kinds! {
+         BlockBurnEvent => BlockBurn, get_block_burn, set_block_burn;
+         BlockCanBuildEvent => BlockCanBuild, get_block_can_build, set_block_can_build;
+         BlockGrowEvent => BlockGrow, get_block_grow, set_block_grow;
+-        BlockPlaceEvent => BlockPlace, get_block_place, set_block_place;
+         DialogClickActionEvent => DialogClickAction, get_dialog_click_action, set_dialog_click_action;
+         DialogShowEvent => DialogShow, get_dialog_show, set_dialog_show;
+         DialogClearEvent => DialogClear, get_dialog_clear, set_dialog_clear;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/block-entity.wit b/crates/pumpkin-plugin-wit/v0.2/block-entity.wit
+index 100b2b10d..24d93301b 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/block-entity.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/block-entity.wit
+@@ -29,6 +29,12 @@ interface block-entity {
+         is-empty: func() -> bool;
+         get-stack: func(slot: u32) -> option<item-stack>;
+         set-stack: async func(slot: u32, stack: option<item-stack>);
++        /// Puts `stack` in the slot only if it still holds `expected` (same item, components and
++        /// count; `none` is an empty slot), in one step: no hopper or player gets in between.
++        replace-stack: async func(slot: u32, expected: option<borrow<item-stack>>, stack: option<borrow<item-stack>>) -> bool;
++        /// Takes up to `count` items from the slot if it holds the item of `like` (same item and
++        /// components), in one step. Gives what was taken.
++        take-stack: async func(slot: u32, like: borrow<item-stack>, count: u8) -> option<item-stack>;
+         remove-stack: func(slot: u32) -> option<item-stack>;
+         clear: func();
+     }
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index 7e3616fa9..07c1125b0 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -1,6 +1,6 @@
+ @since(version = 0.1.0)
+ interface event {
+-    use common.{block-pos, game-mode, hand, position, click-type};
++    use common.{block-pos, game-mode, hand, position, click-type, nbt-entry, nbt-tree, nbt-tag};
+     use item-stack.{item-stack};
+     use enchantments.{enchantment};
+     use damage-types.{damage-type};
+@@ -343,7 +343,14 @@ interface event {
+         block-placed-against: string,
+         block-pos: block-pos,
+         can-build: bool,
+-        cancelled: bool
++        cancelled: bool,
++        /// The stack the block is placed from, before it is used up.
++        item: option<item-stack>,
++        /// The hand holding it.
++        hand: hand,
++        /// Block entity data for the new block: merged over what the block and the item give it,
++        /// as soon as the block is in the world.
++        block-entity-nbt: option<nbt-tree>,
+     }
+ 
+     record bedrock-form-response-event {
+diff --git a/crates/pumpkin-plugin-wit/v0.2/player.wit b/crates/pumpkin-plugin-wit/v0.2/player.wit
+index 1675824e2..9e056e8d7 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/player.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/player.wit
+@@ -1376,6 +1376,11 @@ interface player {
+         can-see: func(other: player) -> bool;
+         /// Checks if this player can see another specified player.
+         can-see-player: func(other: player) -> bool;
++        /// Whether the server shows `other` to this player: not hidden by `hide-player`, nor by
++        /// what hides entities out of sight.
++        can-see-entity: func(other: borrow<entity>) -> bool;
++        /// Writes this player's data file now, and returns once it is written.
++        save-data: async func() -> result<_, string>;
+ 
+         /// Sets the tab list ping / latency indicator in milliseconds.
+         set-tab-list-ping: func(latency-ms: s32);
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index 7bd04ed73..41b602509 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -240,6 +240,10 @@ interface server {
+         /// it fails and nothing is written, so an item is never in two places.
+         set-offline-inventory: async func(id: uuid, revision: u64, slots: list<tuple<u8, borrow<item-stack>>>, ender-chest: list<tuple<u8, borrow<item-stack>>>) -> result<_, string>;
+ 
++        /// Lets players send up to `bytes` in one plugin message on `channel` (at most 1 MiB),
++        /// instead of the 32767 the server takes by default. `none` goes back to it.
++        set-custom-payload-limit: func(channel: string, bytes: option<u32>);
++
+         may-build: async func(player: borrow<player>, target-world: borrow<%world>, position: block-pos) -> bool;
+ 
+         /// Like `may-build`, for using what is there (opening, clicking, interacting). Plugins
+diff --git a/crates/pumpkin-protocol/src/java/server/play/custom_payload.rs b/crates/pumpkin-protocol/src/java/server/play/custom_payload.rs
+index 02d7d0b2b..4144dfb5d 100644
+--- a/crates/pumpkin-protocol/src/java/server/play/custom_payload.rs
++++ b/crates/pumpkin-protocol/src/java/server/play/custom_payload.rs
+@@ -4,8 +4,11 @@ use pumpkin_util::version::JavaMinecraftVersion;
+ 
+ use crate::{ReadingError, ServerPacket, ser::NetworkReadSliceExt};
+ 
+-/// The maximum allowed size for a play custom payload (32 KiB).
+-const MAX_PAYLOAD_SIZE: usize = 32_767;
++/// The most a play custom payload may carry: vanilla's 32 KiB, unless the server was told to take
++/// more on its channel, up to [`MAX_RAISED_PAYLOAD_SIZE`].
++pub const MAX_PAYLOAD_SIZE: usize = 32_767;
++/// The highest a channel's limit can be raised to (1 MiB).
++pub const MAX_RAISED_PAYLOAD_SIZE: usize = 1_048_576;
+ 
+ /// A packet used for custom communication between the client and server.
+ ///
+@@ -24,7 +27,7 @@ impl<'a> ServerPacket<'a> for SCustomPayload<'a> {
+     fn read(read: &mut &'a [u8], _version: &JavaMinecraftVersion) -> Result<Self, ReadingError> {
+         Ok(Self {
+             channel: read.get_str_borrowed()?,
+-            data: read.read_remaining_slice_borrowed(MAX_PAYLOAD_SIZE)?,
++            data: read.read_remaining_slice_borrowed(MAX_RAISED_PAYLOAD_SIZE)?,
+         })
+     }
+ }
+diff --git a/crates/pumpkin-wasm-host/src/block_entity.rs b/crates/pumpkin-wasm-host/src/block_entity.rs
+index c6602c143..06710594f 100644
+--- a/crates/pumpkin-wasm-host/src/block_entity.rs
++++ b/crates/pumpkin-wasm-host/src/block_entity.rs
+@@ -345,6 +345,64 @@ impl HostContainerBlockEntityWithStore<PluginHostState> for HasSelf<PluginHostSt
+         inventory.set_stack(slot as usize, stack);
+         Ok(())
+     }
++
++    async fn replace_stack(
++        accessor: &Accessor<PluginHostState, Self>,
++        res: Resource<ContainerBlockEntity>,
++        slot: u32,
++        expected: Option<Resource<WitHostItemStack>>,
++        stack: Option<Resource<WitHostItemStack>>,
++    ) -> wasmtime::Result<bool> {
++        let inventory = accessor.get_res(&res)?.inventory.clone();
++        let mut read = [
++            pumpkin_data::item_stack::ItemStack::EMPTY.clone(),
++            pumpkin_data::item_stack::ItemStack::EMPTY.clone(),
++        ];
++        for (read, handle) in read.iter_mut().zip([expected, stack]) {
++            if let Some(handle) = handle {
++                *read = accessor.get_res(&handle)?.lock().await.clone();
++            }
++        }
++        let [expected, stack] = read;
++        let replaced = inventory.update_stack(slot as usize, &mut |current| {
++            let same = current.are_equal(&expected);
++            if same {
++                current.clone_from(&stack);
++            }
++            same
++        });
++        if replaced {
++            inventory.mark_dirty();
++        }
++        Ok(replaced)
++    }
++
++    async fn take_stack(
++        accessor: &Accessor<PluginHostState, Self>,
++        res: Resource<ContainerBlockEntity>,
++        slot: u32,
++        like: Resource<WitHostItemStack>,
++        count: u8,
++    ) -> wasmtime::Result<Option<Resource<WitHostItemStack>>> {
++        let inventory = accessor.get_res(&res)?.inventory.clone();
++        let like = accessor.get_res(&like)?.lock().await.clone();
++        let mut taken = None;
++        inventory.update_stack(slot as usize, &mut |current| {
++            if count == 0 || current.is_empty() || !current.are_items_and_components_equal(&like) {
++                return false;
++            }
++            let count = count.min(current.item_count);
++            taken = Some(current.split(count));
++            true
++        });
++        let Some(taken) = taken else {
++            return Ok(None);
++        };
++        inventory.mark_dirty();
++        accessor.with(|mut host| {
++            Ok(Some(host.get().add(Arc::new(tokio::sync::Mutex::new(taken)))?))
++        })
++    }
+ }
+ 
+ impl HostCommandBlockEntity for PluginHostState {
+diff --git a/crates/pumpkin-wasm-host/src/events/block.rs b/crates/pumpkin-wasm-host/src/events/block.rs
+index 69a494af7..1e296fb1f 100644
+--- a/crates/pumpkin-wasm-host/src/events/block.rs
++++ b/crates/pumpkin-wasm-host/src/events/block.rs
+@@ -1,3 +1,7 @@
++use crate::events::consume_item_stack;
++use crate::common::{from_wit_nbt_tree, to_wit_nbt_tree};
++use crate::pumpkin::plugin::common::Hand as WitHand;
++use pumpkin_nbt::tag::NbtTag;
+ use pumpkin_data::BlockStateId;
+ use pumpkin_data::item_stack::ItemStack;
+ use std::sync::Arc;
+@@ -316,6 +320,26 @@ impl ToFromWasmEvent for BlockPlaceEvent {
+             block_pos: to_wasm_block_position(self.block_position),
+             can_build: self.can_build,
+             cancelled: self.cancelled,
++            hand: {
++                // The main hand is tried first, so it is the off hand only if that alone holds it.
++                let inventory = &self.player.inventory;
++                if !inventory.held_item().are_equal(&self.item)
++                    && inventory.off_hand_item().are_equal(&self.item)
++                {
++                    WitHand::Left
++                } else {
++                    WitHand::Right
++                }
++            },
++            item: (!self.item.is_empty()).then(|| {
++                state
++                    .add(Arc::new(tokio::sync::Mutex::new(self.item.clone())))
++                    .expect("failed to add item stack resource")
++            }),
++            block_entity_nbt: self
++                .block_entity_nbt
++                .clone()
++                .map(|nbt| to_wit_nbt_tree(NbtTag::Compound(nbt))),
+         }
+     }
+ 
+@@ -326,17 +350,28 @@ impl ToFromWasmEvent for BlockPlaceEvent {
+             block_placed_against: from_wasm_block_name(&data.block_placed_against),
+             block_position: from_wasm_block_position(data.block_pos),
+             can_build: data.can_build,
+-            item: ItemStack::EMPTY.clone(),
+-            block_entity_nbt: None,
++            item: data
++                .item
++                .as_ref()
++                .map_or_else(|| ItemStack::EMPTY.clone(), |item| consume_item_stack(state, item)),
++            block_entity_nbt: data.block_entity_nbt.as_ref().and_then(|tree| {
++                match from_wit_nbt_tree(tree) {
++                    Ok(NbtTag::Compound(compound)) => Some(compound),
++                    _ => {
++                        tracing::warn!("A plugin set block entity data that is not a compound");
++                        None
++                    }
++                }
++            }),
+             cancelled: data.cancelled,
+         }
+     }
+ 
+     fn apply_wasm_event(&mut self, data: Self::Wit, state: &mut PluginHostState) {
+-        // The WIT record has no item or block entity data yet: keep what the server set.
++        // The item is the server's: a plugin reads it but does not change what is used up.
++        let item = self.item.clone();
+         *self = Self {
+-            item: self.item.clone(),
+-            block_entity_nbt: self.block_entity_nbt.take(),
++            item,
+             ..Self::from_wasm_event(data, state)
+         };
+     }
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index c4d0bde17..1a7926163 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -259,6 +259,9 @@ impl CleanupEvent for wit_event::BlockGrowEvent {
+ impl CleanupEvent for wit_event::BlockPlaceEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_player(state, &self.player);
++        if let Some(item) = &self.item {
++            cleanup_item_stack(state, item);
++        }
+     }
+ }
+ 
+diff --git a/crates/pumpkin-wasm-host/src/player.rs b/crates/pumpkin-wasm-host/src/player.rs
+index 6fd803204..7ba121225 100644
+--- a/crates/pumpkin-wasm-host/src/player.rs
++++ b/crates/pumpkin-wasm-host/src/player.rs
+@@ -2370,6 +2370,19 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+         Ok(player.can_see(&other.gameprofile.id))
+     }
+ 
++    fn can_see_entity(
++        &mut self,
++        player: Resource<Player>,
++        other: Resource<crate::pumpkin::plugin::world::Entity>,
++    ) -> wasmtime::Result<bool> {
++        let player = self.get(&player)?.clone();
++        let other = self.get(&other)?.clone();
++        Ok(
++            player.can_see(&other.get_entity().entity_uuid)
++                && pumpkin_core::hooks::entity_visible(&player, other.as_ref()),
++        )
++    }
++
+     fn can_see_player(
+         &mut self,
+         player: Resource<Player>,
+@@ -3313,6 +3326,21 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+ }
+ 
+ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<PluginHostState> {
++    async fn save_data(
++        accessor: &Accessor<PluginHostState, Self>,
++        player: Resource<Player>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let player = accessor.get_res(&player)?;
++        let server = accessor.server()?;
++        run_blocking(accessor, move || {
++            server
++                .player_data_storage
++                .extract_data_and_save_player(&player)
++                .map_err(|error| error.to_string())
++        })
++        .await
++    }
++
+     async fn wake_up(
+         accessor: &Accessor<PluginHostState, Self>,
+         player: Resource<Player>,
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index e14e5b124..7d22fbcec 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -336,6 +336,17 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
+         Ok(())
+     }
+ 
++    fn set_custom_payload_limit(
++        &mut self,
++        _rep: Resource<Server>,
++        channel: String,
++        bytes: Option<u32>,
++    ) -> wasmtime::Result<()> {
++        self.require_server()?
++            .set_custom_payload_limit(&channel, bytes.map(|bytes| bytes as usize));
++        Ok(())
++    }
++
+     fn get_mob_limits(&mut self, _rep: Resource<Server>) -> wasmtime::Result<WitMobLimits> {
+         let limits = self.require_server()?.mob_limits.load();
+         Ok(WitMobLimits {
