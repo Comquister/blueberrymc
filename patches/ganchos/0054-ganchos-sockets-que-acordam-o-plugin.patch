@@ -1,0 +1,807 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 20:21:55 +0000
+Subject: [PATCH 54/56] ganchos: sockets que acordam o plugin
+
+- feat(wasm): server.listen-udp/listen-tcp com socket-events, socket-send e socket-close; o handler do plugin roda fora do tick quando chega algo.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |   8 +
+ crates/pumpkin-plugin-api/src/lib.rs          |   1 +
+ crates/pumpkin-plugin-api/src/scheduler.rs    |  10 +
+ crates/pumpkin-plugin-api/src/sockets.rs      |  27 ++
+ crates/pumpkin-plugin-wit/v0.2/server.wit     |  27 ++
+ crates/pumpkin-wasm-host/Cargo.toml           |   2 +
+ crates/pumpkin-wasm-host/src/lib.rs           |   1 +
+ crates/pumpkin-wasm-host/src/runtime.rs       |   1 +
+ crates/pumpkin-wasm-host/src/scheduler.rs     |  23 +-
+ crates/pumpkin-wasm-host/src/server.rs        | 121 ++++++
+ crates/pumpkin-wasm-host/src/sockets.rs       | 388 ++++++++++++++++++
+ crates/pumpkin-wasm-host/src/state.rs         |   6 +
+ 12 files changed, 610 insertions(+), 5 deletions(-)
+ create mode 100644 crates/pumpkin-plugin-api/src/sockets.rs
+ create mode 100644 crates/pumpkin-wasm-host/src/sockets.rs
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 3837fe45f..c00fa3aa5 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -74,6 +74,14 @@ async fn offline_inventory(server: &Server) {
+ }
+ 
+ fn use_extensions(server: &Server) {
++    if let Ok(socket) = pumpkin_plugin_api::sockets::listen_udp(server, 0, |server| async move {
++        let _ = server.socket_events(0);
++    }) {
++        let _ = server.socket_port(socket);
++        let _ = server.socket_send(socket, None, &[]);
++        server.socket_close(socket);
++    }
++    let _ = pumpkin_plugin_api::sockets::listen_tcp(server, 0, |_| async {});
+     let _ = server.get_biome_names();
+     for world in server.get_all_worlds() {
+         let _ = world.get_chunk_section(0, 0, 0);
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index d246f97a7..ef14ea8f0 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -43,6 +43,7 @@ pub mod events;
+ pub mod gametest;
+ mod registry;
+ pub mod scheduler;
++pub mod sockets;
+ pub mod worldgen;
+ 
+ /// The generated `pumpkin:plugin@0.2.1` guest bindings
+diff --git a/crates/pumpkin-plugin-api/src/scheduler.rs b/crates/pumpkin-plugin-api/src/scheduler.rs
+index 947f003eb..cac08a0ef 100644
+--- a/crates/pumpkin-plugin-api/src/scheduler.rs
++++ b/crates/pumpkin-plugin-api/src/scheduler.rs
+@@ -64,6 +64,16 @@ impl TaskIds {
+ 
+ static TASK_IDS: Mutex<TaskIds> = Mutex::new(TaskIds::new());
+ 
++/// A handler the host runs by id, as often as it likes.
++pub(crate) fn register_handler<F, Fut>(handler: F) -> u32
++where
++    F: Fn(Server) -> Fut + Send + Sync + 'static,
++    Fut: Future<Output = ()> + 'static,
++{
++    let handler: RepeatingHandler = Box::new(move |server| Box::pin(handler(server)));
++    TASK_HANDLERS.register(Arc::new(TaskHandler::Repeating(handler)))
++}
++
+ pub(crate) async fn dispatch(handler_id: u32, server: Server) {
+     let Some(handler) = TASK_HANDLERS.get(handler_id) else {
+         return;
+diff --git a/crates/pumpkin-plugin-api/src/sockets.rs b/crates/pumpkin-plugin-api/src/sockets.rs
+new file mode 100644
+index 000000000..d323f548d
+--- /dev/null
++++ b/crates/pumpkin-plugin-api/src/sockets.rs
+@@ -0,0 +1,27 @@
++//! Server sockets that wake the plugin when something arrives, off the tick.
++//!
++//! The handler takes what came with [`Server::socket_events`] and answers with
++//! [`Server::socket_send`]; [`Server::socket_close`] closes the socket.
++
++use std::future::Future;
++
++use crate::{Server, scheduler};
++
++/// Opens a UDP port and runs `handler` whenever datagrams arrive. Needs `network.udp`.
++pub fn listen_udp<F, Fut>(server: &Server, port: u16, handler: F) -> Result<u32, String>
++where
++    F: Fn(Server) -> Fut + Send + Sync + 'static,
++    Fut: Future<Output = ()> + 'static,
++{
++    server.listen_udp(port, scheduler::register_handler(handler))
++}
++
++/// Accepts TCP connections on a port and runs `handler` whenever something happens on them.
++/// Needs `network.tcp`.
++pub fn listen_tcp<F, Fut>(server: &Server, port: u16, handler: F) -> Result<u32, String>
++where
++    F: Fn(Server) -> Fut + Send + Sync + 'static,
++    Fut: Future<Output = ()> + 'static,
++{
++    server.listen_tcp(port, scheduler::register_handler(handler))
++}
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index c173438b2..f196c3195 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -212,6 +212,17 @@ interface server {
+         ender-chest: list<tuple<u8, item-stack>>,
+     }
+ 
++    /// Something that happened on a socket of `listen-udp` or `listen-tcp`.
++    variant socket-event {
++        /// A datagram and the `ip:port` it came from.
++        datagram(tuple<string, list<u8>>),
++        /// A TCP connection, by id, and the `ip:port` of the other side.
++        connected(tuple<u32, string>),
++        /// Bytes read from a connection.
++        data(tuple<u32, list<u8>>),
++        disconnected(u32),
++    }
++
+     resource server {
+         /// Returns system information (CPU, Memory, OS).
+         /// Fields are returned only if the plugin has the corresponding permissions.
+@@ -265,6 +276,22 @@ interface server {
+         /// Every biome's name, custom ones included.
+         get-biome-names: func() -> list<string>;
+ 
++        /// Opens a UDP port (0 for any) that the server reads for the plugin. Whenever something
++        /// arrived, the task handler `handler-id` runs at once, off the tick, and takes it with
++        /// `socket-events`. Needs `network.udp`; with loopback only, the port is 127.0.0.1's.
++        listen-udp: func(port: u16, handler-id: u32) -> result<u32, string>;
++        /// As `listen-udp`, accepting TCP connections. Needs `network.tcp`.
++        listen-tcp: func(port: u16, handler-id: u32) -> result<u32, string>;
++        /// The port a socket got.
++        socket-port: func(socket: u32) -> option<u16>;
++        /// What arrived since the last call. At most 1024 events wait: further datagrams are
++        /// dropped, and TCP connections stop being read.
++        socket-events: func(socket: u32) -> list<socket-event>;
++        /// Sends a datagram `to` an `ip:port` from a UDP socket, or bytes on a connection.
++        socket-send: func(socket: u32, to: option<string>, data: list<u8>) -> result<_, string>;
++        /// Closes a socket with its connections, or one connection.
++        socket-close: func(socket: u32);
++
+         may-build: async func(player: borrow<player>, target-world: borrow<%world>, position: block-pos) -> bool;
+ 
+         /// Like `may-build`, for using what is there (opening, clicking, interacting). Plugins
+diff --git a/crates/pumpkin-wasm-host/Cargo.toml b/crates/pumpkin-wasm-host/Cargo.toml
+index ee0210fd5..34f9aa787 100644
+--- a/crates/pumpkin-wasm-host/Cargo.toml
++++ b/crates/pumpkin-wasm-host/Cargo.toml
+@@ -15,6 +15,8 @@ pumpkin-native-wit.workspace = true
+ pumpkin-plugin-runtime.workspace = true
+ tokio = { workspace = true, features = [
+     "fs",
++    "io-util",
++    "net",
+     "macros",
+     "rt-multi-thread",
+     "sync",
+diff --git a/crates/pumpkin-wasm-host/src/lib.rs b/crates/pumpkin-wasm-host/src/lib.rs
+index bd4f4979e..5287e816b 100644
+--- a/crates/pumpkin-wasm-host/src/lib.rs
++++ b/crates/pumpkin-wasm-host/src/lib.rs
+@@ -65,6 +65,7 @@ pub mod player;
+ pub mod plugin;
+ pub mod recipe;
+ mod runtime;
++mod sockets;
+ pub mod scheduler;
+ pub mod scoreboard;
+ pub mod server;
+diff --git a/crates/pumpkin-wasm-host/src/runtime.rs b/crates/pumpkin-wasm-host/src/runtime.rs
+index f8410c511..ab974e396 100644
+--- a/crates/pumpkin-wasm-host/src/runtime.rs
++++ b/crates/pumpkin-wasm-host/src/runtime.rs
+@@ -568,6 +568,7 @@ pub async fn on_load(
+                     }
+ 
+                     store.data_mut().permissions = filtered_permissions;
++                    store.data_mut().loopback_only = loopback_only;
+                     store.data_mut().wasi_ctx = wasi_ctx;
+                     store.data_mut().wasi_http_hooks.allow_outbound = allow_http_outbound;
+                     store.data_mut().server = Some(server);
+diff --git a/crates/pumpkin-wasm-host/src/scheduler.rs b/crates/pumpkin-wasm-host/src/scheduler.rs
+index e20393010..aa57e5f9f 100644
+--- a/crates/pumpkin-wasm-host/src/scheduler.rs
++++ b/crates/pumpkin-wasm-host/src/scheduler.rs
+@@ -1,4 +1,5 @@
+ use std::cmp::Ordering;
++use std::future::Future;
+ use std::sync::{Arc, Mutex, Weak, atomic::Ordering as AtomicOrdering};
+ 
+ use crate::plugin::WasmPlugin;
+@@ -268,13 +269,23 @@ pub fn tick(scheduler: &TaskScheduler, server: &Arc<Server>) {
+ }
+ 
+ fn run_task(server: &Arc<Server>, task: &ScheduledTask) {
+-    let plugin = task.plugin.clone();
+-    let handler_id = task.handler_id;
+-    let server_clone = server.clone();
++    server.spawn_task(call_handler(
++        server.clone(),
++        task.plugin.clone(),
++        task.handler_id,
++    ));
++}
+ 
+-    server.spawn_task(async move {
++/// Runs the plugin's handler `handler_id` and reports it if slow. `false` if it could not run.
++pub(crate) fn call_handler(
++    server_clone: Arc<Server>,
++    plugin: Arc<WasmPlugin>,
++    handler_id: u32,
++) -> impl Future<Output = bool> + Send + 'static {
++    async move {
+         let started = std::time::Instant::now();
+         let plugin_instance = plugin.plugin_instance.clone();
++        let mut ran = true;
+         if let Err(error) = plugin
+             .store
+             .call_guest(move |mut guest| {
+@@ -299,6 +310,7 @@ fn run_task(server: &Arc<Server>, task: &ScheduledTask) {
+             .await
+         {
+             tracing::error!(handler_id, %error, "Wasm scheduled task failed");
++            ran = false;
+         }
+         let elapsed = started.elapsed();
+         if elapsed >= plugin.task_scheduler.slow_task_threshold() {
+@@ -319,7 +331,8 @@ fn run_task(server: &Arc<Server>, task: &ScheduledTask) {
+                 "Slow plugin task"
+             );
+         }
+-    });
++        ran
++    }
+ }
+ 
+ impl scheduler::Host for PluginHostState {
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index 1363cd118..97c099d9f 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -1,3 +1,5 @@
++use crate::pumpkin::plugin::server::SocketEvent;
++use crate::sockets::{Event, Sockets};
+ use crate::pumpkin::plugin::{item_stack::ItemStack as WitItemStack, server::OfflineInventory};
+ use pumpkin_data::item_stack::ItemStack;
+ use std::sync::Arc;
+@@ -418,6 +420,71 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
+             .collect())
+     }
+ 
++    fn listen_udp(
++        &mut self,
++        _rep: Resource<Server>,
++        port: u16,
++        handler_id: u32,
++    ) -> wasmtime::Result<Result<u32, String>> {
++        use pumpkin_core::plugin::permissions::{NETWORK_UDP, NETWORK_UDP_BIND};
++        self.listen([NETWORK_UDP, NETWORK_UDP_BIND], handler_id, |sockets, runtime, loopback, wake| {
++            sockets.listen_udp(runtime, port, loopback, wake)
++        })
++    }
++
++    fn listen_tcp(
++        &mut self,
++        _rep: Resource<Server>,
++        port: u16,
++        handler_id: u32,
++    ) -> wasmtime::Result<Result<u32, String>> {
++        use pumpkin_core::plugin::permissions::{NETWORK_TCP, NETWORK_TCP_BIND};
++        self.listen([NETWORK_TCP, NETWORK_TCP_BIND], handler_id, |sockets, runtime, loopback, wake| {
++            sockets.listen_tcp(runtime, port, loopback, wake)
++        })
++    }
++
++    fn socket_port(
++        &mut self,
++        _rep: Resource<Server>,
++        socket: u32,
++    ) -> wasmtime::Result<Option<u16>> {
++        Ok(self.sockets.port(socket))
++    }
++
++    fn socket_events(
++        &mut self,
++        _rep: Resource<Server>,
++        socket: u32,
++    ) -> wasmtime::Result<Vec<SocketEvent>> {
++        Ok(self
++            .sockets
++            .events(socket)
++            .into_iter()
++            .map(|event| match event {
++                Event::Datagram(from, data) => SocketEvent::Datagram((from.to_string(), data)),
++                Event::Connected(id, from) => SocketEvent::Connected((id, from.to_string())),
++                Event::Data(id, data) => SocketEvent::Data((id, data)),
++                Event::Disconnected(id) => SocketEvent::Disconnected(id),
++            })
++            .collect())
++    }
++
++    fn socket_send(
++        &mut self,
++        _rep: Resource<Server>,
++        socket: u32,
++        to: Option<String>,
++        data: Vec<u8>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        Ok(self.sockets.send(socket, to.as_deref(), data))
++    }
++
++    fn socket_close(&mut self, _rep: Resource<Server>, socket: u32) -> wasmtime::Result<()> {
++        self.sockets.close(socket);
++        Ok(())
++    }
++
+     fn get_mob_limits(&mut self, _rep: Resource<Server>) -> wasmtime::Result<WitMobLimits> {
+         let limits = self.require_server()?.mob_limits.load();
+         Ok(WitMobLimits {
+@@ -1791,3 +1858,57 @@ const fn to_internal_dimension(dimension: Dimension) -> pumpkin_data::dimension:
+         Dimension::End => pumpkin_data::dimension::Dimension::THE_END,
+     }
+ }
++
++impl PluginHostState {
++    /// Opens a socket if the plugin has one of `permissions`, and starts the task that runs its
++    /// handler whenever the socket has something.
++    fn listen(
++        &mut self,
++        permissions: [&str; 2],
++        handler_id: u32,
++        open: impl FnOnce(
++            &mut Sockets,
++            &tokio::runtime::Handle,
++            bool,
++            std::sync::Arc<tokio::sync::Notify>,
++        ) -> Result<u32, String>,
++    ) -> wasmtime::Result<Result<u32, String>> {
++        if !self
++            .permissions
++            .iter()
++            .any(|granted| permissions.contains(&granted.as_str()))
++        {
++            return Ok(Err(format!(
++                "Plugin lacks required `{}` permission",
++                permissions[0]
++            )));
++        }
++        let server = self.require_server()?.clone();
++        let plugin = self
++            .plugin
++            .clone()
++            .ok_or_else(|| wasmtime::Error::msg("Plugin not found"))?;
++        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
++        let runtime = server.runtime.clone();
++        let _inside = runtime.enter();
++        let loopback = self.loopback_only;
++        let id = match open(&mut self.sockets, &runtime, loopback, wake.clone()) {
++            Ok(id) => id,
++            Err(error) => return Ok(Err(error)),
++        };
++        let runner = runtime.spawn(async move {
++            loop {
++                wake.notified().await;
++                let Some(plugin) = plugin.upgrade() else {
++                    break;
++                };
++                if !crate::scheduler::call_handler(server.clone(), plugin, handler_id).await {
++                    // Not to spin on a handler that keeps failing.
++                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
++                }
++            }
++        });
++        self.sockets.attach(id, runner.abort_handle());
++        Ok(Ok(id))
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/sockets.rs b/crates/pumpkin-wasm-host/src/sockets.rs
+new file mode 100644
+index 000000000..191747671
+--- /dev/null
++++ b/crates/pumpkin-wasm-host/src/sockets.rs
+@@ -0,0 +1,388 @@
++//! Server sockets the host reads for a plugin, waking it when something arrives.
++//!
++//! A plugin cannot wait on a socket between its calls, so the host does: what comes in is queued,
++//! and the plugin's handler runs at once, away from the tick, to take it.
++
++use std::collections::HashMap;
++use std::net::{IpAddr, Ipv4Addr, SocketAddr};
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::{Arc, Mutex, PoisonError};
++
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::sync::{Notify, mpsc};
++use tokio::task::{AbortHandle, JoinSet};
++
++/// Sockets one plugin may have open.
++const MAX_SOCKETS: usize = 16;
++/// TCP connections one listener holds.
++const MAX_CONNECTIONS: usize = 256;
++/// Events a socket queues for the plugin. Past it UDP datagrams are dropped and TCP waits.
++const QUEUED_EVENTS: usize = 1024;
++/// Writes a TCP connection queues.
++const QUEUED_WRITES: usize = 256;
++
++pub enum Event {
++    Datagram(SocketAddr, Vec<u8>),
++    Connected(u32, SocketAddr),
++    Data(u32, Vec<u8>),
++    Disconnected(u32),
++}
++
++type Writers = Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>;
++
++enum Kind {
++    Udp(std::net::UdpSocket),
++    Tcp(Writers),
++}
++
++struct Socket {
++    kind: Kind,
++    port: u16,
++    loopback: bool,
++    events: mpsc::Receiver<Event>,
++    tasks: Vec<AbortHandle>,
++}
++
++impl Drop for Socket {
++    fn drop(&mut self) {
++        for task in &self.tasks {
++            task.abort();
++        }
++    }
++}
++
++#[derive(Default)]
++pub struct Sockets {
++    open: HashMap<u32, Socket>,
++    /// Sockets and connections share the ids.
++    next_id: Arc<AtomicU32>,
++}
++
++const fn bind_address(port: u16, loopback: bool) -> SocketAddr {
++    let ip = if loopback {
++        Ipv4Addr::LOCALHOST
++    } else {
++        Ipv4Addr::UNSPECIFIED
++    };
++    SocketAddr::new(IpAddr::V4(ip), port)
++}
++
++impl Sockets {
++    fn room(&self) -> Result<(), String> {
++        if self.open.len() < MAX_SOCKETS {
++            Ok(())
++        } else {
++            Err(format!("a plugin has at most {MAX_SOCKETS} sockets"))
++        }
++    }
++
++    fn id(&self) -> u32 {
++        self.next_id.fetch_add(1, Ordering::Relaxed) + 1
++    }
++
++    /// `wake` is notified whenever events are waiting.
++    pub fn listen_udp(
++        &mut self,
++        runtime: &tokio::runtime::Handle,
++        port: u16,
++        loopback: bool,
++        wake: Arc<Notify>,
++    ) -> Result<u32, String> {
++        self.room()?;
++        let socket = std::net::UdpSocket::bind(bind_address(port, loopback))
++            .map_err(|error| error.to_string())?;
++        socket
++            .set_nonblocking(true)
++            .map_err(|error| error.to_string())?;
++        let port = socket.local_addr().map_err(|error| error.to_string())?.port();
++        let reader = socket.try_clone().map_err(|error| error.to_string())?;
++        let (send, events) = mpsc::channel(QUEUED_EVENTS);
++        let task = runtime.spawn(async move {
++            let Ok(reader) = tokio::net::UdpSocket::from_std(reader) else {
++                return;
++            };
++            let mut buffer = vec![0; 65_536];
++            loop {
++                match reader.recv_from(&mut buffer).await {
++                    Ok((length, from)) => {
++                        // A full queue drops it, as a full socket buffer would.
++                        let _ = send.try_send(Event::Datagram(from, buffer[..length].to_vec()));
++                        wake.notify_one();
++                    }
++                    // An earlier send to a closed port is reported here on some systems.
++                    Err(_) => tokio::task::yield_now().await,
++                }
++            }
++        });
++        let id = self.id();
++        self.open.insert(
++            id,
++            Socket {
++                kind: Kind::Udp(socket),
++                port,
++                loopback,
++                events,
++                tasks: vec![task.abort_handle()],
++            },
++        );
++        Ok(id)
++    }
++
++    pub fn listen_tcp(
++        &mut self,
++        runtime: &tokio::runtime::Handle,
++        port: u16,
++        loopback: bool,
++        wake: Arc<Notify>,
++    ) -> Result<u32, String> {
++        self.room()?;
++        let listener = std::net::TcpListener::bind(bind_address(port, loopback))
++            .map_err(|error| error.to_string())?;
++        listener
++            .set_nonblocking(true)
++            .map_err(|error| error.to_string())?;
++        let port = listener
++            .local_addr()
++            .map_err(|error| error.to_string())?
++            .port();
++        let (send, events) = mpsc::channel(QUEUED_EVENTS);
++        let writers = Writers::default();
++        let held = writers.clone();
++        let ids = self.next_id.clone();
++        let task = runtime.spawn(async move {
++            let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
++                return;
++            };
++            // Aborting this task drops the set, which ends every connection.
++            let mut connections = JoinSet::new();
++            loop {
++                let accepted = tokio::select! {
++                    accepted = listener.accept() => accepted,
++                    Some(_) = connections.join_next() => continue,
++                };
++                let Ok((stream, from)) = accepted else {
++                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
++                    continue;
++                };
++                if connections.len() >= MAX_CONNECTIONS {
++                    continue;
++                }
++                let id = ids.fetch_add(1, Ordering::Relaxed) + 1;
++                let (write, writes) = mpsc::channel(QUEUED_WRITES);
++                held.lock()
++                    .unwrap_or_else(PoisonError::into_inner)
++                    .insert(id, write);
++                let (send, wake, held) = (send.clone(), wake.clone(), held.clone());
++                connections.spawn(async move {
++                    if send.send(Event::Connected(id, from)).await.is_ok() {
++                        wake.notify_one();
++                        serve(stream, id, writes, &send, &wake).await;
++                    }
++                    held.lock()
++                        .unwrap_or_else(PoisonError::into_inner)
++                        .remove(&id);
++                    let _ = send.send(Event::Disconnected(id)).await;
++                    wake.notify_one();
++                });
++            }
++        });
++        let id = self.id();
++        self.open.insert(
++            id,
++            Socket {
++                kind: Kind::Tcp(writers),
++                port,
++                loopback,
++                events,
++                tasks: vec![task.abort_handle()],
++            },
++        );
++        Ok(id)
++    }
++
++    /// Ties a task to the socket, ending it when the socket closes.
++    pub fn attach(&mut self, id: u32, task: AbortHandle) {
++        if let Some(socket) = self.open.get_mut(&id) {
++            socket.tasks.push(task);
++        } else {
++            task.abort();
++        }
++    }
++
++    pub fn port(&self, id: u32) -> Option<u16> {
++        self.open.get(&id).map(|socket| socket.port)
++    }
++
++    pub fn events(&mut self, id: u32) -> Vec<Event> {
++        let Some(socket) = self.open.get_mut(&id) else {
++            return Vec::new();
++        };
++        std::iter::from_fn(|| socket.events.try_recv().ok())
++            .take(QUEUED_EVENTS)
++            .collect()
++    }
++
++    /// Sends a datagram to `to` from a UDP socket, or bytes to the TCP connection `id`.
++    pub fn send(&self, id: u32, to: Option<&str>, data: Vec<u8>) -> Result<(), String> {
++        if let Some(socket) = self.open.get(&id) {
++            let Kind::Udp(udp) = &socket.kind else {
++                return Err("send to a connection, not to the listener".into());
++            };
++            let to: SocketAddr = to
++                .ok_or("a datagram needs an address")?
++                .parse()
++                .map_err(|_| "the address is not `ip:port`")?;
++            if socket.loopback && !to.ip().is_loopback() {
++                return Err("this plugin only reaches this machine".into());
++            }
++            return udp
++                .send_to(&data, to)
++                .map(|_| ())
++                .map_err(|error| error.to_string());
++        }
++        for socket in self.open.values() {
++            if let Kind::Tcp(writers) = &socket.kind
++                && let Some(writer) = writers
++                    .lock()
++                    .unwrap_or_else(PoisonError::into_inner)
++                    .get(&id)
++            {
++                return writer.try_send(data).map_err(|error| match error {
++                    mpsc::error::TrySendError::Full(_) => "the connection is not keeping up".into(),
++                    mpsc::error::TrySendError::Closed(_) => "the connection closed".into(),
++                });
++            }
++        }
++        Err("no such socket or connection".into())
++    }
++
++    /// Closes a socket, with its connections, or one connection.
++    pub fn close(&mut self, id: u32) {
++        if self.open.remove(&id).is_some() {
++            return;
++        }
++        for socket in self.open.values() {
++            if let Kind::Tcp(writers) = &socket.kind {
++                // The connection ends when its writer is gone.
++                writers
++                    .lock()
++                    .unwrap_or_else(PoisonError::into_inner)
++                    .remove(&id);
++            }
++        }
++    }
++}
++
++/// Moves bytes until either side closes the connection.
++async fn serve(
++    stream: tokio::net::TcpStream,
++    id: u32,
++    mut writes: mpsc::Receiver<Vec<u8>>,
++    send: &mpsc::Sender<Event>,
++    wake: &Notify,
++) {
++    let (mut read, mut write) = stream.into_split();
++    let reading = async {
++        let mut buffer = vec![0; 16_384];
++        while let Ok(length @ 1..) = read.read(&mut buffer).await {
++            if send
++                .send(Event::Data(id, buffer[..length].to_vec()))
++                .await
++                .is_err()
++            {
++                break;
++            }
++            wake.notify_one();
++        }
++    };
++    let writing = async {
++        while let Some(data) = writes.recv().await {
++            if write.write_all(&data).await.is_err() {
++                break;
++            }
++        }
++    };
++    tokio::select! {
++        () = reading => {}
++        () = writing => {}
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::time::Duration;
++
++    use super::*;
++
++    async fn woken(wake: &Notify) {
++        tokio::time::timeout(Duration::from_secs(5), wake.notified())
++            .await
++            .expect("the socket wakes the plugin");
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_datagram_wakes_and_is_answered() {
++        let runtime = tokio::runtime::Handle::current();
++        let wake = Arc::new(Notify::new());
++        let mut sockets = Sockets::default();
++        let id = sockets
++            .listen_udp(&runtime, 0, true, wake.clone())
++            .unwrap();
++        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        client
++            .send_to(b"ping", ("127.0.0.1", sockets.port(id).unwrap()))
++            .await
++            .unwrap();
++        woken(&wake).await;
++        let Some(Event::Datagram(from, data)) = sockets.events(id).pop() else {
++            panic!("no datagram");
++        };
++        assert_eq!(data, b"ping");
++        assert!(sockets.send(id, Some("192.0.2.1:9"), Vec::new()).is_err());
++        sockets
++            .send(id, Some(&from.to_string()), b"pong".to_vec())
++            .unwrap();
++        let mut answer = [0; 8];
++        let (length, _) = client.recv_from(&mut answer).await.unwrap();
++        assert_eq!(&answer[..length], b"pong");
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_connection_is_served_and_ends_with_the_listener() {
++        let runtime = tokio::runtime::Handle::current();
++        let wake = Arc::new(Notify::new());
++        let mut sockets = Sockets::default();
++        let listener = sockets
++            .listen_tcp(&runtime, 0, true, wake.clone())
++            .unwrap();
++        let mut client =
++            tokio::net::TcpStream::connect(("127.0.0.1", sockets.port(listener).unwrap()))
++                .await
++                .unwrap();
++        client.write_all(b"hi").await.unwrap();
++        let mut connection = None;
++        let mut received = Vec::new();
++        while received.len() < 2 {
++            woken(&wake).await;
++            for event in sockets.events(listener) {
++                match event {
++                    Event::Connected(id, _) => connection = Some(id),
++                    Event::Data(_, data) => received.extend(data),
++                    _ => panic!("unexpected event"),
++                }
++            }
++        }
++        assert_eq!(received, b"hi");
++        sockets
++            .send(connection.unwrap(), None, b"yo".to_vec())
++            .unwrap();
++        let mut answer = [0; 2];
++        client.read_exact(&mut answer).await.unwrap();
++        assert_eq!(&answer, b"yo");
++        sockets.close(listener);
++        let end = tokio::time::timeout(Duration::from_secs(5), client.read(&mut answer))
++            .await
++            .expect("the connection ends");
++        assert!(matches!(end, Ok(0) | Err(_)));
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/state.rs b/crates/pumpkin-wasm-host/src/state.rs
+index f7f3468ba..f5447c96c 100644
+--- a/crates/pumpkin-wasm-host/src/state.rs
++++ b/crates/pumpkin-wasm-host/src/state.rs
+@@ -141,6 +141,10 @@ pub struct PluginHostState {
+     pub plugin: Option<Weak<WasmPlugin>>,
+     pub server: Option<Arc<Server>>,
+     pub permissions: Vec<String>,
++    /// Sockets the host reads for the plugin; closed when the state goes.
++    pub(crate) sockets: crate::sockets::Sockets,
++    /// Whether the plugin only reaches this machine.
++    pub loopback_only: bool,
+     pub name: Option<String>,
+     pub marketplace_metadata: Option<crate::signature::PumpkinMetadata>,
+     /// Host filesystem data folder path for native WIT plugins (which do not run inside a WASI preopen).
+@@ -172,6 +176,8 @@ impl PluginHostState {
+             plugin: None,
+             server: None,
+             permissions: Vec::new(),
++            sockets: crate::sockets::Sockets::default(),
++            loopback_only: true,
+             name: None,
+             marketplace_metadata: None,
+             native_data_folder: None,

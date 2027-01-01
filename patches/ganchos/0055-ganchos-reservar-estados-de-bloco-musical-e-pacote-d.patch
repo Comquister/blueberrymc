@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 20:26:35 +0000
+Subject: [PATCH 55/56] ganchos: reservar estados de bloco musical e pacote de
+ recursos em tempo real
+
+- feat(wasm): server.reserve-note-block-states e server.set-join-resource-pack.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  2 +
+ crates/pumpkin-plugin-wit/v0.2/server.wit     | 17 +++++++
+ crates/pumpkin-wasm-host/src/server.rs        | 49 +++++++++++++++++++
+ 3 files changed, 68 insertions(+)
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index c00fa3aa5..461be2879 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -74,6 +74,8 @@ async fn offline_inventory(server: &Server) {
+ }
+ 
+ fn use_extensions(server: &Server) {
++    let _ = server.reserve_note_block_states(&[], &[]);
++    server.set_join_resource_pack(None);
+     if let Ok(socket) = pumpkin_plugin_api::sockets::listen_udp(server, 0, |server| async move {
+         let _ = server.socket_events(0);
+     }) {
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index f196c3195..4c0c38928 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -223,6 +223,14 @@ interface server {
+         disconnected(u32),
+     }
+ 
++    record join-resource-pack {
++        url: string,
++        hash: string,
++        forced: bool,
++        /// Shown when the client asks about the pack.
++        prompt: option<string>,
++    }
++
+     resource server {
+         /// Returns system information (CPU, Memory, OS).
+         /// Fields are returned only if the plugin has the corresponding permissions.
+@@ -292,6 +300,15 @@ interface server {
+         /// Closes a socket with its connections, or one connection.
+         socket-close: func(socket: u32);
+ 
++        /// Hands these note block states to custom blocks: they no longer tune, play, change
++        /// instrument or power. The `sacrificed` instruments (`bass`, `flute`...) are never
++        /// produced by placing or updating a note block, which leaves their states free. The
++        /// call replaces the whole reservation; make it in `on-load`.
++        reserve-note-block-states: func(states: list<u16>, sacrificed: list<string>) -> result<_, string>;
++        /// The Java resource pack offered to players who join from now on; `none` offers none.
++        /// `hash` is its SHA-1 in hex.
++        set-join-resource-pack: func(pack: option<join-resource-pack>);
++
+         may-build: async func(player: borrow<player>, target-world: borrow<%world>, position: block-pos) -> bool;
+ 
+         /// Like `may-build`, for using what is there (opening, clicking, interacting). Plugins
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index 97c099d9f..aaf93d2b9 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -1,3 +1,4 @@
++use crate::pumpkin::plugin::server::JoinResourcePack;
+ use crate::pumpkin::plugin::server::SocketEvent;
+ use crate::sockets::{Event, Sockets};
+ use crate::pumpkin::plugin::{item_stack::ItemStack as WitItemStack, server::OfflineInventory};
+@@ -485,6 +486,54 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
+         Ok(())
+     }
+ 
++    fn reserve_note_block_states(
++        &mut self,
++        _rep: Resource<Server>,
++        states: Vec<u16>,
++        sacrificed: Vec<String>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        use pumpkin_data::block_properties::{EnumVariants, NoteblockInstrument};
++        let mut instruments = Vec::new();
++        for name in &sacrificed {
++            let Some(instrument) = (0..NoteblockInstrument::variant_count())
++                .map(NoteblockInstrument::from_index)
++                .find(|instrument| instrument.to_value() == name)
++            else {
++                return Ok(Err(format!("`{name}` is not a note block instrument")));
++            };
++            instruments.push(instrument);
++        }
++        let note_block = pumpkin_data::Block::NOTE_BLOCK.id;
++        for state in &states {
++            let is_note_block = pumpkin_data::BlockStateId::new(*state)
++                .is_some_and(|state| pumpkin_data::Block::from_state_id(state).id == note_block);
++            if !is_note_block {
++                return Ok(Err(format!("state {state} is not a note block state")));
++            }
++        }
++        pumpkin_core::block::reserved_states::set(&states, &instruments);
++        Ok(Ok(()))
++    }
++
++    fn set_join_resource_pack(
++        &mut self,
++        _rep: Resource<Server>,
++        pack: Option<JoinResourcePack>,
++    ) -> wasmtime::Result<()> {
++        let server = self.require_server()?;
++        let mut config = (*server.resource_pack_config()).clone();
++        let java = &mut config.java;
++        java.enabled = pack.is_some();
++        if let Some(pack) = pack {
++            java.url = pack.url;
++            java.sha1 = pack.hash;
++            java.force = pack.forced;
++            java.prompt_message = pack.prompt.unwrap_or_default();
++        }
++        server.set_resource_pack_config(config);
++        Ok(())
++    }
++
+     fn get_mob_limits(&mut self, _rep: Resource<Server>) -> wasmtime::Result<WitMobLimits> {
+         let limits = self.require_server()?.mob_limits.load();
+         Ok(WitMobLimits {
