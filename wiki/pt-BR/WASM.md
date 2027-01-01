@@ -12,3 +12,9 @@ A lista do que falta está na [issue #1](https://github.com/Comquister/blueberry
 No SDK de Rust, as funções que só leem ou escrevem estado (itens, inventários, menus, barras de chefe, receitas, pacotes para um jogador) são funções comuns, sem `.await`. O WIT continua a declará-las como `async func`; a lista é a opção `sync:` de `wit_bindgen::generate!` em `crates/pumpkin-plugin-api/src/lib.rs`.
 
 As funções que podem chamar um plugin de volta antes de retornar (teleporte, dano, colocar blocos, executar comandos, IPC e parecidas) continuam `async`. Um plugin parado numa chamada síncrona não pode ser chamado de novo, então se esse retorno fosse do mesmo plugin o servidor travaria. Pelo mesmo motivo, não acrescente uma função dessas à lista. O mesmo vale para `has_permission` num plugin que trata o próprio evento de checagem de permissão: ele não deve chamá-la no `on_load` nem nesse tratador.
+
+## Plugins Blueberry
+
+Um plugin se declara Blueberry usando `register_blueberry_plugin!` (crate `blueberry-plugin-api`) no lugar de `register_plugin!`. A macro exporta `blueberry:plugin/metadata`, e é só isso que o identifica: o `/plugins` lista os plugins Blueberry e os Pumpkin em grupos separados. O arquivo pode terminar em `.wasm` ou em `.bbmc`; os dois carregam da mesma forma, e `.bbmc` serve apenas para quem organiza os arquivos.
+
+Hoje só carregam os plugins Pumpkin compilados com o SDK deste repositório. Um plugin compilado com o SDK oficial é recusado, porque as extensões do Blueberry alteraram o pacote `pumpkin:plugin`.
