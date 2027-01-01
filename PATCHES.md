@@ -206,6 +206,34 @@ Claude-Session: https://claude.ai/code/session_01DXommUjxgpGpFwTjWEsAc1
 
 Claude-Session: https://claude.ai/code/session_01DXommRP5k6gXXmCzFQW2UV
 
+### ganchos: entidades virtuais e estado so do cliente no WebAssembly
+
+- feat(wasm): interface `client-view`: entidades que só os jogadores escolhidos veem (criar, metadados, mover, passageiros, remover, em um bundle)
+- feat(wasm): mostrar a um jogador estado que o servidor não muda (modo de jogo, experiência, efeitos, inventário, cursor, voo, cama, cores de mapa e outros) e restaurar
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: permissao em subcomandos no WebAssembly
+
+- feat(wasm): `command-node.require-permission` esconde um ramo de comando de quem não tem a permissão
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: pasta de config, nos de permissao e faltas da conversao no WebAssembly
+
+- feat(wasm): `context.get-config-folder` (`configs/<plugin>/`)
+- feat(wasm): listar os nós de permissão de um jogador por prefixo e reenviar a árvore de comandos
+- feat(wasm): morrer ao sair, esconder da lista do servidor, ler se está no tab, limite de visão por jogador e do servidor, limites de mobs, memória do processo
+- feat(wasm): aviso no log quando uma tarefa agendada demora mais que um tick
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: linhas do bau do fim por jogador no WebAssembly
+
+- feat(wasm): `player.get-ender-chest-rows` e `set-ender-chest-rows` (1 a 6)
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
 ## desempenho
 
 ### desempenho: chunks e mundo

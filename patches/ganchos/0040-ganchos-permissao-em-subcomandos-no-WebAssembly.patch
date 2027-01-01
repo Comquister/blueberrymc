@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 14:05:51 +0000
+Subject: [PATCH 40/42] ganchos: permissao em subcomandos no WebAssembly
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- feat(wasm): `command-node.require-permission` esconde um ramo de comando de quem não tem a permissão
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ crates/pumpkin-plugin-wit/v0.2/command.wit   |  4 +++
+ crates/pumpkin-wasm-host/src/commands/mod.rs | 12 +++++++++
+ crates/pumpkin-wasm-host/src/state.rs        | 28 ++++++++++++++++++++
+ 3 files changed, 44 insertions(+)
+
+diff --git a/crates/pumpkin-plugin-wit/v0.2/command.wit b/crates/pumpkin-plugin-wit/v0.2/command.wit
+index 163b06500..033af76d9 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/command.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/command.wit
+@@ -22,6 +22,10 @@ interface command {
+         execute-with-handler-id: func(handler-id: u32);
+         suggest-with-handler-id: func(handler-id: u32);
+         require-with-handler-id: func(handler-id: u32);
++        /// Hides this node and everything under it from senders without the permission, and
++        /// refuses to run them. The server checks it: the plugin is not called back.
++        /// Calling it more than once requires every permission given.
++        require-permission: func(permission: string);
+     }
+ 
+     record suggestion-request {
+diff --git a/crates/pumpkin-wasm-host/src/commands/mod.rs b/crates/pumpkin-wasm-host/src/commands/mod.rs
+index 4d8373b2e..d82aa0231 100644
+--- a/crates/pumpkin-wasm-host/src/commands/mod.rs
++++ b/crates/pumpkin-wasm-host/src/commands/mod.rs
+@@ -635,6 +635,18 @@ impl pumpkin::plugin::command::HostCommandNode for PluginHostState {
+         ))
+     }
+ 
++    fn require_permission(
++        &mut self,
++        node: Resource<CommandNode>,
++        permission: String,
++    ) -> wasmtime::Result<()> {
++        let slot = self.get_mut(&node)?;
++        let placeholder = WasmCommandNode::Literal(literal(String::new()));
++        let current = std::mem::replace(slot, placeholder);
++        *slot = current.requires_permission(permission);
++        Ok(())
++    }
++
+     fn drop(&mut self, rep: Resource<CommandNode>) -> wasmtime::Result<()> {
+         self.drop(rep)
+     }
+diff --git a/crates/pumpkin-wasm-host/src/state.rs b/crates/pumpkin-wasm-host/src/state.rs
+index 3af27c254..537620146 100644
+--- a/crates/pumpkin-wasm-host/src/state.rs
++++ b/crates/pumpkin-wasm-host/src/state.rs
+@@ -70,6 +70,15 @@ impl WasmCommandNode {
+         }
+     }
+ 
++    #[must_use]
++    pub fn requires_permission(self, permission: String) -> Self {
++        use pumpkin_core::command::argument_builder::ArgumentBuilder;
++        match self {
++            Self::Literal(b) => Self::Literal(b.requires(permission)),
++            Self::Argument(b) => Self::Argument(b.requires(permission)),
++        }
++    }
++
+     #[must_use]
+     pub fn suggests(
+         self,
+@@ -284,3 +293,22 @@ impl WasiHttpView for PluginHostState {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod command_node_tests {
++    use super::*;
++    use pumpkin_core::command::node::detached::DetachedNode;
++
++    #[test]
++    fn a_required_permission_stays_on_the_node_through_its_children() {
++        let literal = pumpkin_core::command::argument_builder::literal;
++        let node = WasmCommandNode::Literal(literal("admin"))
++            .requires_permission("plugin:admin".to_string())
++            .then(WasmCommandNode::Literal(literal("reload")))
++            .into_detached_node();
++        let DetachedNode::Literal(node) = node else {
++            panic!("expected a literal node");
++        };
++        assert_eq!(node.owned.requirements.0.len(), 1);
++    }
++}
