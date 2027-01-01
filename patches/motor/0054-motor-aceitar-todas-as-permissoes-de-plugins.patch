@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 1 Jan 2027 19:54:26 +0000
-Subject: [PATCH 49/49] motor: aceitar todas as permissoes de plugins
+Subject: [PATCH 54/54] motor: aceitar todas as permissoes de plugins
 
 - feat(plugin): accept-all-permissions in blueberry.yml grants every plugin what it asks for, without a question
 
@@ -125,7 +125,7 @@ index 1bb6c7970..bf0c3ff9d 100644
      fn the_files_written_say_nothing_new() {
          let folder = tempfile::tempdir().unwrap();
 diff --git a/crates/pumpkin-core/src/plugin/mod.rs b/crates/pumpkin-core/src/plugin/mod.rs
-index 21c8d91fe..5130cf0d1 100644
+index 4915fde68..971c4556a 100644
 --- a/crates/pumpkin-core/src/plugin/mod.rs
 +++ b/crates/pumpkin-core/src/plugin/mod.rs
 @@ -1,7 +1,10 @@
@@ -154,7 +154,7 @@ index 21c8d91fe..5130cf0d1 100644
  /// Access to an event whose handler can continue running after its caller stops waiting.
  pub struct QueuedEvent(QueuedEventInner);
  
-@@ -1598,6 +1608,7 @@ impl PluginManager {
+@@ -1605,6 +1615,7 @@ impl PluginManager {
                          &metadata,
                          Path::new(PLUGIN_DIR),
                          &server.advanced_config.plugins,
@@ -162,7 +162,7 @@ index 21c8d91fe..5130cf0d1 100644
                      )
                      .await;
  
-@@ -1659,6 +1670,7 @@ impl PluginManager {
+@@ -1666,6 +1677,7 @@ impl PluginManager {
          metadata: &PluginMetadata,
          plugin_dir: &Path,
          plugin_config: &PluginsConfig,
@@ -170,7 +170,7 @@ index 21c8d91fe..5130cf0d1 100644
      ) -> (Option<Vec<String>>, std::time::Duration) {
          let plugin_override = plugin_config.overrides.get(&metadata.name);
  
-@@ -1679,6 +1691,12 @@ impl PluginManager {
+@@ -1686,6 +1698,12 @@ impl PluginManager {
              }
          }
  
@@ -183,7 +183,7 @@ index 21c8d91fe..5130cf0d1 100644
          // A restriction, not a capability: dropping it would widen the plugin's network access
          let is_restriction = |p: &str| p == permissions::NETWORK_LOOPBACK;
  
-@@ -1889,6 +1907,7 @@ impl PluginManager {
+@@ -1898,6 +1916,7 @@ impl PluginManager {
                          &metadata,
                          Path::new(PLUGIN_DIR),
                          &server.advanced_config.plugins,
