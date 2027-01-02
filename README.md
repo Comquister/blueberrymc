@@ -16,6 +16,10 @@ Also to be honest: **the code here was written mostly with AI.** Keep that in mi
 
 This is not an official Pumpkin project. If it is useful to you too, feel free to use it, and **anyone who wants to help is welcome**: open an issue or a pull request. The [wiki](wiki/en/Home.md) explains where to start.
 
+## Writing a plugin
+
+[`AGENTS.md`](AGENTS.md) is the guide for writing Blueberry plugins, made for AI agents and useful to people: start from an empty folder, permissions, performance, testing, and what to do when the API is missing something. Point your agent at it. Besides Rust, [JavaScript and Python](wiki/en/Languages.md) also work.
+
 ## Download
 
 The [latest Release](https://github.com/Comquister/blueberrymc/releases/latest) has the executable for Linux and Windows. GitHub Actions publishes a new one for every change on `main` that passes the tests and builds.
