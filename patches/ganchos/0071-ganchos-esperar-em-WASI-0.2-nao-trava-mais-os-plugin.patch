@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 05:59:14 +0000
+Subject: [PATCH 71/71] ganchos: esperar em WASI 0.2 nao trava mais os plugins
+
+- fix(wasm): um plugin que esperava em WASI 0.2 enquanto outra chamada chegava nele parava todos os plugins ate o servidor reiniciar; agora essa espera segura a vez, e os outros plugins seguem quando ela acaba
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ Cargo.lock                              |  1 -
+ Cargo.toml                              |  3 -
+ crates/pumpkin-wasm-host/Cargo.toml     |  1 -
+ crates/pumpkin-wasm-host/src/runtime.rs | 90 ++++++++++++++++++++++++-
+ crates/pumpkin-wasm-host/src/wasi.rs    | 38 ++---------
+ 5 files changed, 94 insertions(+), 39 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 95b3f6413..922591db6 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3490,7 +3490,6 @@ dependencies = [
+  "wasmtime",
+  "wasmtime-wasi",
+  "wasmtime-wasi-http",
+- "wasmtime-wasi-io",
+  "zip",
+ ]
+ 
+diff --git a/Cargo.toml b/Cargo.toml
+index 0316feec0..10cb012e6 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -344,9 +344,6 @@ wasmtime-wasi = { version = "51.0.1", default-features = false, features = [
+     "p2",
+     "p3",
+ ] }
+-wasmtime-wasi-io = { version = "51.0.1", default-features = false, features = [
+-    "std",
+-] }
+ wasmtime-wasi-http = { version = "51.0.1", default-features = false, features = [
+     "p2",
+     "p3",
+diff --git a/crates/pumpkin-wasm-host/Cargo.toml b/crates/pumpkin-wasm-host/Cargo.toml
+index 5cc4dc686..e60f63539 100644
+--- a/crates/pumpkin-wasm-host/Cargo.toml
++++ b/crates/pumpkin-wasm-host/Cargo.toml
+@@ -26,7 +26,6 @@ tracing.workspace = true
+ wasmtime = { workspace = true }
+ wasmtime-wasi = { workspace = true }
+ wasmtime-wasi-http = { workspace = true }
+-wasmtime-wasi-io = { workspace = true }
+ 
+ pumpkin-config.workspace = true
+ pumpkin-data = { workspace = true, features = ["default"] }
+diff --git a/crates/pumpkin-wasm-host/src/runtime.rs b/crates/pumpkin-wasm-host/src/runtime.rs
+index cf809d054..3de9803d7 100644
+--- a/crates/pumpkin-wasm-host/src/runtime.rs
++++ b/crates/pumpkin-wasm-host/src/runtime.rs
+@@ -716,8 +716,13 @@ pub async fn handle_ipc_message(
+ 
+ #[cfg(test)]
+ mod tests {
+-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
++    use std::{
++        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
++        sync::Arc,
++        time::Duration,
++    };
+ 
++    use wasmtime::Store;
+     use wasmtime_wasi::sockets::SocketAddrUse;
+ 
+     use wasm_encoder::{ComponentBuilder, ComponentExportKind, ComponentTypeRef, InstanceType};
+@@ -726,6 +731,10 @@ mod tests {
+         Component, PluginInitError, SocketPolicy, new_engine, permissions, plugin_api_version,
+         setup_linker, socket_policy_for_permissions,
+     };
++    use crate::{
++        concurrent_store::{LegacySyncReentry, TokioSpawner, start_legacy_store},
++        state::PluginHostState,
++    };
+ 
+     const PORT: u16 = 25_565;
+ 
+@@ -799,6 +808,85 @@ mod tests {
+         }
+     }
+ 
++    /// Its `run` waits for the nanoseconds it is given, as `std` does on WASI 0.2.
++    const WAITS_ON_WASI_0_2: &str = r#"(component
++        (import "wasi:io/poll@0.2.0" (instance $poll
++            (export "pollable" (type $pollable (sub resource)))
++            (export "[method]pollable.block" (func (param "self" (borrow $pollable))))))
++        (alias export $poll "pollable" (type $pollable))
++        (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clock
++            (alias outer 1 $pollable (type $outer))
++            (export "pollable" (type $pollable (eq $outer)))
++            (export "subscribe-duration" (func (param "when" u64) (result (own $pollable))))))
++        (core func $block (canon lower (func $poll "[method]pollable.block")))
++        (core func $subscribe (canon lower (func $clock "subscribe-duration")))
++        (core func $drop (canon resource.drop $pollable))
++        (core module $guest
++            (import "host" "block" (func $block (param i32)))
++            (import "host" "subscribe" (func $subscribe (param i64) (result i32)))
++            (import "host" "drop" (func $drop (param i32)))
++            (func (export "run") (param i64) (local $timer i32)
++                (local.set $timer (call $subscribe (local.get 0)))
++                (call $block (local.get $timer))
++                (call $drop (local.get $timer))))
++        (core instance $guest (instantiate $guest (with "host" (instance
++            (export "block" (func $block))
++            (export "subscribe" (func $subscribe))
++            (export "drop" (func $drop))))))
++        (func (export "run") (param "nanoseconds" u64)
++            (canon lift (core func $guest "run"))))"#;
++
++    /// The wait keeps the whole Store busy, so a call into the plugin cannot start before it
++    /// ends. That call must not get the turn the wait needs to end.
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn a_call_into_a_plugin_that_waits_on_wasi_0_2_does_not_freeze_the_others() {
++        const SOON: Duration = Duration::from_secs(10);
++        let cache = tempfile::tempdir().unwrap();
++        let engine = new_engine(cache.path()).unwrap();
++        let linker = setup_linker(&engine).unwrap();
++        let component = Component::new(&engine, WAITS_ON_WASI_0_2).unwrap();
++        let policy = LegacySyncReentry::new();
++        let mut plugins = Vec::new();
++        for _ in 0..2 {
++            let mut store = Store::new(&engine, PluginHostState::new());
++            let instance = linker.instantiate_async(&mut store, &component).await;
++            let run = instance
++                .unwrap()
++                .get_typed_func::<(u64,), ()>(&mut store, "run")
++                .unwrap();
++            let spawner = Arc::new(TokioSpawner::new(tokio::runtime::Handle::current()));
++            let store = start_legacy_store(store, policy.clone(), spawner).await;
++            plugins.push((store.unwrap(), run));
++        }
++        let wait = |plugin: usize, time: Duration| {
++            let (store, run) = &plugins[plugin];
++            let (store, run) = (store.handle(), *run);
++            let time = u64::try_from(time.as_nanos()).unwrap();
++            tokio::spawn(async move {
++                store
++                    .call_guest(move |mut guest| {
++                        Box::pin(async move { guest.call(run, (time,)).await })
++                    })
++                    .await
++            })
++        };
++
++        let waiting = wait(0, Duration::from_millis(500));
++        tokio::time::sleep(Duration::from_millis(100)).await;
++        let calls = [
++            waiting,
++            wait(0, Duration::from_millis(1)),
++            wait(1, Duration::from_millis(1)),
++        ];
++        for call in calls {
++            tokio::time::timeout(SOON, call)
++                .await
++                .expect("the plugins are frozen")
++                .unwrap()
++                .unwrap();
++        }
++    }
++
+     fn addr(ip: IpAddr) -> SocketAddr {
+         SocketAddr::new(ip, PORT)
+     }
+diff --git a/crates/pumpkin-wasm-host/src/wasi.rs b/crates/pumpkin-wasm-host/src/wasi.rs
+index 01de75aa8..a2bfbfa20 100644
+--- a/crates/pumpkin-wasm-host/src/wasi.rs
++++ b/crates/pumpkin-wasm-host/src/wasi.rs
+@@ -3,9 +3,13 @@
+ //!
+ //! Plugins built by tools that have yet to move to WASI 0.3 import WASI 0.2. Both versions act on
+ //! the same contexts of [`PluginHostState`], so the plugin's permissions cover both alike.
++//!
++//! A wait of WASI 0.2 keeps the turn. It borrows the whole Store, so a call into the plugin that
++//! had the turn in the meantime could not start before the wait ended, nor the wait end without
++//! the turn: every plugin would be stuck.
+ 
+ use pumpkin_plugin_runtime::outside_turn;
+-use wasmtime::component::{Accessor, HasData, Linker, Resource, ResourceTable};
++use wasmtime::component::{Accessor, HasData, Linker, Resource};
+ use wasmtime_wasi::{
+     TrappableError,
+     clocks::{WasiClocks, WasiClocksCtxView, WasiClocksView},
+@@ -18,7 +22,6 @@ use wasmtime_wasi_http::{
+         types::{ErrorCode, Request, Response},
+     },
+ };
+-use wasmtime_wasi_io::{bindings::wasi::io::poll, poll::DynPollable};
+ 
+ use crate::PluginHostState;
+ 
+@@ -31,7 +34,6 @@ pub fn add_to_linker(linker: &mut Linker<PluginHostState>) -> wasmtime::Result<(
+     linker.allow_shadowing(true);
+     monotonic_clock::add_to_linker::<_, Clocks>(linker, PluginHostState::clocks)?;
+     client::add_to_linker::<_, Http>(linker, PluginHostState::http)?;
+-    poll::add_to_linker::<_, Io>(linker, |state| Pollables(&mut state.resource_table))?;
+     linker.allow_shadowing(false);
+     Ok(())
+ }
+@@ -82,33 +84,3 @@ impl<T: Send> client::HostWithStore<T> for Http {
+         .await
+     }
+ }
+-
+-struct Io;
+-
+-impl HasData for Io {
+-    type Data<'a> = Pollables<'a>;
+-}
+-
+-/// What a WASI 0.2 guest waits with for timers, HTTP answers and sockets. Its Store runs nothing
+-/// else until then.
+-struct Pollables<'a>(&'a mut ResourceTable);
+-
+-impl poll::Host for Pollables<'_> {
+-    async fn poll(&mut self, pollables: Vec<Resource<DynPollable>>) -> wasmtime::Result<Vec<u32>> {
+-        outside_turn(poll::Host::poll(self.0, pollables)).await
+-    }
+-}
+-
+-impl poll::HostPollable for Pollables<'_> {
+-    async fn ready(&mut self, pollable: Resource<DynPollable>) -> wasmtime::Result<bool> {
+-        poll::HostPollable::ready(self.0, pollable).await
+-    }
+-
+-    async fn block(&mut self, pollable: Resource<DynPollable>) -> wasmtime::Result<()> {
+-        outside_turn(poll::HostPollable::block(self.0, pollable)).await
+-    }
+-
+-    fn drop(&mut self, pollable: Resource<DynPollable>) -> wasmtime::Result<()> {
+-        poll::HostPollable::drop(self.0, pollable)
+-    }
+-}

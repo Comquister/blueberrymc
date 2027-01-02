@@ -417,6 +417,12 @@ Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
 Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
+### ganchos: esperar em WASI 0.2 nao trava mais os plugins
+
+- fix(wasm): um plugin que esperava em WASI 0.2 enquanto outra chamada chegava nele parava todos os plugins ate o servidor reiniciar; agora essa espera segura a vez, e os outros plugins seguem quando ela acaba
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
 ## desempenho
 
 ### desempenho: chunks e mundo
