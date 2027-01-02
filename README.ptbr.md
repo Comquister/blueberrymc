@@ -16,6 +16,10 @@ Também sendo sincero: **o código daqui foi feito à base de IA.** Leve isso em
 
 Não é um projeto oficial do Pumpkin. Se o que está aqui servir para você também, fique à vontade, e **quem quiser ajudar pode ajudar**: abra uma issue ou um pull request. A [wiki](wiki/pt-BR/Home.md) explica por onde começar.
 
+## Criar um plugin
+
+O [`AGENTS.md`](AGENTS.md) (em inglês) é o guia para criar plugins do Blueberry, feito para IAs e útil para pessoas: começar de uma pasta vazia, permissões, desempenho, testes e o que fazer quando falta algo na API. Mande a sua IA ler. Além de Rust, [JavaScript e Python](wiki/pt-BR/Languages.md) também funcionam.
+
 ## Baixar
 
 A [última Release](https://github.com/Comquister/blueberrymc/releases/latest) tem o executável para Linux e Windows. O GitHub Actions publica uma nova a cada mudança na `main` que passa nos testes e compila.
