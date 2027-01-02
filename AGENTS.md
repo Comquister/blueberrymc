@@ -16,7 +16,7 @@ The short version:
 - While one plugin computes in a callback, all the other plugins wait, and an event handler that waits holds up what the server is doing (section 4).
 - **The API is meant to grow.** When something belongs in the server and is missing, open an issue here yourself. If the change is small, open the pull request too (section 6).
 
-Statements marked *tested* were run on the `build-83` release. The rest was read in the code. Limits with an issue number may be gone in a newer release: look at the issue (section 7).
+Statements marked *tested* were run on the `build-88` release. The rest was read in the code. Limits with an issue number may be gone in a newer release: look at the issue (section 7).
 
 ## 1. Start a plugin
 
@@ -28,7 +28,7 @@ The Blueberry SDK is not on crates.io. It is in the `Pumpkin/` folder that `scri
 rustup target add wasm32-wasip3
 git clone https://github.com/Comquister/blueberrymc
 cd blueberrymc
-git checkout build-83        # the tag of the server you run
+git checkout build-88        # the tag of the server you run
 bash scripts/apply.sh        # creates Pumpkin/ with the patches
 cd .. && mkdir my-plugin     # next to blueberrymc/, not inside it
 ```
@@ -154,7 +154,7 @@ Rules the server enforces:
 This plugin runs on Blueberry. Before writing code, read and follow
 https://raw.githubusercontent.com/Comquister/blueberrymc/main/AGENTS.md
 
-- Server and SDK: build-83
+- Server and SDK: build-88
 - When the server API is missing something, open an issue there (section 6 of the guide).
 - Waiting on Blueberry: none yet
 ```
@@ -164,7 +164,7 @@ https://raw.githubusercontent.com/Comquister/blueberrymc/main/AGENTS.md
 **Build against the tag of the release your server runs**, and write it down in the plugin's repository.
 
 - An SDK newer than the server: the plugin may not load.
-- An SDK older than the server: it loads only if the types it uses did not change. *Tested* on `build-83`: a plugin built at `build-75` loaded, one built at `build-73` did not, because events had been added in between. Since `build-83` a new event is registered by name, so it no longer changes the types of older plugins.
+- An SDK older than the server: it loads only if the types it uses did not change. *Tested* on `build-88`: a plugin built at `build-75` loaded, one built at `build-73` did not, because events had been added in between. Since `build-83` a new event is registered by name, so it no longer changes the types of older plugins.
 - So when the server is updated, rebuild the plugins.
 
 The error is `Plugin was built against a different iteration of the API`. To fix it, run `git fetch --tags` in `blueberrymc/`, check out the server's tag, run `apply.sh` again and rebuild.
@@ -190,9 +190,9 @@ Search these before you decide something does not exist. Paths are inside `Pumpk
 
 ## 2. Other languages
 
-A plugin is a WebAssembly component that imports WASI 0.3 or, since `build-83`, WASI 0.2. **A WASI 0.2 plugin must not wait inside a callback.** *Tested* on `build-83`: a 3 second sleep froze every plugin until the server was restarted, because another call into the same plugin arrived during it ([#90](https://github.com/Comquister/blueberrymc/issues/90)). So build Rust for `wasm32-wasip3`.
+A plugin is a WebAssembly component that imports WASI 0.3 or, since `build-83`, WASI 0.2. **A callback that waits on WASI 0.2 holds up every plugin until it goes on**, so keep such waits short, and build Rust for `wasm32-wasip3`. *Tested* on `build-88`: a 3 second sleep in a WASI 0.2 plugin held up another plugin for those 3 seconds, and both went on. On `build-83` the same sleep could freeze every plugin until the server was restarted ([#90](https://github.com/Comquister/blueberrymc/issues/90)).
 
-| Language | Status on `build-83` |
+| Language | Status on `build-88` |
 |---|---|
 | Rust | Works, and is the only one with an SDK. 267 KB for the plugin above. |
 | JavaScript | Works with componentize-qjs 0.7.0: loaded and answered a command. 4.2 MB. |
@@ -244,7 +244,7 @@ allowed_permissions = ["fs.write.data"]
 
 ## 4. Performance
 
-**All WebAssembly plugins of a server take turns.** While a callback of one plugin computes, no other plugin's callback starts, and nothing stops a callback that takes too long. Waiting is different since `build-83`: while a callback only waits for a WASI timer or for the answer to an HTTP request, the callbacks of other plugins run. Reading the body of that answer, sockets, and calling another plugin that waits still hold them up. Other callbacks of your own plugin may run during the wait. Only callbacks that the server starts let others run this way. One that runs because a plugin called the server, such as a command that a plugin executed, keeps everyone waiting (*tested*). All of this is about WASI 0.3; for WASI 0.2 see section 2 ([#90](https://github.com/Comquister/blueberrymc/issues/90)). The log names a plugin that kept the others waiting for a second or more.
+**All WebAssembly plugins of a server take turns.** While a callback of one plugin computes, no other plugin's callback starts, and nothing stops a callback that takes too long. Waiting is different since `build-83`: while a callback only waits for a WASI timer or for the answer to an HTTP request, the callbacks of other plugins run. Reading the body of that answer, sockets, and calling another plugin that waits still hold them up. Other callbacks of your own plugin may run during the wait. Only callbacks that the server starts let others run this way. One that runs because a plugin called the server, such as a command that a plugin executed, keeps everyone waiting (*tested*). All of this is about WASI 0.3. On WASI 0.2 a callback that waits holds up every plugin (section 2). The log names a plugin that kept the others waiting for a second or more.
 
 *Tested* with two plugins: one that waited 3 seconds inside a callback left the other's command answering at once. One that computed for 3 seconds delayed it by 3 seconds.
 
@@ -258,7 +258,7 @@ allowed_permissions = ["fs.write.data"]
   });
   ```
 
-  `wasip3` has to use the same `wit-bindgen` version as the SDK (see `Pumpkin/Cargo.toml`), or `spawn_local` panics. 0.12 is right for `build-83`.
+  `wasip3` has to use the same `wit-bindgen` version as the SDK (see `Pumpkin/Cargo.toml`), or `spawn_local` panics. 0.12 is right for `build-88`.
 - **Everything you spawn must end by itself.** For work that repeats use `schedule_repeating_task`, and give every request a timeout. When the server stops, `on_unload` has 30 seconds and what it leaves running has 5 more. Then the server drops it and names the plugin in the log. *Tested* with an endless loop that waits, inside `spawn_local`. Up to `build-78` such a loop kept the server from stopping and from saving the worlds. A loop that computes and never waits is still worse: *tested*, the console did not take `stop`, and only a termination signal ended the server, which saved the worlds about 26 seconds later. A callback that is still running when the server stops has about 10 seconds. After that `on_unload` does not run, so do not leave saving only to it.
 - **Inside `spawn_local`, wait only with `.await`.** `std::thread::sleep`, `std::net` and large `std::fs` operations block your whole plugin even there, and everyone else as soon as the server calls it.
 - **Split long computation** over several runs of `scheduler::schedule_repeating_task`, a few milliseconds each. A tick lasts 50 ms.
@@ -333,7 +333,7 @@ enabled = false
 [plugins.overrides."my-plugin"]
 allowed_permissions = []
 EOF
-curl -fLO https://github.com/Comquister/blueberrymc/releases/download/build-83/blueberrymc-linux-x64
+curl -fLO https://github.com/Comquister/blueberrymc/releases/download/build-88/blueberrymc-linux-x64
 chmod +x blueberrymc-linux-x64
 cp ../target/wasm32-wasip3/release/my_plugin.wasm plugins/my-plugin.bbmc
 ( sleep 15; printf 'plugins\nhello\n'; sleep 2; echo stop ) | ./blueberrymc-linux-x64 > out.log 2>&1
