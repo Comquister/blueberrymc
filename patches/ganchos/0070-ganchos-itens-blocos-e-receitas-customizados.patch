@@ -1,0 +1,2785 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 02:18:15 +0000
+Subject: [PATCH 70/70] ganchos: itens, blocos e receitas customizados
+
+- feat(wasm): player.use-held-item, use-held-item-on e is-using-item fazem o servidor usar o item da mao de um cliente que nao mandou o clique
+- feat(wasm): player-pick-block-event, registrado pelo nome com context.register-named-event, para um evento novo nao mudar o event-type e os plugins ja compilados continuarem carregando
+- feat(wasm): server.register-custom-items troca os itens customizados com o servidor ligado
+- feat(wasm): server.set-join-bedrock-packs oferece pacotes de recursos do Bedrock lidos da pasta de dados do plugin
+- feat(wasm): receitas do plugin no livro (server.set-book-recipes, player.give-book-recipes e take-book-recipes), receita fantasma e preenchimento da grade aberta
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ Cargo.lock                                    |   1 +
+ .../examples/blueberry_fixture.rs             |  46 +-
+ crates/pumpkin-core/src/entity/player.rs      |   4 +
+ .../src/entity/player/held_item.rs            | 126 ++++++
+ .../src/net/java/play/place_recipe.rs         |   2 +-
+ .../net/java/play/recipe_book_seen_recipe.rs  |   2 +-
+ crates/pumpkin-core/src/plugin/api/context.rs |  13 +-
+ crates/pumpkin-core/src/server/mod.rs         |   2 +
+ crates/pumpkin-core/src/server/recipe_book.rs | 417 ++++++++++++++++++
+ crates/pumpkin-core/src/world/mod.rs          |   1 +
+ .../src/crafting/grid_fill.rs                 | 396 +++++++++++++++++
+ crates/pumpkin-inventory/src/crafting/mod.rs  |   1 +
+ crates/pumpkin-plugin-api/src/events.rs       |  47 +-
+ crates/pumpkin-plugin-api/src/events/kinds.rs |   8 +-
+ crates/pumpkin-plugin-api/src/recipe.rs       |   2 +-
+ crates/pumpkin-plugin-wit/v0.2/context.wit    |   5 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      |  12 +
+ crates/pumpkin-plugin-wit/v0.2/player.wit     |  36 +-
+ crates/pumpkin-plugin-wit/v0.2/recipe.wit     |  45 ++
+ crates/pumpkin-plugin-wit/v0.2/server.wit     |  27 +-
+ .../src/java/client/play/mod.rs               |   2 +
+ .../src/java/client/play/recipe_book_add.rs   |  20 +-
+ .../java/client/play/recipe_book_entries.rs   | 263 +++++++++++
+ crates/pumpkin-wasm-host/Cargo.toml           |   1 +
+ crates/pumpkin-wasm-host/src/bedrock_packs.rs | 163 +++++++
+ crates/pumpkin-wasm-host/src/bindings.rs      |   2 +
+ crates/pumpkin-wasm-host/src/context.rs       |  57 ++-
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |   7 +
+ .../pumpkin-wasm-host/src/events/inventory.rs |  10 +-
+ crates/pumpkin-wasm-host/src/events/mod.rs    |   5 +
+ crates/pumpkin-wasm-host/src/events/player.rs |  31 ++
+ crates/pumpkin-wasm-host/src/lib.rs           |  31 ++
+ crates/pumpkin-wasm-host/src/player.rs        | 105 +++++
+ crates/pumpkin-wasm-host/src/recipe.rs        |  64 +++
+ crates/pumpkin-wasm-host/src/runtime.rs       |   1 +
+ crates/pumpkin-wasm-host/src/server.rs        |  57 ++-
+ crates/pumpkin-wasm-host/src/state.rs         |   3 +
+ 37 files changed, 1963 insertions(+), 52 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/entity/player/held_item.rs
+ create mode 100644 crates/pumpkin-core/src/server/recipe_book.rs
+ create mode 100644 crates/pumpkin-inventory/src/crafting/grid_fill.rs
+ create mode 100644 crates/pumpkin-protocol/src/java/client/play/recipe_book_entries.rs
+ create mode 100644 crates/pumpkin-wasm-host/src/bedrock_packs.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 810e5bf84..95b3f6413 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3491,6 +3491,7 @@ dependencies = [
+  "wasmtime-wasi",
+  "wasmtime-wasi-http",
+  "wasmtime-wasi-io",
++ "zip",
+ ]
+ 
+ [[package]]
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 10058f298..b1bfa4e4c 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -3,7 +3,7 @@
+ use blueberry_plugin_api::{BlueberryPlugin, register_blueberry_plugin};
+ use pumpkin_plugin_api::{
+     Context, Plugin, PluginMetadata, Server,
+-    common::{BlockPos, Locale},
++    common::{BlockPos, Hand, Locale},
+     mobs::Uuid,
+     i18n,
+     advancement::FrameType,
+@@ -11,9 +11,10 @@ use pumpkin_plugin_api::{
+     java_dialogs::{Dialog, DialogLayout, DialogType},
+     client_view::{self, ClientAdvancement, ClientOverride, EntityChange, EntityProperty, OverrideKind},
+     command::CommandNode,
+-    events::{EventHandler, EventPriority, EventRef, PacketReceivedEvent},
++    events::{EventHandler, EventPriority, EventRef, PacketReceivedEvent, PlayerPickBlockEvent},
+     java_packets::ClientboundPacket,
+     player::{InventoryPart, JavaMinecraftVersion},
++    recipe::{BookRecipe, BookSlot, GridFill, RecipeCategory},
+     text::TextComponent,
+     world,
+ };
+@@ -55,7 +56,9 @@ impl Plugin for Fixture {
+             EventPriority::Normal,
+             true,
+         );
++        context.register_event_handler(KeepPick, EventPriority::Normal, true);
+         offline_inventory(&server).await;
++        custom_items(&server).await?;
+         for world in server.get_all_worlds() {
+             let flags = world::BlockFlags::NOTIFY_LISTENERS;
+             let _ = world.set_block_states_known_shape(Vec::new(), flags).await;
+@@ -75,6 +78,45 @@ impl Plugin for Fixture {
+     }
+ }
+ 
++struct KeepPick;
++
++impl EventHandler<PlayerPickBlockEvent> for KeepPick {
++    async fn handle(&self, _server: Server, _event: EventRef<'_, PlayerPickBlockEvent>) {}
++}
++
++async fn custom_items(server: &Server) -> Result<(), String> {
++    let stick = || ItemStack::new("minecraft:stick", 1);
++    server
++        .register_custom_items("fixture".into(), vec![("rod".into(), stick())])
++        .await?;
++    server.set_join_bedrock_packs(Vec::new(), false).await?;
++    let press = BookRecipe {
++        id: "fixture:press".into(),
++        width: Some(1),
++        slots: vec![BookSlot::Stack(stick()), BookSlot::Empty],
++        output: stick(),
++        group: None,
++        category: RecipeCategory::Misc,
++    };
++    server.set_book_recipes(vec![press]).await?;
++    for player in server.get_all_players() {
++        let (ground, cursor) = (BlockPos { x: 0, y: 0, z: 0 }, (0.5, 1.0, 0.5));
++        let _ = player.use_held_item(Hand::Right).await;
++        let _ = player
++            .use_held_item_on(ground, world::BlockDirection::Up, cursor, Hand::Right)
++            .await;
++        let _ = player.is_using_item();
++        player.give_book_recipes(&["fixture:press".into()], true, true)?;
++        let _ = player.get_crafting_grid().await;
++        let layout = vec![Some(0), None, None, None];
++        if player.fill_crafting_grid(layout, vec![vec![stick()]], false).await == GridFill::Missing {
++            let _ = player.show_ghost_recipe("fixture:press".into()).await;
++        }
++        player.take_book_recipes(&["fixture:press".into()]);
++    }
++    Ok(())
++}
++
+ struct MenuInput;
+ 
+ impl EventHandler<PacketReceivedEvent> for MenuInput {
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index 7dc351dbd..20fcb4c97 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -2,6 +2,7 @@ use crate::world::portal::TeleportTransition;
+ pub mod advancement;
+ pub mod client_move;
+ pub mod client_push;
++mod held_item;
+ mod profile;
+ mod shoulders;
+ pub mod simulated_player;
+@@ -747,6 +748,8 @@ pub struct Player {
+     /// Set while `PlayerBedLeaveEvent` runs, so a handler that teleports the player does not
+     /// fire it again for the same wake.
+     firing_bed_leave_event: AtomicBool,
++    /// The recipes of plugins in this player's recipe book, by name.
++    pub(crate) book_recipes: Mutex<std::collections::BTreeSet<Arc<str>>>,
+     /// Manages the player's breath level
+     pub breath_manager: BreathManager,
+     /// Manages the player's hunger level.
+@@ -1153,6 +1156,7 @@ impl Player {
+             gameprofile,
+             client,
+             awaiting_teleport: Mutex::new(None),
++            book_recipes: Mutex::default(),
+             breath_manager: BreathManager::default(),
+             // TODO: Load this from previous instance
+             hunger_manager: HungerManager::default(),
+diff --git a/crates/pumpkin-core/src/entity/player/held_item.rs b/crates/pumpkin-core/src/entity/player/held_item.rs
+new file mode 100644
+index 000000000..a28e7e55c
+--- /dev/null
++++ b/crates/pumpkin-core/src/entity/player/held_item.rs
+@@ -0,0 +1,126 @@
++//! Clicks with the item in a hand that the client did not ask for.
++//!
++//! A Java client keeps a click to itself when the block it aims at reacts to clicks (a note block
++//! that a plugin draws as something else): it never goes on to eat, draw a bow, raise a shield or
++//! use the other hand.
++
++use std::sync::{Arc, PoisonError};
++
++use pumpkin_data::BlockDirection;
++use pumpkin_protocol::VarInt;
++use pumpkin_protocol::java::server::play::{SUseItem, SUseItemOn};
++use pumpkin_util::Hand;
++use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
++
++use super::Player;
++use crate::net::ClientPlatform;
++
++impl Player {
++    /// Uses the item in `hand` like a right click in the air, with the events and the cooldown of
++    /// one. `false` for a player who is not on a Java client.
++    pub fn use_held_item(self: &Arc<Self>, hand: Hand) -> bool {
++        let (ClientPlatform::Java(client), Some(server)) =
++            (self.client.as_ref(), self.world().server.upgrade())
++        else {
++            return false;
++        };
++        let (yaw, pitch) = self.rotation();
++        // A click of its own, even in the tick of one that a plugin cancelled.
++        self.click.new_click();
++        client.handle_use_item(
++            self,
++            &SUseItem {
++                hand: VarInt(i32::from(hand.packet_id())),
++                sequence: VarInt(0),
++                yaw,
++                pitch,
++            },
++            &server,
++        );
++        true
++    }
++
++    /// Right clicks the block at `position` with the item in `hand`, with the events and the
++    /// checks of a click from the client. `cursor` is where on the block, from 0 to 1. `false` for
++    /// a player who is not on a Java client, a block out of reach, or one that does not fit there.
++    pub fn use_held_item_on(
++        self: &Arc<Self>,
++        position: BlockPos,
++        face: BlockDirection,
++        cursor: Vector3<f32>,
++        hand: Hand,
++    ) -> bool {
++        let (ClientPlatform::Java(client), Some(server)) =
++            (self.client.as_ref(), self.world().server.upgrade())
++        else {
++            return false;
++        };
++        self.click.new_click();
++        client
++            .handle_use_item_on(
++                self,
++                &SUseItemOn {
++                    hand: VarInt(i32::from(hand.packet_id())),
++                    position,
++                    face: VarInt(face as i32),
++                    cursor_pos: cursor,
++                    inside_block: false,
++                    is_against_world_border: false,
++                    sequence: VarInt(0),
++                },
++                &server,
++            )
++            .is_ok()
++    }
++
++    /// Whether the player is eating, drinking, drawing a bow, blocking or the like.
++    #[must_use]
++    pub fn is_using_item(&self) -> bool {
++        self.living_entity
++            .active_hand
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .is_some()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::entity::ai::test_support;
++    use pumpkin_data::dimension::Dimension;
++    use pumpkin_data::{item::Item, item_stack::ItemStack};
++    use pumpkin_inventory::{Inventory, player::player_inventory::PlayerInventory};
++    use pumpkin_util::GameMode;
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn the_server_eats_for_a_client_that_kept_the_click()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Hungry")?;
++        player.set_client_loaded(true);
++        player.gamemode.store(GameMode::Survival);
++        player.hunger_manager.level.store(5);
++        player.inventory().set_stack(
++            PlayerInventory::OFF_HAND_SLOT,
++            ItemStack::new(3, &Item::BREAD),
++        );
++
++        assert!(player.use_held_item(Hand::Right));
++        assert!(!player.is_using_item(), "the main hand is empty");
++
++        // The click on the block was cancelled, which takes the rest of its tick.
++        let tick = server.tick_count.load(std::sync::atomic::Ordering::Relaxed);
++        player.click.take(tick);
++        assert!(player.use_held_item(Hand::Left));
++        assert!(player.is_using_item());
++
++        let far = BlockPos::new(1000, 64, 1000);
++        let cursor = Vector3::new(0.5, 1.0, 0.5);
++        assert!(!player.use_held_item_on(far, BlockDirection::Up, cursor, Hand::Right));
++        server.shutdown().await;
++        Ok(())
++    }
++}
+diff --git a/crates/pumpkin-core/src/net/java/play/place_recipe.rs b/crates/pumpkin-core/src/net/java/play/place_recipe.rs
+index 22f54ba10..dce3a6850 100644
+--- a/crates/pumpkin-core/src/net/java/play/place_recipe.rs
++++ b/crates/pumpkin-core/src/net/java/play/place_recipe.rs
+@@ -24,7 +24,7 @@ impl JavaClient {
+ 
+         let mut click_event = crate::plugin::api::events::player::player_recipe_book_click::PlayerRecipeBookClickEvent::new(
+             player.clone(),
+-            format!("display_{}", packet.recipe_display_id.0),
++            crate::server::recipe_book::event_id(packet.recipe_display_id.0),
+             use_max,
+         );
+         click_event = server.plugin_manager.fire_blocking(server, click_event);
+diff --git a/crates/pumpkin-core/src/net/java/play/recipe_book_seen_recipe.rs b/crates/pumpkin-core/src/net/java/play/recipe_book_seen_recipe.rs
+index d203985cd..44f41dc6a 100644
+--- a/crates/pumpkin-core/src/net/java/play/recipe_book_seen_recipe.rs
++++ b/crates/pumpkin-core/src/net/java/play/recipe_book_seen_recipe.rs
+@@ -10,7 +10,7 @@ impl JavaClient {
+     ) {
+         let event = crate::plugin::api::events::player::player_recipe_discover::PlayerRecipeDiscoverEvent::new(
+             player.clone(),
+-            format!("display_{}", packet.recipe_display_id.0),
++            crate::server::recipe_book::event_id(packet.recipe_display_id.0),
+         );
+         server.plugin_manager.fire_blocking(server, event);
+     }
+diff --git a/crates/pumpkin-core/src/plugin/api/context.rs b/crates/pumpkin-core/src/plugin/api/context.rs
+index a1179565a..6c73f29a3 100644
+--- a/crates/pumpkin-core/src/plugin/api/context.rs
++++ b/crates/pumpkin-core/src/plugin/api/context.rs
+@@ -20,7 +20,7 @@ use crate::{
+         TypedEventRoHandler, TypedEventRwHandler,
+     },
+     plugin_log,
+-    server::Server,
++    server::{Server, recipe_book::NamedRecipe},
+ };
+ use pumpkin_util::{
+     PermissionLvl,
+@@ -486,7 +486,15 @@ impl Context {
+         self.server.resend_recipe_book();
+     }
+ 
+-    /// Takes back the custom items and the recipes this plugin switched off.
++    /// The recipes this plugin can put in the recipe book of players. Replaces its earlier ones.
++    pub fn set_book_recipes(&self, recipes: Vec<NamedRecipe>) -> Result<(), String> {
++        if self.is_closed() {
++            return Err("the plugin is unloading".to_string());
++        }
++        self.server.set_book_recipes(&self.metadata.name, recipes)
++    }
++
++    /// Takes back the custom items, the book recipes and the recipes this plugin switched off.
+     pub(crate) fn unregister_items_and_recipes(&self) {
+         let owned = std::mem::take(
+             &mut *self
+@@ -498,6 +506,7 @@ impl Context {
+             custom_items::unregister(namespace);
+         }
+         recipe_filter::set_removed_by(&self.metadata.name, []);
++        let _ = self.server.set_book_recipes(&self.metadata.name, Vec::new());
+         self.server.resend_recipe_book();
+     }
+ 
+diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
+index 75b654ef7..e5be331ab 100644
+--- a/crates/pumpkin-core/src/server/mod.rs
++++ b/crates/pumpkin-core/src/server/mod.rs
+@@ -73,6 +73,7 @@ mod key_store;
+ pub mod main_tasks;
+ pub mod perf_profiler;
+ pub mod recipe;
++pub mod recipe_book;
+ pub mod scheduler;
+ pub mod seasonal_events;
+ pub mod server_test_manager;
+@@ -1167,6 +1168,7 @@ impl Server {
+                 if let Ok(data) = java_client.serialize_packet(&add_packet) {
+                     java_client.try_enqueue_packet(data);
+                 }
++                player.resend_book_recipes();
+             }
+         }
+     }
+diff --git a/crates/pumpkin-core/src/server/recipe_book.rs b/crates/pumpkin-core/src/server/recipe_book.rs
+new file mode 100644
+index 000000000..6be9615e5
+--- /dev/null
++++ b/crates/pumpkin-core/src/server/recipe_book.rs
+@@ -0,0 +1,417 @@
++//! Recipes that plugins show in the recipe book of the Java players they choose, for recipes the
++//! server does not know: those a plugin makes out of the crafting grid event.
++//!
++//! A plugin names each recipe. The packets number them, and the events say the name again.
++
++use std::collections::{BTreeSet, HashMap, HashSet};
++use std::sync::{Arc, LazyLock, PoisonError, RwLock};
++
++use pumpkin_protocol::VarInt;
++use pumpkin_protocol::java::client::play::{
++    BookRecipe, BookSlot, CPlaceGhostDisplay, CRecipeBookEntries, CRecipeBookRemove,
++};
++use pumpkin_util::version::JavaMinecraftVersion;
++
++use super::Server;
++use crate::entity::player::Player;
++use crate::net::ClientPlatform;
++
++/// A recipe as a plugin gives it.
++pub struct NamedRecipe {
++    /// What the events call it, such as `my-plugin:press`.
++    pub id: String,
++    pub recipe: BookRecipe,
++    /// Recipes of the same group share one place in the book.
++    pub group: Option<String>,
++}
++
++/// The groups of the game are numbered from 0.
++const FIRST_GROUP: i32 = 100_000;
++/// The client lists the recipes of a tab in the order of a Java `HashMap`, and a multiple of this
++/// hashes to its first bucket: the recipes of plugins come before those of the game.
++const NUMBER_STEP: i32 = 0x1_0001;
++const MOST_NUMBERS: usize = (i32::MAX / NUMBER_STEP) as usize;
++
++#[derive(Default)]
++struct Book {
++    /// Names keep their number while the server runs, so a client never mistakes one for another.
++    numbers: HashMap<Arc<str>, i32>,
++    names: Vec<Arc<str>>,
++    groups: HashMap<String, i32>,
++    recipes: HashMap<Arc<str>, (String, Arc<BookRecipe>)>,
++}
++
++static BOOK: LazyLock<RwLock<Book>> = LazyLock::new(RwLock::default);
++
++fn check(recipe: &NamedRecipe) -> Result<(), String> {
++    let NamedRecipe { id, recipe, .. } = recipe;
++    let slots = recipe.slots.len();
++    let fits = recipe.width.map_or(slots <= 9, |width| {
++        let width = usize::from(width);
++        (1..=3).contains(&width) && slots.is_multiple_of(width) && slots / width <= 3
++    });
++    if id.is_empty() {
++        return Err("a book recipe has no id".into());
++    }
++    if slots == 0 || !fits {
++        return Err(format!("the slots of {id} do not make a crafting grid"));
++    }
++    if recipe.output.is_empty() {
++        return Err(format!("{id} makes nothing"));
++    }
++    let nothing_fits = recipe.slots.iter().any(|slot| match slot {
++        BookSlot::Empty => false,
++        BookSlot::AnyOf(items) => items.is_empty(),
++        BookSlot::Stack(stack) => stack.is_empty(),
++    });
++    if nothing_fits {
++        return Err(format!("nothing fits a slot of {id}"));
++    }
++    Ok(())
++}
++
++impl Book {
++    /// Replaces the recipes of `owner`. Returns the names it no longer has.
++    fn replace(&mut self, owner: &str, recipes: Vec<NamedRecipe>) -> Result<Vec<Arc<str>>, String> {
++        let mut seen = HashSet::new();
++        for recipe in &recipes {
++            check(recipe)?;
++            let id = recipe.id.as_str();
++            if !seen.insert(id) {
++                return Err(format!("two book recipes are called {id}"));
++            }
++            if self
++                .recipes
++                .get(id)
++                .is_some_and(|(other, _)| other != owner)
++            {
++                return Err(format!("another plugin has a book recipe called {id}"));
++            }
++        }
++        let new = seen
++            .iter()
++            .filter(|id| !self.numbers.contains_key(**id))
++            .count();
++        if self.names.len() + new > MOST_NUMBERS {
++            return Err(format!(
++                "more than {MOST_NUMBERS} book recipes since the server started"
++            ));
++        }
++
++        let gone = self
++            .recipes
++            .iter()
++            .filter(|(id, (of, _))| of == owner && !seen.contains(&***id))
++            .map(|(id, _)| id.clone())
++            .collect::<Vec<_>>();
++        for id in &gone {
++            self.recipes.remove(id);
++        }
++        for NamedRecipe {
++            id,
++            mut recipe,
++            group,
++        } in recipes
++        {
++            let id: Arc<str> = id.into();
++            if !self.numbers.contains_key(&id) {
++                self.names.push(id.clone());
++                self.numbers
++                    .insert(id.clone(), self.names.len() as i32 * NUMBER_STEP);
++            }
++            recipe.group = group.map(|group| {
++                let next = FIRST_GROUP + self.groups.len() as i32;
++                *self.groups.entry(group).or_insert(next)
++            });
++            self.recipes
++                .insert(id, (owner.to_owned(), Arc::new(recipe)));
++        }
++        Ok(gone)
++    }
++
++    fn entries<'a>(&self, ids: impl Iterator<Item = &'a Arc<str>>) -> Vec<(i32, Arc<BookRecipe>)> {
++        ids.filter_map(|id| Some((*self.numbers.get(id)?, self.recipes.get(id)?.1.clone())))
++            .collect()
++    }
++
++    fn name_of(&self, number: i32) -> Option<&Arc<str>> {
++        if number <= 0 || number % NUMBER_STEP != 0 {
++            return None;
++        }
++        self.names.get((number / NUMBER_STEP - 1) as usize)
++    }
++}
++
++/// How the events call the recipe a packet numbers.
++#[must_use]
++pub fn event_id(number: i32) -> String {
++    BOOK.read()
++        .unwrap_or_else(PoisonError::into_inner)
++        .name_of(number)
++        .map_or_else(|| format!("display_{number}"), ToString::to_string)
++}
++
++/// The recipe book of a client, in the form the packets above are for.
++fn has_book(player: &Player) -> bool {
++    matches!(player.client.as_ref(), ClientPlatform::Java(client)
++        if client.version.load() >= JavaMinecraftVersion::V_1_21_2)
++}
++
++impl Server {
++    /// Replaces the book recipes of `owner`. The players who have one of them see it change, or
++    /// lose it if it is gone. Fails on a name another plugin has, changing nothing.
++    pub fn set_book_recipes(&self, owner: &str, recipes: Vec<NamedRecipe>) -> Result<(), String> {
++        let changed: BTreeSet<Arc<str>> = recipes
++            .iter()
++            .map(|recipe| Arc::from(recipe.id.as_str()))
++            .collect();
++        let gone = BOOK
++            .write()
++            .unwrap_or_else(PoisonError::into_inner)
++            .replace(owner, recipes)?;
++        if gone.is_empty() && changed.is_empty() {
++            return Ok(());
++        }
++        for player in self.get_all_players() {
++            player.take_book_recipes(&gone);
++            let shown: Vec<_> = player
++                .book_recipes
++                .lock()
++                .unwrap_or_else(PoisonError::into_inner)
++                .intersection(&changed)
++                .cloned()
++                .collect();
++            player.send_book_recipes(shown.iter(), false, false);
++        }
++        Ok(())
++    }
++}
++
++impl Player {
++    /// Puts book recipes in this player's recipe book, until the player leaves. Nothing for
++    /// clients without one that plugins can fill. Fails if a name has no recipe.
++    pub fn give_book_recipes(
++        &self,
++        ids: &[String],
++        toast: bool,
++        highlight: bool,
++    ) -> Result<(), String> {
++        let ids: Vec<Arc<str>> = {
++            let book = BOOK.read().unwrap_or_else(PoisonError::into_inner);
++            ids.iter()
++                .map(|id| {
++                    let known = book.recipes.get_key_value(id.as_str());
++                    known
++                        .map(|(id, _)| id.clone())
++                        .ok_or_else(|| format!("no book recipe is called {id}"))
++                })
++                .collect::<Result<_, _>>()?
++        };
++        if !has_book(self) {
++            return Ok(());
++        }
++        self.book_recipes
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .extend(ids.iter().cloned());
++        self.send_book_recipes(ids.iter(), toast, highlight);
++        Ok(())
++    }
++
++    /// Takes book recipes out of this player's recipe book.
++    pub fn take_book_recipes<T: AsRef<str>>(&self, ids: &[T]) {
++        let taken: Vec<VarInt> = {
++            let book = BOOK.read().unwrap_or_else(PoisonError::into_inner);
++            let mut has = self
++                .book_recipes
++                .lock()
++                .unwrap_or_else(PoisonError::into_inner);
++            ids.iter()
++                .map(AsRef::as_ref)
++                .filter(|id| has.remove(*id))
++                .filter_map(|id| book.numbers.get(id).copied().map(VarInt))
++                .collect()
++        };
++        if !taken.is_empty() {
++            self.try_send_client_packet(&CRecipeBookRemove::new(&taken));
++        }
++    }
++
++    /// Shows a book recipe faded on the crafting grid this player has open. `false` if there is
++    /// no such recipe or the client has no recipe book.
++    #[must_use]
++    pub fn show_ghost_recipe(&self, id: &str) -> bool {
++        let recipe = BOOK
++            .read()
++            .unwrap_or_else(PoisonError::into_inner)
++            .recipes
++            .get(id)
++            .map(|(_, recipe)| recipe.clone());
++        let Some(recipe) = recipe.filter(|_| has_book(self)) else {
++            return false;
++        };
++        let screen = self
++            .current_screen_handler
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .clone();
++        let window_id = screen
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .sync_id();
++        self.try_send_client_packet(&CPlaceGhostDisplay {
++            window_id,
++            recipe: &recipe,
++        });
++        true
++    }
++
++    /// Sends the book recipes of this player again, after the server replaced the whole book.
++    pub(crate) fn resend_book_recipes(&self) {
++        let ids = self
++            .book_recipes
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .clone();
++        self.send_book_recipes(ids.iter(), false, false);
++    }
++
++    fn send_book_recipes<'a>(
++        &self,
++        ids: impl Iterator<Item = &'a Arc<str>>,
++        toast: bool,
++        highlight: bool,
++    ) {
++        let recipes = BOOK
++            .read()
++            .unwrap_or_else(PoisonError::into_inner)
++            .entries(ids);
++        if !recipes.is_empty() {
++            self.try_send_client_packet(&CRecipeBookEntries {
++                recipes: &recipes,
++                toast,
++                highlight,
++            });
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pumpkin_data::item::Item;
++    use pumpkin_data::item_stack::ItemStack;
++    use pumpkin_data::recipes::RecipeCategoryTypes;
++
++    fn recipe(id: &str, width: Option<u8>, slots: usize) -> NamedRecipe {
++        NamedRecipe {
++            id: id.into(),
++            recipe: BookRecipe {
++                width,
++                slots: vec![BookSlot::AnyOf(vec![&Item::STICK]); slots],
++                output: ItemStack::new(1, &Item::CAKE),
++                group: None,
++                category: RecipeCategoryTypes::Misc,
++            },
++            group: Some("cakes".into()),
++        }
++    }
++
++    #[test]
++    fn names_keep_their_numbers_and_come_back_from_them() {
++        let mut book = Book::default();
++        let gone = book.replace(
++            "a",
++            vec![recipe("a:one", Some(2), 4), recipe("a:two", None, 5)],
++        );
++        assert_eq!(gone, Ok(Vec::new()));
++        let two = book.numbers["a:two"];
++        assert_eq!(book.name_of(two).map(|name| &**name), Some("a:two"));
++        for of_the_game in [-65537, 0, 1, 1500, 65536, 65537 * 3] {
++            assert_eq!(book.name_of(of_the_game), None);
++        }
++
++        let gone = book.replace("a", vec![recipe("a:two", None, 1)]);
++        assert_eq!(gone, Ok(vec![Arc::from("a:one")]));
++        assert_eq!(book.numbers["a:two"], two);
++        let ids = [Arc::from("a:one"), Arc::from("a:two")];
++        let left = book.entries(ids.iter());
++        assert_eq!(left.len(), 1);
++        assert_eq!((left[0].0, left[0].1.group), (two, Some(FIRST_GROUP)));
++    }
++
++    #[test]
++    fn a_bad_list_changes_nothing() {
++        let mut book = Book::default();
++        book.replace("a", vec![recipe("a:one", None, 1)]).unwrap();
++        for bad in [
++            vec![recipe("a:one", None, 1)],
++            vec![recipe("b:x", None, 1), recipe("b:x", None, 1)],
++            vec![recipe("b:x", Some(2), 3)],
++            vec![recipe("b:x", Some(4), 4)],
++            vec![recipe("b:x", None, 10)],
++            vec![recipe("b:x", None, 0)],
++            vec![recipe("", None, 1)],
++        ] {
++            assert!(book.replace("b", bad).is_err());
++        }
++        assert_eq!(book.recipes.len(), 1);
++        assert_eq!(book.numbers.len(), 1);
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn a_player_keeps_the_recipes_until_the_plugin_drops_them()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use crate::entity::ai::test_support;
++        use pumpkin_data::dimension::Dimension;
++        use pumpkin_data::packet::CURRENT_MC_VERSION;
++        use pumpkin_protocol::MultiVersionJavaPacket;
++        use pumpkin_protocol::java::client::play::{CKeepAlive, CRecipeBookAdd};
++        use pumpkin_protocol::java::packet_decoder::TCPNetworkDecoder;
++        use pumpkin_protocol::ser::NetworkReadExt;
++
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let (player, peer) = test_support::java_sound_recipient(&server, &world, "Cook")?;
++        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer));
++
++        let ids = ["keep:one".to_owned(), "keep:two".to_owned()];
++        assert!(player.give_book_recipes(&ids, true, true).is_err());
++        let recipes = || ids.iter().map(|id| recipe(id, None, 1)).collect();
++        server.set_book_recipes("keeper", recipes())?;
++        player.give_book_recipes(&ids, true, true)?;
++        // The server starts the book again, which takes them from the client.
++        player.resend_book_recipes();
++        server.set_book_recipes("keeper", vec![recipe("keep:two", None, 2)])?;
++        server.set_book_recipes("keeper", Vec::new())?;
++        player.resend_book_recipes();
++        player.try_send_client_packet(&CKeepAlive::new(1));
++
++        let add = CRecipeBookAdd::to_id(CURRENT_MC_VERSION);
++        let remove = CRecipeBookRemove::to_id(CURRENT_MC_VERSION);
++        let packets =
++            test_support::read_java_packets_through_marker(&mut decoder, CURRENT_MC_VERSION, 1)
++                .await?;
++        let mut seen = Vec::new();
++        for packet in packets {
++            let mut payload = packet.payload.as_ref();
++            if packet.id == add {
++                seen.push(("add", payload.get_var_int()?.0, *payload.last().unwrap()));
++            } else if packet.id == remove {
++                seen.push(("remove", payload.get_var_int()?.0, 0));
++            }
++        }
++        // Never with the flag that replaces the book, which is the last byte.
++        let wanted = [
++            ("add", 2, 0),
++            ("add", 2, 0),
++            ("remove", 1, 0),
++            ("add", 1, 0),
++            ("remove", 1, 0),
++        ];
++        assert_eq!(seen, wanted);
++        server.shutdown().await;
++        Ok(())
++    }
++}
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 7b0926163..94ac4a780 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -6315,6 +6315,7 @@ impl World {
+             if let Ok(data) = java_client.serialize_packet(&add_packet) {
+                 java_client.send_packet_now(data).await;
+             }
++            player.resend_book_recipes();
+         }
+         self.announce_player_join(player, server).await;
+     }
+diff --git a/crates/pumpkin-inventory/src/crafting/grid_fill.rs b/crates/pumpkin-inventory/src/crafting/grid_fill.rs
+new file mode 100644
+index 000000000..3ac7f0a27
+--- /dev/null
++++ b/crates/pumpkin-inventory/src/crafting/grid_fill.rs
+@@ -0,0 +1,396 @@
++//! Moves the ingredients of a recipe from the inventory of a player to the crafting grid they have
++//! open, like a click in the recipe book, for recipes that tell whole stacks apart.
++
++use std::sync::PoisonError;
++
++use pumpkin_data::item_stack::ItemStack;
++
++use crate::crafting::crafting_screen_handler::CraftingTableScreenHandler;
++use crate::player::player_inventory::PlayerInventory;
++use crate::player::player_screen_handler::PlayerScreenHandler;
++use crate::screen_handler::ScreenHandler;
++
++/// What came of [`fill_open_grid`].
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum GridFill {
++    /// The ingredients are on the grid.
++    Placed,
++    /// The player lacks something. What was on the grid went back to the inventory.
++    Missing,
++    /// Nothing moved: no crafting grid that `layout` fits is open, there is no room for what is on
++    /// it, or one more of each does not fit.
++    Nothing,
++}
++
++/// The width of the crafting grid `screen` has, if it has one.
++fn side_of(screen: &dyn ScreenHandler) -> Option<usize> {
++    if screen.as_any().is::<CraftingTableScreenHandler>() {
++        Some(3)
++    } else if screen.as_any().is::<PlayerScreenHandler>() {
++        Some(2)
++    } else {
++        None
++    }
++}
++
++/// The width of the crafting grid `screen` has and its slots row by row.
++#[must_use]
++pub fn open_grid(screen: &dyn ScreenHandler) -> Option<(usize, Vec<ItemStack>)> {
++    let side = side_of(screen)?;
++    // Slot 0 is the result.
++    let grid = screen.get_behaviour().slots[1].get_inventory();
++    Some((
++        side,
++        (0..side * side).map(|slot| grid.get_stack(slot)).collect(),
++    ))
++}
++
++/// Puts on the grid of `screen` enough for one craft, one more when it is already there, or with
++/// `most` as many as the player has.
++///
++/// `layout` says which of `accepted` goes on each slot, row by row. `accepted` holds the stacks
++/// that can stand for an ingredient: the count is not looked at, the components are.
++pub fn fill_open_grid(
++    screen: &mut dyn ScreenHandler,
++    inventory: &PlayerInventory,
++    layout: &[Option<usize>],
++    accepted: &[Vec<ItemStack>],
++    most: bool,
++) -> GridFill {
++    let Some((_, before)) = open_grid(screen) else {
++        return GridFill::Nothing;
++    };
++    if layout.len() != before.len()
++        || layout.iter().flatten().next().is_none()
++        || layout
++            .iter()
++            .flatten()
++            .any(|&ingredient| ingredient >= accepted.len())
++    {
++        return GridFill::Nothing;
++    }
++    let wants: Vec<Option<&[ItemStack]>> = layout
++        .iter()
++        .map(|slot| slot.map(|ingredient| accepted[ingredient].as_slice()))
++        .collect();
++    let mut grid = before.clone();
++    let filled = {
++        // Held from the look to the move, so nothing is picked up or dropped in between.
++        let mut backpack = inventory
++            .main_inventory
++            .write()
++            .unwrap_or_else(PoisonError::into_inner);
++        fill(&mut grid, &mut backpack[..], &wants, most)
++    };
++    if filled == GridFill::Nothing {
++        return filled;
++    }
++
++    let table = screen.get_behaviour().slots[1].get_inventory();
++    let changed: Vec<usize> = (0..grid.len())
++        .filter(|&slot| !grid[slot].are_equal(&before[slot]))
++        .collect();
++    for &slot in &changed {
++        table.set_stack(slot, grid[slot].clone());
++        // Each slot the screen sees change works the result out again. Once is enough, with the
++        // grid complete.
++        if changed.last() != Some(&slot) {
++            screen.get_behaviour_mut().tracked_stacks[slot + 1] = grid[slot].clone();
++        }
++    }
++    screen.send_content_updates();
++    filled
++}
++
++/// One kind of stack the player has: whatever stacks with it counts together.
++struct Kind {
++    sample: ItemStack,
++    total: usize,
++}
++
++fn fill(
++    grid: &mut [ItemStack],
++    backpack: &mut [ItemStack],
++    wants: &[Option<&[ItemStack]>],
++    most: bool,
++) -> GridFill {
++    let mut pool = backpack.to_vec();
++    if !grid.iter().all(|stack| put_away(stack.clone(), &mut pool)) {
++        return GridFill::Nothing;
++    }
++    let mut kinds: Vec<Kind> = Vec::new();
++    for stack in pool.iter().filter(|stack| !stack.is_empty()) {
++        let count = usize::from(stack.item_count);
++        match kinds
++            .iter_mut()
++            .find(|kind| kind.sample.are_items_and_components_equal(stack))
++        {
++            Some(kind) => kind.total += count,
++            None => kinds.push(Kind {
++                sample: stack.clone(),
++                total: count,
++            }),
++        }
++    }
++    let takes = |want: &[ItemStack], stack: &ItemStack| {
++        want.iter()
++            .any(|accepted| accepted.are_items_and_components_equal(stack))
++    };
++    // For each slot to fill, the kinds that can go there.
++    let cells: Vec<(usize, Vec<usize>)> = wants
++        .iter()
++        .enumerate()
++        .filter_map(|(slot, want)| {
++            let want = (*want)?;
++            let fits = (0..kinds.len()).filter(|&kind| takes(want, &kinds[kind].sample));
++            Some((slot, fits.collect()))
++        })
++        .collect();
++
++    let Some(one) = assign(&kinds, &cells, 1) else {
++        backpack.clone_from_slice(&pool);
++        grid.fill(ItemStack::EMPTY.clone());
++        return GridFill::Missing;
++    };
++    let already_there = wants.iter().zip(grid.iter()).all(|(want, stack)| {
++        want.map_or_else(
++            || stack.is_empty(),
++            |want| !stack.is_empty() && takes(want, stack),
++        )
++    });
++    let (amount, seats) = if most {
++        // What there is enough for goes down as the amount goes up.
++        let (mut enough, mut too_many, mut seats) = (1, usize::from(u8::MAX) + 1, one);
++        while too_many - enough > 1 {
++            let half = enough.midpoint(too_many);
++            if let Some(found) = assign(&kinds, &cells, half) {
++                (enough, seats) = (half, found);
++            } else {
++                too_many = half;
++            }
++        }
++        (enough, seats)
++    } else if already_there {
++        let least = cells
++            .iter()
++            .map(|(slot, _)| usize::from(grid[*slot].item_count))
++            .min()
++            .unwrap_or(0);
++        let Some(seats) = assign(&kinds, &cells, least + 1) else {
++            return GridFill::Nothing;
++        };
++        (least + 1, seats)
++    } else {
++        (1, one)
++    };
++
++    grid.fill(ItemStack::EMPTY.clone());
++    for ((slot, _), kind) in cells.iter().zip(seats) {
++        let sample = &kinds[kind].sample;
++        let mut missing = amount as u8;
++        for stack in &mut pool {
++            if missing == 0 {
++                break;
++            }
++            if !stack.is_empty() && stack.are_items_and_components_equal(sample) {
++                missing -= stack.split(missing.min(stack.item_count)).item_count;
++            }
++        }
++        grid[*slot] = sample.copy_with_count(amount as u8);
++    }
++    backpack.clone_from_slice(&pool);
++    GridFill::Placed
++}
++
++/// A kind for each cell so that there is `amount` for every one, or `None`.
++fn assign(kinds: &[Kind], cells: &[(usize, Vec<usize>)], amount: usize) -> Option<Vec<usize>> {
++    let room: Vec<usize> = kinds
++        .iter()
++        .map(|kind| {
++            if usize::from(kind.sample.get_max_stack_size()) < amount {
++                0
++            } else {
++                kind.total / amount
++            }
++        })
++        .collect();
++    let mut seats = vec![None; cells.len()];
++    for cell in 0..cells.len() {
++        if !seat(
++            cell,
++            cells,
++            &room,
++            &mut seats,
++            &mut vec![false; kinds.len()],
++        ) {
++            return None;
++        }
++    }
++    seats.into_iter().collect()
++}
++
++/// Finds a kind for `cell`, moving the cells already seated if that makes room.
++fn seat(
++    cell: usize,
++    cells: &[(usize, Vec<usize>)],
++    room: &[usize],
++    seats: &mut [Option<usize>],
++    tried: &mut [bool],
++) -> bool {
++    for &kind in &cells[cell].1 {
++        if std::mem::replace(&mut tried[kind], true) {
++            continue;
++        }
++        let there: Vec<usize> = (0..seats.len())
++            .filter(|&other| seats[other] == Some(kind))
++            .collect();
++        if there.len() < room[kind]
++            || (room[kind] > 0
++                && there
++                    .into_iter()
++                    .any(|other| seat(other, cells, room, seats, tried)))
++        {
++            seats[cell] = Some(kind);
++            return true;
++        }
++    }
++    false
++}
++
++/// Puts `stack` with others of its kind and then in an empty slot. `false` when it does not fit.
++fn put_away(mut stack: ItemStack, slots: &mut [ItemStack]) -> bool {
++    if stack.is_empty() {
++        return true;
++    }
++    let max = stack.get_max_stack_size();
++    for slot in slots.iter_mut() {
++        if !slot.is_empty() && slot.are_items_and_components_equal(&stack) {
++            let moved = max.saturating_sub(slot.item_count).min(stack.item_count);
++            slot.item_count += moved;
++            stack.item_count -= moved;
++            if stack.item_count == 0 {
++                return true;
++            }
++        }
++    }
++    slots
++        .iter_mut()
++        .find(|slot| slot.is_empty())
++        .is_some_and(|slot| {
++            *slot = stack;
++            true
++        })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pumpkin_data::data_component_impl::CustomNameImpl;
++    use pumpkin_data::item::Item;
++    use pumpkin_util::text::TextComponent;
++
++    fn named(item: &'static Item, count: u8, name: &str) -> ItemStack {
++        let mut stack = ItemStack::new(count, item);
++        stack.set_data_component(CustomNameImpl {
++            name: TextComponent::text(name.to_owned()),
++        });
++        stack
++    }
++
++    fn empty(count: usize) -> Vec<ItemStack> {
++        vec![ItemStack::EMPTY.clone(); count]
++    }
++
++    fn counts(stacks: &[ItemStack]) -> Vec<u8> {
++        stacks.iter().map(|stack| stack.item_count).collect()
++    }
++
++    #[test]
++    fn components_tell_the_ingredients_apart() {
++        let plain = ItemStack::new(1, &Item::IRON_INGOT);
++        let steel = named(&Item::IRON_INGOT, 1, "steel");
++        let mut backpack = vec![
++            ItemStack::new(5, &Item::IRON_INGOT),
++            named(&Item::IRON_INGOT, 3, "steel"),
++        ];
++        let mut grid = empty(4);
++        let (steel, plain) = (vec![steel], vec![plain]);
++        let wants = [Some(&steel[..]), None, Some(&plain[..]), Some(&steel[..])];
++        assert_eq!(
++            fill(&mut grid, &mut backpack, &wants, false),
++            GridFill::Placed
++        );
++        assert_eq!(counts(&grid), [1, 0, 1, 1]);
++        assert!(grid[0].are_items_and_components_equal(&steel[0]));
++        assert_eq!(counts(&backpack), [4, 1]);
++
++        // One more of each needs two of steel, and only one is left.
++        assert_eq!(
++            fill(&mut grid, &mut backpack, &wants, false),
++            GridFill::Nothing
++        );
++        assert_eq!(counts(&grid), [1, 0, 1, 1]);
++        assert_eq!(counts(&backpack), [4, 1]);
++    }
++
++    #[test]
++    fn what_is_missing_empties_the_grid() {
++        let stick = vec![ItemStack::new(1, &Item::STICK)];
++        let mut backpack = empty(2);
++        let mut grid = vec![ItemStack::new(7, &Item::DIRT), ItemStack::EMPTY.clone()];
++        let wants = [Some(&stick[..]), None];
++        assert_eq!(
++            fill(&mut grid, &mut backpack, &wants, true),
++            GridFill::Missing
++        );
++        assert_eq!(counts(&grid), [0, 0]);
++        assert_eq!(counts(&backpack), [7, 0]);
++    }
++
++    #[test]
++    fn a_choice_is_undone_when_another_slot_needs_the_stack() {
++        // The first slot takes either plank, the second only oak.
++        let oak = ItemStack::new(1, &Item::OAK_PLANKS);
++        let birch = ItemStack::new(1, &Item::BIRCH_PLANKS);
++        let (either, only_oak) = (vec![oak.clone(), birch], vec![oak]);
++        let mut backpack = vec![
++            ItemStack::new(8, &Item::OAK_PLANKS),
++            ItemStack::new(6, &Item::BIRCH_PLANKS),
++        ];
++        let mut grid = empty(2);
++        let wants = [Some(&either[..]), Some(&only_oak[..])];
++        assert_eq!(
++            fill(&mut grid, &mut backpack, &wants, true),
++            GridFill::Placed
++        );
++        assert_eq!(counts(&grid), [6, 6]);
++        assert_eq!(grid[0].item.id, Item::BIRCH_PLANKS.id);
++        assert_eq!(counts(&backpack), [2, 0]);
++    }
++
++    #[test]
++    fn nothing_moves_without_room_for_what_is_on_the_grid() {
++        let stick = vec![ItemStack::new(1, &Item::STICK)];
++        let mut backpack = vec![ItemStack::new(64, &Item::STICK)];
++        let mut grid = vec![ItemStack::new(1, &Item::DIRT)];
++        let wants = [Some(&stick[..])];
++        assert_eq!(
++            fill(&mut grid, &mut backpack, &wants, false),
++            GridFill::Nothing
++        );
++        assert_eq!((counts(&grid), counts(&backpack)), (vec![1], vec![64]));
++    }
++
++    #[test]
++    fn most_stops_at_the_size_of_a_stack() {
++        let pearl = vec![ItemStack::new(1, &Item::ENDER_PEARL)];
++        let mut backpack = vec![ItemStack::new(16, &Item::ENDER_PEARL); 4];
++        let mut grid = empty(1);
++        let wants = [Some(&pearl[..])];
++        assert_eq!(
++            fill(&mut grid, &mut backpack, &wants, true),
++            GridFill::Placed
++        );
++        assert_eq!(counts(&grid), [16]);
++    }
++}
+diff --git a/crates/pumpkin-inventory/src/crafting/mod.rs b/crates/pumpkin-inventory/src/crafting/mod.rs
+index 08ea0d0ce..fc9a2cc6d 100644
+--- a/crates/pumpkin-inventory/src/crafting/mod.rs
++++ b/crates/pumpkin-inventory/src/crafting/mod.rs
+@@ -7,6 +7,7 @@
+ 
+ pub mod crafting_inventory;
+ pub mod crafting_screen_handler;
++pub mod grid_fill;
+ pub mod grid_hook;
+ pub mod recipe_provider;
+ pub mod recipes;
+diff --git a/crates/pumpkin-plugin-api/src/events.rs b/crates/pumpkin-plugin-api/src/events.rs
+index 2e3906491..4fba4d5d7 100644
+--- a/crates/pumpkin-plugin-api/src/events.rs
++++ b/crates/pumpkin-plugin-api/src/events.rs
+@@ -51,13 +51,22 @@ impl fmt::Display for EventAccessError {
+ 
+ impl std::error::Error for EventAccessError {}
+ 
++/// How a kind of event is registered
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum EventId {
++    /// A case of the WIT `event-type`
++    Type(EventType),
++    /// The name of an event that came after them
++    Named(&'static str),
++}
++
+ /// A kind of event the host can dispatch, implemented by the WIT record for that event
+ ///
+ /// Every record in the WIT `event` resource has an implementation, so you name an event by its
+ /// record: `EventHandler<PlayerChatEvent>`
+ pub trait EventKind: Sized {
+     /// The discriminant the host uses to identify this event when a handler is registered
+-    const EVENT_TYPE: EventType;
++    const EVENT: EventId;
+ 
+     /// Reads this kind of record from the event
+     ///
+@@ -254,7 +263,18 @@ impl Context {
+             handler,
+             _kind: PhantomData::<fn() -> E>,
+         }));
+-        self.register_event(id, E::EVENT_TYPE, event_priority, blocking);
++        match E::EVENT {
++            EventId::Type(event) => self.register_event(id, event, event_priority, blocking),
++            EventId::Named(event) => {
++                // Only a server older than this SDK does not know it, and that one has no
++                // `register-named-event` to load the plugin with.
++                if let Err(error) =
++                    self.register_named_event(id, event, event_priority, blocking)
++                {
++                    tracing::error!("{error}");
++                }
++            }
++        }
+         id
+     }
+ }
+@@ -349,12 +369,29 @@ macro_rules! event_kinds {
+     (
+         by_value { $($vrecord:ident => $vvariant:ident, $vget:ident, $vset:ident;)* }
+         by_ref { $($rrecord:ident => $rvariant:ident, $rget:ident, $rset:ident;)* }
++        named { $($nrecord:ident => $name:literal, $nget:ident, $nset:ident;)* }
+     ) => {
++        $(
++            pub use crate::host::event::$nrecord;
++
++            impl EventKind for $nrecord {
++                const EVENT: EventId = EventId::Named($name);
++
++                fn get(event: &Event) -> Result<Self, EventAccessError> {
++                    event.$nget().map_err(|()| EventAccessError)
++                }
++
++                fn set(self, event: &Event) -> Result<(), EventAccessError> {
++                    event.$nset(self).map_err(|()| EventAccessError)
++                }
++            }
++        )*
++
+         $(
+             pub use crate::host::event::$vrecord;
+ 
+             impl EventKind for $vrecord {
+-                const EVENT_TYPE: EventType = EventType::$vvariant;
++                const EVENT: EventId = EventId::Type(EventType::$vvariant);
+ 
+                 fn get(event: &Event) -> Result<Self, EventAccessError> {
+                     event.$vget().map_err(|()| EventAccessError)
+@@ -370,7 +407,7 @@ macro_rules! event_kinds {
+             pub use crate::host::event::$rrecord;
+ 
+             impl EventKind for $rrecord {
+-                const EVENT_TYPE: EventType = EventType::$rvariant;
++                const EVENT: EventId = EventId::Type(EventType::$rvariant);
+ 
+                 fn get(event: &Event) -> Result<Self, EventAccessError> {
+                     event.$rget().map_err(|()| EventAccessError)
+@@ -384,7 +421,7 @@ macro_rules! event_kinds {
+ 
+         #[cfg(test)]
+         pub(super) const KIND_GETTERS: &[&str] =
+-            &[$(stringify!($vget),)* $(stringify!($rget),)*];
++            &[$(stringify!($vget),)* $(stringify!($rget),)* $(stringify!($nget),)*];
+     };
+ }
+ 
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index 1182f6ac6..e2ec5d3ed 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -10,10 +10,13 @@
+ //!
+ //! - Pass by value: covers records with a player or entity as well as plain `Copy` ones.
+ //!
++//! New events go in the third section, by name and by value: a case more in `event-type` would stop
++//! the plugins built before it from loading.
++//!
+ //! If a record changes in a way that flips this, the compiler reports a mismatch on its line and the
+ //! line needs to swap sections.
+ 
+-use super::{Event, EventAccessError, EventKind, EventType};
++use super::{Event, EventAccessError, EventId, EventKind, EventType};
+ 
+ event_kinds! {
+     by_value {
+@@ -328,4 +331,7 @@ event_kinds! {
+         PotionSplashEvent => PotionSplash, get_potion_splash, set_potion_splash;
+         RaidStopEvent => RaidStop, get_raid_stop, set_raid_stop;
+     }
++    named {
++        PlayerPickBlockEvent => "player-pick-block", get_player_pick_block, set_player_pick_block;
++    }
+ }
+diff --git a/crates/pumpkin-plugin-api/src/recipe.rs b/crates/pumpkin-plugin-api/src/recipe.rs
+index fdee87bb6..12c1da88c 100644
+--- a/crates/pumpkin-plugin-api/src/recipe.rs
++++ b/crates/pumpkin-plugin-api/src/recipe.rs
+@@ -78,7 +78,7 @@
+ use std::collections::HashMap;
+ 
+ pub use crate::wit::pumpkin::plugin::recipe::{
+-    CookingRecipe, CookingType, Ingredient as WitIngredient, RecipeCategory, RecipeManager,
++    BookRecipe, BookSlot, CookingRecipe, GridFill, OpenCraftingGrid, CookingType, Ingredient as WitIngredient, RecipeCategory, RecipeManager,
+     ShapedRecipe, ShapelessRecipe,
+ };
+ use crate::{Context, ItemStack, Server};
+diff --git a/crates/pumpkin-plugin-wit/v0.2/context.wit b/crates/pumpkin-plugin-wit/v0.2/context.wit
+index 57d2643d0..cfb274a0a 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/context.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/context.wit
+@@ -62,6 +62,11 @@ interface context {
+         ///   handler may suspend
+         register-event: func(handler-id: u32, event-type: event-type, event-priority: event-priority, blocking: bool);
+ 
++        /// Like `register-event`, for the events that are not in `event-type`. `event` is the name
++        /// of the record without `-event`: `player-pick-block`. Fails on a name this server does
++        /// not know.
++        register-named-event: func(handler-id: u32, event: string, event-priority: event-priority, blocking: bool) -> result<_, string>;
++
+         /// Like `register-event` for `packet-received-event`, but only the Java play packets
+         /// named cross into the plugin: the cases of `serverbound-packet` without the `s-`, such
+         /// as `use-item-on`. Bedrock packets never reach this handler. Fails on an unknown name.
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index 51902d3c3..f7c6b61cc 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -1520,6 +1520,15 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// A player picks a block (the middle button). `item` is what the player gets: replace it for
++    /// a block that is drawn as another. Register it with `register-named-event`.
++    record player-pick-block-event {
++        player: player,
++        block-pos: block-pos,
++        item: item-stack,
++        cancelled: bool
++    }
++
+     record player-recipe-book-click-event {
+         player: player,
+         recipe-id: string,
+@@ -3562,6 +3571,9 @@ interface event {
+         get-player-pickup-arrow: func() -> result<player-pickup-arrow-event>;
+         set-player-pickup-arrow: func(data: player-pickup-arrow-event) -> result;
+ 
++        get-player-pick-block: func() -> result<player-pick-block-event>;
++        set-player-pick-block: func(data: player-pick-block-event) -> result;
++
+         get-player-recipe-book-click: func() -> result<player-recipe-book-click-event>;
+         set-player-recipe-book-click: func(data: player-recipe-book-click-event) -> result;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/player.wit b/crates/pumpkin-plugin-wit/v0.2/player.wit
+index e5bf597d1..f4aa12290 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/player.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/player.wit
+@@ -3,7 +3,8 @@
+ interface player {
+     use common.{profile-property, hand, position, game-mode, block-pos};
+     use item-stack.{item-stack};
+-    use %world.{%world, entity, ray-trace-block-result, ray-trace-entity-result, equipment-slot};
++    use recipe.{open-crafting-grid, grid-fill};
++    use %world.{%world, entity, ray-trace-block-result, ray-trace-entity-result, equipment-slot, block-direction};
+     use permission.{permission-level};
+     use text.{text-component};
+     use gui.{gui};
+@@ -1087,6 +1088,39 @@ interface player {
+         /// Drops the item currently held in the player's main hand into the world.
+         /// If `drop-all` is true, drops the entire stack; otherwise drops a single item.
+         drop-held-item: async func (drop-all: bool);
++        /// Puts recipes of `server.set-book-recipes` in the recipe book of this player, until the
++        /// player leaves. With `toast` the corner of the screen tells that there are new recipes;
++        /// with `highlight` they stand out until the player looks at them, which fires
++        /// `player-recipe-discover-event`. A click fires `player-recipe-book-click-event`. Does
++        /// nothing for Bedrock and for Java before 1.21.2. Fails on an id that has no recipe.
++        give-book-recipes: func(ids: list<string>, toast: bool, highlight: bool) -> result<_, string>;
++        /// Takes recipes of `server.set-book-recipes` out of the recipe book of this player.
++        take-book-recipes: func(ids: list<string>);
++        /// Shows a recipe of `server.set-book-recipes` faded on the crafting grid this player has
++        /// open, to tell what it takes. `false` if there is no such recipe, or for the clients
++        /// `give-book-recipes` does nothing for.
++        show-ghost-recipe: async func(id: string) -> bool;
++        /// The crafting grid this player has open, if any.
++        get-crafting-grid: async func() -> option<open-crafting-grid>;
++        /// Moves ingredients from the inventory to the crafting grid this player has open, like a
++        /// click in the recipe book: enough for one craft, one more when they are already there,
++        /// or with `most` as many as the player has. `layout` says which of `accepted` goes on
++        /// each slot, row by row. `accepted` has the stacks that can stand for each ingredient:
++        /// their components must be the same, their count is not looked at.
++        fill-crafting-grid: async func(layout: list<option<u8>>, accepted: list<list<item-stack>>, most: bool) -> grid-fill;
++        /// Uses the item in `hand` like a right click in the air: eats, draws a bow, raises a
++        /// shield, throws. For a click that a Java client keeps to itself because the block it
++        /// aims at reacts to clicks, such as the note block under a custom block. Fires the events
++        /// of a click, `player-interact-event` included, so a handler of it must not answer its
++        /// own click. `false` for a player on Bedrock, whose client has no such gap.
++        use-held-item: async func(hand: hand) -> bool;
++        /// Right clicks the block at `position` with the item in `hand`, which places a block
++        /// against `face`, for one. `cursor` is where on the block, each from 0 to 1. Fires the
++        /// events of a click. `false` for a player on Bedrock, a block out of reach, or one that
++        /// does not fit there.
++        use-held-item-on: async func(position: block-pos, face: block-direction, cursor: tuple<f32, f32, f32>, hand: hand) -> bool;
++        /// Whether the player is eating, drinking, drawing a bow, blocking or the like.
++        is-using-item: func() -> bool;
+         /// Drops the specified item stack from the player's eye position into the world.
+         drop-item: async func (item: item-stack);
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/recipe.wit b/crates/pumpkin-plugin-wit/v0.2/recipe.wit
+index db269c205..ae9e2ace4 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/recipe.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/recipe.wit
+@@ -74,6 +74,51 @@ interface recipe {
+         campfire,
+     }
+ 
++    /// What a recipe of the recipe book shows in one slot.
++    variant book-slot {
++        empty,
++        /// Any of these items, in turn.
++        items(ingredient),
++        /// This very stack, components included. To tell whether the player can make the recipe,
++        /// the client only looks at the item it is drawn on.
++        %stack(item-stack),
++    }
++
++    /// A recipe to show in the recipe book of the Java players a plugin chooses. It does not make
++    /// anything: a handler of `grid-craft-event` does.
++    record book-recipe {
++        /// Your name for it, such as `my-plugin:press`. The recipe book events have it as
++        /// `recipe-id`.
++        id: string,
++        /// The width of the grid of a shaped recipe; `none` if the order does not matter.
++        width: option<u8>,
++        /// One to nine, row by row in a shaped recipe.
++        slots: list<book-slot>,
++        output: item-stack,
++        /// Recipes of the same group share one place in the book.
++        group: option<string>,
++        /// The tab; `food` and `blocks` are `misc` and `building` here.
++        category: recipe-category,
++    }
++
++    /// The crafting grid a player has open: the table, or the 2x2 one of the inventory.
++    record open-crafting-grid {
++        /// 3 or 2.
++        width: u8,
++        /// Row by row.
++        slots: list<option<item-stack>>,
++    }
++
++    enum grid-fill {
++        /// The ingredients are on the grid.
++        placed,
++        /// The player lacks something. What was on the grid went back to the inventory.
++        missing,
++        /// Nothing moved: no crafting grid of that size is open, there is no room for what is on
++        /// it, or one more of each does not fit.
++        nothing,
++    }
++
+     /// Common interface for registering recipes.
+     resource recipe-manager {
+         /// Registers a shaped crafting recipe.
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index 966a3cf73..414569d4c 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -6,7 +6,7 @@ interface server {
+     use %world.{%world, generator-phases};
+     use text.{text-component};
+     use uuid.{uuid};
+-    use recipe.{recipe-manager};
++    use recipe.{recipe-manager, book-recipe};
+     use enchantments.{enchantment-manager, custom-enchantment};
+     use permission.{permission, permission-level};
+     use advancement.{advancement-info, custom-advancement};
+@@ -247,6 +247,16 @@ interface server {
+         undone: option<string>,
+     }
+ 
++    record join-bedrock-pack {
++        /// A `.mcpack` or `.zip` file, by its path in the data folder of this plugin. It is read
++        /// again for each player who downloads it, so write a new pack to another file.
++        path: string,
++        /// The key of an encrypted pack.
++        content-key: option<string>,
++        /// The sub pack to use, by its folder name.
++        sub-pack: option<string>,
++    }
++
+     record join-resource-pack {
+         url: string,
+         hash: string,
+@@ -359,6 +369,21 @@ interface server {
+         /// `hash` is its SHA-1 in hex.
+         set-join-resource-pack: func(pack: option<join-resource-pack>);
+ 
++        /// The Bedrock resource packs offered to players who join from now on, first the one that
++        /// wins; an empty list offers none. Replaces the ones of the configuration. The id and the
++        /// version come from the manifest of each pack. Clients keep a pack by both, so a pack
++        /// that changes needs another version. With `forced`, who refuses them cannot join.
++        set-join-bedrock-packs: async func(packs: list<join-bedrock-pack>, forced: bool) -> result<_, string>;
++
++        /// `context.register-custom-items`, for items that change while the server runs.
++        register-custom-items: async func(namespace: string, items: list<tuple<string, item-stack>>) -> result<_, string>;
++
++        /// The recipes this plugin can put in the recipe book of players, with
++        /// `player.give-book-recipes`. Replaces its earlier ones: the players who have one of them
++        /// see it change, or lose it if it is gone. Fails, changing nothing, on a grid that does
++        /// not exist, a slot nothing fits, or an id another plugin has. Dropped when it unloads.
++        set-book-recipes: async func(recipes: list<book-recipe>) -> result<_, string>;
++
+         /// Asks whether `player` may build at `position` of `target-world`. Plugins that protect
+         /// land answer by handling `player-build-check-event`; with none, the answer is yes.
+         may-build: async func(player: borrow<player>, target-world: borrow<%world>, position: block-pos) -> bool;
+diff --git a/crates/pumpkin-protocol/src/java/client/play/mod.rs b/crates/pumpkin-protocol/src/java/client/play/mod.rs
+index c58a0cd5b..eda68db8b 100644
+--- a/crates/pumpkin-protocol/src/java/client/play/mod.rs
++++ b/crates/pumpkin-protocol/src/java/client/play/mod.rs
+@@ -63,6 +63,7 @@ mod player_remove;
+ mod player_spawn_data;
+ mod player_spawn_position;
+ mod recipe_book_add;
++mod recipe_book_entries;
+ mod recipe_book_settings;
+ mod remove_entities;
+ mod remove_mob_effect;
+@@ -173,6 +174,7 @@ pub use player_remove::*;
+ pub use player_spawn_data::*;
+ pub use player_spawn_position::*;
+ pub use recipe_book_add::*;
++pub use recipe_book_entries::*;
+ pub use recipe_book_settings::*;
+ pub use remove_entities::*;
+ pub use remove_mob_effect::*;
+diff --git a/crates/pumpkin-protocol/src/java/client/play/recipe_book_add.rs b/crates/pumpkin-protocol/src/java/client/play/recipe_book_add.rs
+index 0c4d8642e..4c8a50862 100644
+--- a/crates/pumpkin-protocol/src/java/client/play/recipe_book_add.rs
++++ b/crates/pumpkin-protocol/src/java/client/play/recipe_book_add.rs
+@@ -14,16 +14,16 @@ use crate::codec::item_stack_seralizer::ItemStackTemplateSerializer;
+ use crate::{ClientPacket, VarInt, WritingError, ser::NetworkWriteExt};
+ 
+ // Recipe Display type IDs
+-const RECIPE_DISPLAY_SHAPELESS: i32 = 0;
+-const RECIPE_DISPLAY_SHAPED: i32 = 1;
++pub(super) const RECIPE_DISPLAY_SHAPELESS: i32 = 0;
++pub(super) const RECIPE_DISPLAY_SHAPED: i32 = 1;
+ const RECIPE_DISPLAY_FURNACE: i32 = 2;
+ 
+ // Slot Display base type IDs (26.2)
+ const SLOT_DISPLAY_EMPTY: u32 = 0;
+ const SLOT_DISPLAY_ANY_FUEL: u32 = 1;
+ const SLOT_DISPLAY_ITEM: u32 = 4;
+-const SLOT_DISPLAY_ITEM_STACK: u32 = 5;
+-const SLOT_DISPLAY_COMPOSITE: u32 = 10;
++pub(super) const SLOT_DISPLAY_ITEM_STACK: u32 = 5;
++pub(super) const SLOT_DISPLAY_COMPOSITE: u32 = 10;
+ 
+ const ENTRY_FLAG_NOTIFICATION: u8 = 0x01;
+ const ENTRY_FLAG_HIGHLIGHT: u8 = 0x02;
+@@ -61,7 +61,7 @@ impl<'a> CRecipeBookAdd<'a> {
+     }
+ }
+ 
+-fn write_item_slot_display(
++pub(super) fn write_item_slot_display(
+     write: &mut impl Write,
+     item: &Item,
+     _version: JavaMinecraftVersion,
+@@ -88,7 +88,7 @@ fn write_item_stack_slot_display(
+     ItemStackTemplateSerializer::from(stack).write_with_version(write, &version)
+ }
+ 
+-fn write_empty_slot_display(
++pub(super) fn write_empty_slot_display(
+     write: &mut impl Write,
+     _version: JavaMinecraftVersion,
+ ) -> Result<(), WritingError> {
+@@ -104,7 +104,7 @@ fn write_any_fuel_slot_display(
+     Ok(())
+ }
+ 
+-fn resolve_item_tag(tag: &str, version: JavaMinecraftVersion) -> Option<Vec<&'static Item>> {
++pub(super) fn resolve_item_tag(tag: &str, version: JavaMinecraftVersion) -> Option<Vec<&'static Item>> {
+     let tag = tag.strip_prefix('#').unwrap_or(tag);
+     let full_tag = if tag.contains(':') {
+         Cow::Borrowed(tag)
+@@ -275,7 +275,7 @@ fn write_result_slot_display(
+     Ok(())
+ }
+ 
+-fn write_optional_var_int(write: &mut impl Write, value: Option<i32>) -> Result<(), WritingError> {
++pub(super) fn write_optional_var_int(write: &mut impl Write, value: Option<i32>) -> Result<(), WritingError> {
+     let encoded = value.map_or(Ok(0), |v| {
+         v.checked_add(1)
+             .ok_or_else(|| WritingError::Message(format!("group id {v} overflow")))
+@@ -283,7 +283,7 @@ fn write_optional_var_int(write: &mut impl Write, value: Option<i32>) -> Result<
+     write.write_var_int(&VarInt(encoded))?;
+     Ok(())
+ }
+-const fn entry_flags(replace: bool, notification: bool, highlight: bool) -> u8 {
++pub(super) const fn entry_flags(replace: bool, notification: bool, highlight: bool) -> u8 {
+     if replace {
+         return 0;
+     }
+@@ -295,7 +295,7 @@ const fn entry_flags(replace: bool, notification: bool, highlight: bool) -> u8 {
+     }) | (if highlight { ENTRY_FLAG_HIGHLIGHT } else { 0 })
+ }
+ 
+-const fn crafting_category(cat: &RecipeCategoryTypes) -> i32 {
++pub(super) const fn crafting_category(cat: &RecipeCategoryTypes) -> i32 {
+     match cat {
+         RecipeCategoryTypes::Equipment => CATEGORY_CRAFTING_EQUIPMENT,
+         RecipeCategoryTypes::Building | RecipeCategoryTypes::Blocks => CATEGORY_CRAFTING_BUILDING,
+diff --git a/crates/pumpkin-protocol/src/java/client/play/recipe_book_entries.rs b/crates/pumpkin-protocol/src/java/client/play/recipe_book_entries.rs
+new file mode 100644
+index 000000000..7fad2bfed
+--- /dev/null
++++ b/crates/pumpkin-protocol/src/java/client/play/recipe_book_entries.rs
+@@ -0,0 +1,263 @@
++//! Recipes of the server's own choosing in the recipe book of a player, whose slots show whole
++//! stacks. [`CRecipeBookAdd`] only knows the recipes of the game and of the datapacks.
++
++use std::io::Write;
++
++use pumpkin_data::item::Item;
++use pumpkin_data::item_stack::ItemStack;
++use pumpkin_data::recipes::RecipeCategoryTypes;
++use pumpkin_util::version::JavaMinecraftVersion;
++
++use super::recipe_book_add::{
++    RECIPE_DISPLAY_SHAPED, RECIPE_DISPLAY_SHAPELESS, SLOT_DISPLAY_COMPOSITE,
++    SLOT_DISPLAY_ITEM_STACK, crafting_category, entry_flags, resolve_item_tag,
++    write_empty_slot_display, write_item_slot_display, write_optional_var_int,
++};
++use super::{CPlaceGhostRecipe, CRecipeBookAdd};
++use crate::codec::item_stack_seralizer::ItemStackTemplateSerializer;
++use crate::codec::recipe::OwnedRecipeIngredient;
++use crate::{ClientPacket, MultiVersionJavaPacket, VarInt, WritingError, ser::NetworkWriteExt};
++
++/// What a recipe shows in one slot.
++#[derive(Clone)]
++pub enum BookSlot {
++    Empty,
++    /// Any of these items, in turn.
++    AnyOf(Vec<&'static Item>),
++    /// This very stack, components included.
++    Stack(ItemStack),
++}
++
++#[derive(Clone)]
++pub struct BookRecipe {
++    /// The width of the grid of a shaped recipe; `None` if the order does not matter.
++    pub width: Option<u8>,
++    /// Row by row in a shaped recipe.
++    pub slots: Vec<BookSlot>,
++    pub output: ItemStack,
++    /// Recipes of the same group share one place in the book.
++    pub group: Option<i32>,
++    pub category: RecipeCategoryTypes,
++}
++
++impl BookRecipe {
++    /// The `RecipeDisplay`, which is also all a ghost recipe is.
++    fn write_display(
++        &self,
++        write: &mut impl Write,
++        version: JavaMinecraftVersion,
++    ) -> Result<(), WritingError> {
++        match self.width {
++            Some(width) => {
++                write.write_var_int(&VarInt(RECIPE_DISPLAY_SHAPED))?;
++                write.write_var_int(&VarInt(i32::from(width)))?;
++                let height = self.slots.len() / usize::from(width.max(1));
++                write.write_var_int(&VarInt(height as i32))?;
++            }
++            None => write.write_var_int(&VarInt(RECIPE_DISPLAY_SHAPELESS))?,
++        }
++        write.write_var_int(&VarInt(self.slots.len() as i32))?;
++        for slot in &self.slots {
++            match slot {
++                BookSlot::Empty => write_empty_slot_display(write, version)?,
++                BookSlot::AnyOf(items) => write_items(write, items, version)?,
++                BookSlot::Stack(stack) => write_stack(write, stack, version)?,
++            }
++        }
++        write_stack(write, &self.output, version)?;
++        write_item_slot_display(write, &Item::CRAFTING_TABLE, version)
++    }
++
++    /// What the client counts to tell whether the player can make it. It knows a stack only by
++    /// its item.
++    fn write_requirements(&self, write: &mut impl Write) -> Result<(), WritingError> {
++        let needs: Vec<Vec<u16>> = self
++            .slots
++            .iter()
++            .filter_map(|slot| match slot {
++                BookSlot::Empty => None,
++                BookSlot::AnyOf(items) => Some(items.iter().map(|item| item.id).collect()),
++                BookSlot::Stack(stack) => Some(vec![stack.item.id]),
++            })
++            .collect();
++        write.write_bool(true)?;
++        write.write_var_int(&VarInt(needs.len() as i32))?;
++        for items in needs {
++            // A list of n items starts with n + 1, because 0 is a tag.
++            write.write_var_int(&VarInt(items.len() as i32 + 1))?;
++            for item in items {
++                write.write_var_int(&VarInt(i32::from(item)))?;
++            }
++        }
++        Ok(())
++    }
++}
++
++/// The items `ingredient` stands for; none if the game does not have them.
++#[must_use]
++pub fn items_of(
++    ingredient: &OwnedRecipeIngredient,
++    version: JavaMinecraftVersion,
++) -> Vec<&'static Item> {
++    let item = |id: &String| Item::from_registry_key(id.strip_prefix("minecraft:").unwrap_or(id));
++    match ingredient {
++        OwnedRecipeIngredient::Simple(id) => item(id).into_iter().collect(),
++        OwnedRecipeIngredient::Tagged(tag) => resolve_item_tag(tag, version).unwrap_or_default(),
++        OwnedRecipeIngredient::OneOf(ids) => ids.iter().filter_map(item).collect(),
++    }
++}
++
++fn write_items(
++    write: &mut impl Write,
++    items: &[&'static Item],
++    version: JavaMinecraftVersion,
++) -> Result<(), WritingError> {
++    if let [item] = items {
++        return write_item_slot_display(write, item, version);
++    }
++    write.write_var_int(&VarInt(SLOT_DISPLAY_COMPOSITE as i32))?;
++    write.write_var_int(&VarInt(items.len() as i32))?;
++    for item in items {
++        write_item_slot_display(write, item, version)?;
++    }
++    Ok(())
++}
++
++fn write_stack(
++    write: &mut impl Write,
++    stack: &ItemStack,
++    version: JavaMinecraftVersion,
++) -> Result<(), WritingError> {
++    write.write_var_int(&VarInt(SLOT_DISPLAY_ITEM_STACK as i32))?;
++    ItemStackTemplateSerializer(std::borrow::Cow::Borrowed(stack))
++        .write_with_version(write, &version)
++}
++
++/// Adds recipes to the recipe book of a client, in the place of those with the same ids.
++pub struct CRecipeBookEntries<'a> {
++    pub recipes: &'a [(i32, std::sync::Arc<BookRecipe>)],
++    /// The corner of the screen tells that there are new recipes.
++    pub toast: bool,
++    /// They stand out in the book until the player sees them there.
++    pub highlight: bool,
++}
++
++impl MultiVersionJavaPacket for CRecipeBookEntries<'_> {
++    fn to_id(version: JavaMinecraftVersion) -> i32 {
++        CRecipeBookAdd::to_id(version)
++    }
++}
++
++impl ClientPacket for CRecipeBookEntries<'_> {
++    fn write_packet_data(
++        &self,
++        mut write: impl Write,
++        version: &JavaMinecraftVersion,
++    ) -> Result<(), WritingError> {
++        write.write_var_int(&VarInt(self.recipes.len() as i32))?;
++        for (id, recipe) in self.recipes {
++            write.write_var_int(&VarInt(*id))?;
++            recipe.write_display(&mut write, *version)?;
++            write_optional_var_int(&mut write, recipe.group)?;
++            write.write_var_int(&VarInt(crafting_category(&recipe.category)))?;
++            recipe.write_requirements(&mut write)?;
++            write.write_u8(entry_flags(false, self.toast, self.highlight))?;
++        }
++        write.write_bool(false)
++    }
++}
++
++/// Shows a recipe faded on the grid of the open window.
++pub struct CPlaceGhostDisplay<'a> {
++    pub window_id: u8,
++    pub recipe: &'a BookRecipe,
++}
++
++impl MultiVersionJavaPacket for CPlaceGhostDisplay<'_> {
++    fn to_id(version: JavaMinecraftVersion) -> i32 {
++        CPlaceGhostRecipe::to_id(version)
++    }
++}
++
++impl ClientPacket for CPlaceGhostDisplay<'_> {
++    fn write_packet_data(
++        &self,
++        mut write: impl Write,
++        version: &JavaMinecraftVersion,
++    ) -> Result<(), WritingError> {
++        write.write_container_id(&VarInt(i32::from(self.window_id)), version)?;
++        self.recipe.write_display(&mut write, *version)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::ser::NetworkReadExt;
++    use std::sync::Arc;
++
++    fn numbers(read: &mut &[u8], count: usize) -> Vec<i32> {
++        (0..count)
++            .map(|_| read.get_var_int().map_or(-1, |number| number.0))
++            .collect()
++    }
++
++    fn recipe() -> BookRecipe {
++        BookRecipe {
++            width: Some(3),
++            slots: vec![
++                BookSlot::AnyOf(vec![&Item::IRON_INGOT, &Item::GLASS]),
++                BookSlot::Empty,
++                BookSlot::Stack(ItemStack::new(1, &Item::STICK)),
++            ],
++            output: ItemStack::new(2, &Item::CAKE),
++            group: Some(4),
++            category: RecipeCategoryTypes::Restone,
++        }
++    }
++
++    #[test]
++    fn an_entry_is_written_as_the_client_reads_it() {
++        let [iron, glass, stick, cake, table] = [
++            &Item::IRON_INGOT,
++            &Item::GLASS,
++            &Item::STICK,
++            &Item::CAKE,
++            &Item::CRAFTING_TABLE,
++        ]
++        .map(|item| i32::from(item.id));
++        let mut bytes = Vec::new();
++        CRecipeBookEntries {
++            recipes: &[(65537, Arc::new(recipe()))],
++            toast: true,
++            highlight: false,
++        }
++        .write_packet_data(&mut bytes, &JavaMinecraftVersion::V_26_4)
++        .unwrap();
++        let mut read = &bytes[..];
++        // One entry, its id, shaped, 3x1, three slots.
++        assert_eq!(numbers(&mut read, 6), [1, 65537, 1, 3, 1, 3]);
++        assert_eq!(numbers(&mut read, 7), [10, 2, 4, iron, 4, glass, 0]);
++        // Item, count, components added and removed.
++        assert_eq!(numbers(&mut read, 5), [5, stick, 1, 0, 0]);
++        assert_eq!(numbers(&mut read, 5), [5, cake, 2, 0, 0]);
++        assert_eq!(numbers(&mut read, 2), [4, table]);
++        // The group plus one, and the redstone tab.
++        assert_eq!(numbers(&mut read, 2), [5, 1]);
++        assert_eq!(numbers(&mut read, 7), [1, 2, 3, iron, glass, 2, stick]);
++        // The flags, and no replacing of the book.
++        assert_eq!(read, [1, 0]);
++    }
++
++    #[test]
++    fn a_ghost_is_the_window_and_the_display() {
++        let mut bytes = Vec::new();
++        CPlaceGhostDisplay {
++            window_id: 7,
++            recipe: &recipe(),
++        }
++        .write_packet_data(&mut bytes, &JavaMinecraftVersion::V_26_4)
++        .unwrap();
++        assert_eq!(numbers(&mut &bytes[..], 5), [7, 1, 3, 1, 3]);
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/Cargo.toml b/crates/pumpkin-wasm-host/Cargo.toml
+index 3bf09507e..5cc4dc686 100644
+--- a/crates/pumpkin-wasm-host/Cargo.toml
++++ b/crates/pumpkin-wasm-host/Cargo.toml
+@@ -55,6 +55,7 @@ serde.workspace = true
+ thiserror.workspace = true
+ tracing-serde-structured = { workspace = true }
+ wasm-encoder.workspace = true
++zip.workspace = true
+ 
+ [dev-dependencies]
+ wasmtime = { workspace = true, features = ["wat"] }
+diff --git a/crates/pumpkin-wasm-host/src/bedrock_packs.rs b/crates/pumpkin-wasm-host/src/bedrock_packs.rs
+new file mode 100644
+index 000000000..b5af50cd7
+--- /dev/null
++++ b/crates/pumpkin-wasm-host/src/bedrock_packs.rs
+@@ -0,0 +1,163 @@
++//! Reads the Bedrock resource packs a plugin offers.
++
++use std::fs::File;
++use std::io::Read;
++use std::path::Path;
++
++use pumpkin_config::resource_pack::BedrockPack;
++use serde::Deserialize;
++use uuid::Uuid;
++
++/// Real manifests have a few kilobytes.
++const MOST_MANIFEST_BYTES: u64 = 1024 * 1024;
++
++#[derive(Deserialize)]
++struct Manifest {
++    header: Header,
++    #[serde(default)]
++    modules: Vec<Module>,
++}
++
++#[derive(Deserialize)]
++struct Header {
++    uuid: Uuid,
++    version: Version,
++}
++
++#[derive(Deserialize)]
++#[serde(untagged)]
++enum Version {
++    Numbers([u32; 3]),
++    Text(String),
++}
++
++#[derive(Deserialize)]
++struct Module {
++    #[serde(rename = "type")]
++    kind: String,
++}
++
++/// The pack at `path` in `folder`, described by its own manifest.
++pub(crate) fn read(
++    folder: &Path,
++    path: &str,
++    content_key: Option<String>,
++    sub_pack: Option<String>,
++) -> Result<BedrockPack, String> {
++    let fail = |error: &dyn std::fmt::Display| format!("resource pack {path}: {error}");
++    let folder = folder.canonicalize().map_err(|error| fail(&error))?;
++    let file = folder
++        .join(path)
++        .canonicalize()
++        .map_err(|error| fail(&error))?;
++    if !file.starts_with(&folder) {
++        return Err(fail(&"it is not in the data folder of the plugin"));
++    }
++    let opened = File::open(&file).map_err(|error| fail(&error))?;
++    let size = opened.metadata().map_err(|error| fail(&error))?.len();
++    let manifest = manifest(opened).map_err(|error| fail(&error))?;
++    Ok(BedrockPack {
++        uuid: manifest.header.uuid,
++        version: match manifest.header.version {
++            Version::Numbers([major, minor, patch]) => format!("{major}.{minor}.{patch}"),
++            Version::Text(version) => version,
++        },
++        size,
++        download_url: String::new(),
++        path: Some(file),
++        // The client looks an encrypted pack up by its content id, which is the id of the pack.
++        content_id: content_key
++            .as_ref()
++            .map(|_| manifest.header.uuid.to_string())
++            .unwrap_or_default(),
++        content_key: content_key.unwrap_or_default(),
++        sub_pack_name: sub_pack.unwrap_or_default(),
++        has_scripts: manifest
++            .modules
++            .iter()
++            .any(|module| module.kind == "script"),
++        addon_pack: false,
++        rtx_enabled: false,
++    })
++}
++
++fn manifest(pack: File) -> Result<Manifest, String> {
++    let mut archive = zip::ZipArchive::new(pack).map_err(|error| error.to_string())?;
++    // Packs are often zipped with their folder.
++    let name = archive
++        .file_names()
++        .flatten()
++        .filter(|name| *name == "manifest.json" || name.ends_with("/manifest.json"))
++        .min_by_key(|name| name.matches('/').count())
++        .ok_or("it has no manifest.json")?
++        .into_owned();
++    let mut text = String::new();
++    archive
++        .by_name(&name)
++        .map_err(|error| error.to_string())?
++        .take(MOST_MANIFEST_BYTES)
++        .read_to_string(&mut text)
++        .map_err(|error| error.to_string())?;
++    serde_json::from_str(text.trim_start_matches('\u{feff}'))
++        .map_err(|error| format!("{name}: {error}"))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::io::Write;
++
++    fn pack(file: &Path, manifest_at: &str, manifest: &str) {
++        let mut zip = zip::ZipWriter::new(File::create(file).unwrap());
++        let options = zip::write::SimpleFileOptions::default();
++        for (name, text) in [("a/b/manifest.json", "{}"), (manifest_at, manifest)] {
++            zip.start_file(name, options).unwrap();
++            zip.write_all(text.as_bytes()).unwrap();
++        }
++        zip.finish().unwrap();
++    }
++
++    const MANIFEST: &str = r#"{
++        "format_version": 2,
++        "header": {"name": "x", "uuid": "6b6b2fd6-7d2c-4f3a-9c43-9d4f1d9a4d11", "version": [1, 0, 7]},
++        "modules": [{"type": "resources", "uuid": "0d2c0b0e-5f5b-4f0d-8a55-3e7d1c1a2b3c", "version": [1, 0, 0]}]
++    }"#;
++
++    #[test]
++    fn the_manifest_says_what_the_pack_is() {
++        let folder = tempfile::tempdir().unwrap();
++        for at in ["manifest.json", "my pack/manifest.json"] {
++            pack(&folder.path().join("x.mcpack"), at, MANIFEST);
++            let pack = read(folder.path(), "x.mcpack", Some("key".into()), None).unwrap();
++            assert_eq!(
++                pack.uuid.to_string(),
++                "6b6b2fd6-7d2c-4f3a-9c43-9d4f1d9a4d11"
++            );
++            assert_eq!(pack.version, "1.0.7");
++            assert_eq!(
++                pack.size,
++                std::fs::metadata(pack.path.unwrap()).unwrap().len()
++            );
++            assert_eq!(pack.content_id, pack.uuid.to_string());
++            assert!(!pack.has_scripts);
++        }
++    }
++
++    #[test]
++    fn files_outside_the_data_folder_and_other_files_are_refused() {
++        let server = tempfile::tempdir().unwrap();
++        let folder = server.path().join("data");
++        std::fs::create_dir(&folder).unwrap();
++        pack(&server.path().join("x.zip"), "manifest.json", MANIFEST);
++        std::fs::write(folder.join("text.zip"), "no zip").unwrap();
++        let absolute = server.path().join("x.zip");
++        for path in [
++            "../x.zip",
++            absolute.to_str().unwrap(),
++            "none.zip",
++            "text.zip",
++        ] {
++            assert!(read(&folder, path, None, None).is_err(), "{path}");
++        }
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/bindings.rs b/crates/pumpkin-wasm-host/src/bindings.rs
+index 7f4f8e1cd..5a44baee7 100644
+--- a/crates/pumpkin-wasm-host/src/bindings.rs
++++ b/crates/pumpkin-wasm-host/src/bindings.rs
+@@ -60,6 +60,8 @@ define_bindings! {
+         "pumpkin:plugin/player@0.2.1.[method]player.set-respawn-location-full": async | store | trappable,
+         "pumpkin:plugin/player@0.2.1.[method]player.teleport": async | store | trappable,
+         "pumpkin:plugin/player@0.2.1.[method]player.teleport-world": async | store | trappable,
++        "pumpkin:plugin/player@0.2.1.[method]player.use-held-item": async | store | trappable,
++        "pumpkin:plugin/player@0.2.1.[method]player.use-held-item-on": async | store | trappable,
+         "pumpkin:plugin/player@0.2.1.[method]player.wake-up": async | store | trappable,
+         "pumpkin:plugin/player@0.2.1.[method]java-player.show-dialog": async | store | trappable,
+         "pumpkin:plugin/player@0.2.1.[method]java-player.clear-dialog": async | store | trappable,
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index 729807407..2d5544db1 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -1,7 +1,7 @@
+ use std::{collections::HashMap, sync::Arc};
+ use wasmtime::component::{Accessor, HasSelf, Resource};
+ 
+-use crate::RequireServer;
++use crate::{AccessorExt, RequireServer};
+ use crate::state::PluginHostState;
+ use crate::{
+     events::{PacketFilter, WasmPluginEventHandler},
+@@ -31,6 +31,16 @@ impl pumpkin::plugin::context::Host for PluginHostState {
+     }
+ }
+ 
++/// The events that are not in `event-type`. A case more there would stop the plugins built before
++/// it from loading.
++fn named_event(event: &str) -> Option<&'static str> {
++    use pumpkin_core::plugin::api::events::player::player_pick_block::PlayerPickBlockEvent;
++    Some(match event {
++        "player-pick-block" => PlayerPickBlockEvent::get_name_static(),
++        _ => return None,
++    })
++}
++
+ #[expect(clippy::too_many_lines)]
+ fn event_type_to_name(event_type: EventType) -> &'static str {
+     use pumpkin_core::plugin::api::events::{
+@@ -689,7 +699,23 @@ impl pumpkin::plugin::context::HostContext for PluginHostState {
+         event_priority: EventPriority,
+         blocking: bool,
+     ) -> wasmtime::Result<()> {
+-        self.add_event_handler(context, handler_id, event_type, event_priority, blocking, None)
++        let event = event_type_to_name(event_type);
++        self.add_event_handler(context, handler_id, event, event_priority, blocking, None)
++    }
++
++    fn register_named_event(
++        &mut self,
++        context: Resource<WitContext>,
++        handler_id: u32,
++        event: String,
++        event_priority: EventPriority,
++        blocking: bool,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let Some(name) = named_event(&event) else {
++            return Ok(Err(format!("this server has no event {event}")));
++        };
++        self.add_event_handler(context, handler_id, name, event_priority, blocking, None)?;
++        Ok(Ok(()))
+     }
+ 
+     fn register_packet_handler(
+@@ -707,7 +733,7 @@ impl pumpkin::plugin::context::HostContext for PluginHostState {
+         self.add_event_handler(
+             context,
+             handler_id,
+-            EventType::PacketReceived,
++            event_type_to_name(EventType::PacketReceived),
+             event_priority,
+             blocking,
+             Some(PacketFilter::Ids(packets)),
+@@ -735,7 +761,7 @@ impl pumpkin::plugin::context::HostContext for PluginHostState {
+         self.add_event_handler(
+             context,
+             handler_id,
+-            event_type,
++            event_type_to_name(event_type),
+             event_priority,
+             blocking,
+             Some(PacketFilter::Versions(versions)),
+@@ -859,20 +885,11 @@ impl pumpkin::plugin::context::HostContextWithStore<PluginHostState> for HasSelf
+         namespace: String,
+         items: Vec<(String, Resource<pumpkin::plugin::item_stack::ItemStack>)>,
+     ) -> wasmtime::Result<Result<(), String>> {
+-        let (context, items) = accessor.with(|mut host| -> wasmtime::Result<_> {
+-            let state = host.get();
+-            let context = state.get(&context)?.clone();
+-            let items = items
+-                .into_iter()
+-                .map(|(name, stack)| Ok((name, state.take(stack)?)))
+-                .collect::<wasmtime::Result<Vec<_>>>()?;
+-            Ok((context, items))
+-        })?;
+-        let mut stacks = Vec::with_capacity(items.len());
+-        for (name, stack) in items {
+-            stacks.push((name, stack.lock().await.clone()));
+-        }
+-        Ok(context.register_custom_items(&namespace, stacks))
++        let context = accessor.get_res(&context)?;
++        let (names, stacks): (Vec<_>, Vec<_>) = items.into_iter().unzip();
++        let stacks = accessor.take_stacks(stacks).await?;
++        let items = names.into_iter().zip(stacks).collect();
++        Ok(context.register_custom_items(&namespace, items))
+     }
+ 
+     async fn register_command(
+@@ -916,7 +933,7 @@ impl PluginHostState {
+         &mut self,
+         context: Resource<WitContext>,
+         handler_id: u32,
+-        event_type: EventType,
++        event: &'static str,
+         event_priority: EventPriority,
+         blocking: bool,
+         packets: Option<PacketFilter>,
+@@ -947,7 +964,7 @@ impl PluginHostState {
+             source: ctx.get_metadata().name.clone(),
+         });
+ 
+-        ctx.register_event_dyn(event_type_to_name(event_type), &handler);
++        ctx.register_event_dyn(event, &handler);
+ 
+         Ok(())
+     }
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index 973ec4c13..0b0412411 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -1722,6 +1722,13 @@ impl CleanupEvent for wit_event::PlayerPickupArrowEvent {
+     }
+ }
+ 
++impl CleanupEvent for wit_event::PlayerPickBlockEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_player(state, &self.player);
++        cleanup_item_stack(state, &self.item);
++    }
++}
++
+ impl CleanupEvent for wit_event::PlayerRecipeBookClickEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_player(state, &self.player);
+diff --git a/crates/pumpkin-wasm-host/src/events/inventory.rs b/crates/pumpkin-wasm-host/src/events/inventory.rs
+index 16ba47c63..8dc2141b0 100644
+--- a/crates/pumpkin-wasm-host/src/events/inventory.rs
++++ b/crates/pumpkin-wasm-host/src/events/inventory.rs
+@@ -558,7 +558,7 @@ fn add_grid_stack(
+ }
+ 
+ /// Takes back a stack the plugin returned; the resource is its only holder.
+-fn take_grid_stack(state: &mut PluginHostState, stack: Resource<WitItemStack>) -> ItemStack {
++pub(super) fn take_stack(state: &mut PluginHostState, stack: Resource<WitItemStack>) -> ItemStack {
+     let stack = state
+         .take(stack)
+         .expect("invalid item stack resource handle");
+@@ -605,7 +605,7 @@ impl ToFromWasmEvent for GridCraftEvent {
+             .map(|stack| {
+                 stack.map_or_else(
+                     || ItemStack::EMPTY.clone(),
+-                    |stack| take_grid_stack(state, stack),
++                    |stack| take_stack(state, stack),
+                 )
+             })
+             .collect();
+@@ -613,11 +613,11 @@ impl ToFromWasmEvent for GridCraftEvent {
+             WitGridOutcome::Vanilla => GridOutcome::Vanilla,
+             WitGridOutcome::Deny => GridOutcome::Deny,
+             WitGridOutcome::Result(result) => {
+-                let stack = take_grid_stack(state, result.output);
++                let stack = take_stack(state, result.output);
+                 let mut remaining: Vec<Option<ItemStack>> = result
+                     .remaining
+                     .into_iter()
+-                    .map(|left| left.map(|left| take_grid_stack(state, left)))
++                    .map(|left| left.map(|left| take_stack(state, left)))
+                     .collect();
+                 let remaining = (!remaining.is_empty()).then(|| {
+                     remaining.resize(grid.len(), None);
+@@ -682,7 +682,7 @@ impl ToFromWasmEvent for InventoryWindowChangeEvent {
+         let mut stack = |stack: Option<Resource<WitItemStack>>| {
+             stack.map_or_else(
+                 || ItemStack::EMPTY.clone(),
+-                |stack| take_grid_stack(state, stack),
++                |stack| take_stack(state, stack),
+             )
+         };
+         let changes = data
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index f41d85f76..f67eaaa27 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -1664,6 +1664,11 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_player_pickup_arrow,
+         set_player_pickup_arrow
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::player::player_pick_block::PlayerPickBlockEvent,
++        get_player_pick_block,
++        set_player_pick_block
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::player::PlayerRecipeBookClickEvent,
+         get_player_recipe_book_click,
+diff --git a/crates/pumpkin-wasm-host/src/events/player.rs b/crates/pumpkin-wasm-host/src/events/player.rs
+index e9cff425e..705d6b358 100644
+--- a/crates/pumpkin-wasm-host/src/events/player.rs
++++ b/crates/pumpkin-wasm-host/src/events/player.rs
+@@ -1,6 +1,7 @@
+ use std::sync::Arc;
+ use tokio::sync::Mutex;
+ 
++use super::inventory::take_stack;
+ use crate::state::PluginHostState;
+ use crate::{
+     events::{
+@@ -69,6 +70,7 @@ use crate::{
+             PlayerPickupArrowEvent as PlayerPickupArrowEventData,
+             PlayerPortalEvent as PlayerPortalEventData,
+             PlayerPreLoginEvent as PlayerPreLoginEventData,
++            PlayerPickBlockEvent as PlayerPickBlockEventData,
+             PlayerRecipeBookClickEvent as PlayerRecipeBookClickEventData,
+             PlayerRecipeBookSettingsChangeEvent as PlayerRecipeBookSettingsChangeEventData,
+             PlayerRecipeDiscoverEvent as PlayerRecipeDiscoverEventData,
+@@ -150,6 +152,7 @@ use pumpkin_core::plugin::player::{
+     player_pickup_arrow::PlayerPickupArrowEvent,
+     player_portal::PlayerPortalEvent,
+     player_pre_login::PlayerPreLoginEvent,
++    player_pick_block::PlayerPickBlockEvent,
+     player_recipe_book_click::PlayerRecipeBookClickEvent,
+     player_recipe_book_settings_change::PlayerRecipeBookSettingsChangeEvent,
+     player_recipe_discover::PlayerRecipeDiscoverEvent,
+@@ -2636,6 +2639,34 @@ impl ToFromWasmEvent for PlayerPickupArrowEvent {
+     }
+ }
+ 
++impl ToFromWasmEvent for PlayerPickBlockEvent {
++    type Wit = PlayerPickBlockEventData;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let player = state
++            .add(self.player.clone())
++            .expect("failed to add player resource");
++        let item = state
++            .add(Arc::new(Mutex::new(self.item.clone())))
++            .expect("failed to add item stack resource");
++        Self::Wit {
++            player,
++            block_pos: to_wasm_block_position(self.block_position),
++            item,
++            cancelled: self.cancelled,
++        }
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            player: consume_player(state, &data.player),
++            block_position: from_wasm_block_position(data.block_pos),
++            item: take_stack(state, data.item),
++            cancelled: data.cancelled,
++        }
++    }
++}
++
+ impl ToFromWasmEvent for PlayerRecipeBookClickEvent {
+     type Wit = PlayerRecipeBookClickEventData;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/lib.rs b/crates/pumpkin-wasm-host/src/lib.rs
+index 21b0dfcd3..c76692b83 100644
+--- a/crates/pumpkin-wasm-host/src/lib.rs
++++ b/crates/pumpkin-wasm-host/src/lib.rs
+@@ -33,6 +33,7 @@ use wasmtime::{Engine, Store};
+ 
+ pub mod advancement;
+ pub mod args;
++mod bedrock_packs;
+ mod bindings;
+ pub mod block_entity;
+ pub mod boss_bar;
+@@ -723,6 +724,13 @@ pub(crate) trait AccessorExt {
+     fn take_res<T: FromResource>(&self, res: Resource<T>) -> wasmtime::Result<T::Internal>;
+     fn add_res<T: FromResource>(&self, item: T::Internal) -> wasmtime::Result<Resource<T>>;
+     fn server(&self) -> wasmtime::Result<std::sync::Arc<pumpkin_core::server::Server>>;
++    /// The plugin's own context.
++    fn own_context(&self) -> wasmtime::Result<std::sync::Arc<Context>>;
++    /// Takes the stacks of owned handles.
++    async fn take_stacks(
++        &self,
++        stacks: Vec<Resource<crate::pumpkin::plugin::item_stack::ItemStack>>,
++    ) -> wasmtime::Result<Vec<pumpkin_data::item_stack::ItemStack>>;
+ }
+ 
+ impl AccessorExt for Accessor<PluginHostState, HasSelf<PluginHostState>> {
+@@ -744,6 +752,29 @@ impl AccessorExt for Accessor<PluginHostState, HasSelf<PluginHostState>> {
+     fn server(&self) -> wasmtime::Result<std::sync::Arc<pumpkin_core::server::Server>> {
+         self.with(|mut host| host.get().require_server().cloned())
+     }
++
++    fn own_context(&self) -> wasmtime::Result<std::sync::Arc<Context>> {
++        self.with(|mut host| host.get().context.upgrade())
++            .ok_or_else(|| wasmtime::Error::msg("the plugin is not loaded"))
++    }
++
++    async fn take_stacks(
++        &self,
++        stacks: Vec<Resource<crate::pumpkin::plugin::item_stack::ItemStack>>,
++    ) -> wasmtime::Result<Vec<pumpkin_data::item_stack::ItemStack>> {
++        let handles = self.with(|mut host| {
++            let state = host.get();
++            stacks
++                .into_iter()
++                .map(|stack| state.take(stack))
++                .collect::<wasmtime::Result<Vec<_>>>()
++        })?;
++        let mut stacks = Vec::with_capacity(handles.len());
++        for handle in handles {
++            stacks.push(handle.lock().await.clone());
++        }
++        Ok(stacks)
++    }
+ }
+ 
+ /// Server access for synchronous host imports, which work on the host state directly instead of
+diff --git a/crates/pumpkin-wasm-host/src/player.rs b/crates/pumpkin-wasm-host/src/player.rs
+index 5a1aa6f14..13f0bab02 100644
+--- a/crates/pumpkin-wasm-host/src/player.rs
++++ b/crates/pumpkin-wasm-host/src/player.rs
+@@ -2370,6 +2370,31 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+         Ok(player.can_see(&other.gameprofile.id))
+     }
+ 
++    fn is_using_item(&mut self, player: Resource<Player>) -> wasmtime::Result<bool> {
++        Ok(self.get(&player)?.is_using_item())
++    }
++
++    fn give_book_recipes(
++        &mut self,
++        player: Resource<Player>,
++        ids: Vec<String>,
++        toast: bool,
++        highlight: bool,
++    ) -> wasmtime::Result<Result<(), String>> {
++        Ok(self
++            .get(&player)?
++            .give_book_recipes(&ids, toast, highlight))
++    }
++
++    fn take_book_recipes(
++        &mut self,
++        player: Resource<Player>,
++        ids: Vec<String>,
++    ) -> wasmtime::Result<()> {
++        self.get(&player)?.take_book_recipes(&ids);
++        Ok(())
++    }
++
+     fn can_see_entity(
+         &mut self,
+         player: Resource<Player>,
+@@ -3326,6 +3351,86 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+ }
+ 
+ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<PluginHostState> {
++    async fn use_held_item(
++        accessor: &Accessor<PluginHostState, Self>,
++        player: Resource<Player>,
++        hand: pumpkin::plugin::common::Hand,
++    ) -> wasmtime::Result<bool> {
++        let player = accessor.get_res(&player)?;
++        let hand = crate::events::from_wasm_hand(hand);
++        run_blocking(accessor, move || player.use_held_item(hand)).await
++    }
++
++    async fn use_held_item_on(
++        accessor: &Accessor<PluginHostState, Self>,
++        player: Resource<Player>,
++        position: pumpkin::plugin::common::BlockPos,
++        face: pumpkin::plugin::world::BlockDirection,
++        cursor: (f32, f32, f32),
++        hand: pumpkin::plugin::common::Hand,
++    ) -> wasmtime::Result<bool> {
++        let player = accessor.get_res(&player)?;
++        let position = crate::events::from_wasm_block_position(position);
++        let face = crate::mob::from_wit_block_direction(face);
++        let cursor = pumpkin_util::math::vector3::Vector3::new(cursor.0, cursor.1, cursor.2);
++        let hand = crate::events::from_wasm_hand(hand);
++        run_blocking(accessor, move || {
++            player.use_held_item_on(position, face, cursor, hand)
++        })
++        .await
++    }
++
++    async fn show_ghost_recipe(
++        accessor: &Accessor<PluginHostState, Self>,
++        player: Resource<Player>,
++        id: String,
++    ) -> wasmtime::Result<bool> {
++        let player = accessor.get_res(&player)?;
++        run_blocking(accessor, move || player.show_ghost_recipe(&id)).await
++    }
++
++    async fn get_crafting_grid(
++        accessor: &Accessor<PluginHostState, Self>,
++        player: Resource<Player>,
++    ) -> wasmtime::Result<Option<pumpkin::plugin::recipe::OpenCraftingGrid>> {
++        let player = accessor.get_res(&player)?;
++        let grid = run_blocking(accessor, move || crate::recipe::open_grid_of(&player)).await?;
++        let Some((width, stacks)) = grid else {
++            return Ok(None);
++        };
++        let slots = stacks
++            .into_iter()
++            .map(|stack| {
++                (!stack.is_empty())
++                    .then(|| accessor.add_res(Arc::new(tokio::sync::Mutex::new(stack))))
++                    .transpose()
++            })
++            .collect::<wasmtime::Result<_>>()?;
++        Ok(Some(pumpkin::plugin::recipe::OpenCraftingGrid {
++            width: width as u8,
++            slots,
++        }))
++    }
++
++    async fn fill_crafting_grid(
++        accessor: &Accessor<PluginHostState, Self>,
++        player: Resource<Player>,
++        layout: Vec<Option<u8>>,
++        accepted: Vec<Vec<Resource<WitHostItemStack>>>,
++        most: bool,
++    ) -> wasmtime::Result<pumpkin::plugin::recipe::GridFill> {
++        let player = accessor.get_res(&player)?;
++        let mut stacks = Vec::with_capacity(accepted.len());
++        for ingredient in accepted {
++            stacks.push(accessor.take_stacks(ingredient).await?);
++        }
++        let layout: Vec<_> = layout.into_iter().map(|slot| slot.map(usize::from)).collect();
++        run_blocking(accessor, move || {
++            crate::recipe::fill_grid_of(&player, &layout, &stacks, most)
++        })
++        .await
++    }
++
+     async fn save_data(
+         accessor: &Accessor<PluginHostState, Self>,
+         player: Resource<Player>,
+diff --git a/crates/pumpkin-wasm-host/src/recipe.rs b/crates/pumpkin-wasm-host/src/recipe.rs
+index d3aba40d1..cdff38217 100644
+--- a/crates/pumpkin-wasm-host/src/recipe.rs
++++ b/crates/pumpkin-wasm-host/src/recipe.rs
+@@ -7,7 +7,17 @@ use crate::pumpkin::plugin::recipe::{
+     RecipeManager as WitRecipeManager, ShapedRecipe as WitShapedRecipe,
+     ShapelessRecipe as WitShapelessRecipe,
+ };
++use crate::LockIgnorePoison;
++use crate::pumpkin::plugin::recipe::{
++    BookRecipe as WitBookRecipe, BookSlot as WitBookSlot, GridFill as WitGridFill,
++};
+ use crate::state::PluginHostState;
++use pumpkin_core::entity::player::Player;
++use pumpkin_core::server::recipe_book::NamedRecipe;
++use pumpkin_data::item_stack::ItemStack;
++use pumpkin_data::packet::CURRENT_MC_VERSION;
++use pumpkin_inventory::crafting::grid_fill::{GridFill, fill_open_grid, open_grid};
++use pumpkin_protocol::java::client::play::{BookRecipe, BookSlot, items_of};
+ use pumpkin_data::recipes::RecipeCategoryTypes;
+ use pumpkin_protocol::codec::recipe::{
+     DynamicRecipe, OwnedCookingRecipe, OwnedCookingRecipeType, OwnedCraftingRecipe,
+@@ -163,6 +173,60 @@ fn to_owned_ingredient(ing: WitIngredient) -> OwnedRecipeIngredient {
+     }
+ }
+ 
++/// A book recipe of the WIT with its stacks.
++pub(crate) async fn to_named_recipe(
++    accessor: &Accessor<PluginHostState, HasSelf<PluginHostState>>,
++    recipe: WitBookRecipe,
++) -> wasmtime::Result<NamedRecipe> {
++    let mut slots = Vec::with_capacity(recipe.slots.len());
++    for slot in recipe.slots {
++        slots.push(match slot {
++            WitBookSlot::Empty => BookSlot::Empty,
++            WitBookSlot::Items(items) => {
++                BookSlot::AnyOf(items_of(&to_owned_ingredient(items), CURRENT_MC_VERSION))
++            }
++            WitBookSlot::Stack(stack) => {
++                BookSlot::Stack(accessor.take_res(stack)?.lock().await.clone())
++            }
++        });
++    }
++    let output = accessor.take_res(recipe.output)?.lock().await.clone();
++    Ok(NamedRecipe {
++        id: recipe.id,
++        recipe: BookRecipe {
++            width: recipe.width,
++            slots,
++            output,
++            group: None,
++            category: to_data_category(recipe.category),
++        },
++        group: recipe.group,
++    })
++}
++
++/// The crafting grid `player` has open.
++pub(crate) fn open_grid_of(player: &Player) -> Option<(usize, Vec<ItemStack>)> {
++    let screen = player.current_screen_handler.lock_ignore_poison().clone();
++    let screen = screen.lock_ignore_poison();
++    open_grid(&*screen)
++}
++
++/// Fills the crafting grid `player` has open.
++pub(crate) fn fill_grid_of(
++    player: &Player,
++    layout: &[Option<usize>],
++    accepted: &[Vec<ItemStack>],
++    most: bool,
++) -> WitGridFill {
++    let screen = player.current_screen_handler.lock_ignore_poison().clone();
++    let mut screen = screen.lock_ignore_poison();
++    match fill_open_grid(&mut *screen, player.inventory(), layout, accepted, most) {
++        GridFill::Placed => WitGridFill::Placed,
++        GridFill::Missing => WitGridFill::Missing,
++        GridFill::Nothing => WitGridFill::Nothing,
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/pumpkin-wasm-host/src/runtime.rs b/crates/pumpkin-wasm-host/src/runtime.rs
+index 7b232a66c..cf809d054 100644
+--- a/crates/pumpkin-wasm-host/src/runtime.rs
++++ b/crates/pumpkin-wasm-host/src/runtime.rs
+@@ -575,6 +575,7 @@ pub async fn on_load(
+                     store.data_mut().wasi_ctx = wasi_ctx;
+                     store.data_mut().wasi_http_hooks.allow_outbound = allow_http_outbound;
+                     store.data_mut().server = Some(server);
++                    store.data_mut().context = Arc::downgrade(&context);
+                     store.data_mut().name = Some(name);
+                     if let Some((data, config)) = native_folders {
+                         store.data_mut().native_data_folder = Some(data);
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index 8f3346fa0..3e20d6cba 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -1,4 +1,4 @@
+-use crate::pumpkin::plugin::server::JoinResourcePack;
++use crate::pumpkin::plugin::server::{JoinBedrockPack, JoinResourcePack};
+ use crate::pumpkin::plugin::server::SocketEvent;
+ use crate::sockets::{Event, Sockets};
+ use crate::pumpkin::plugin::{item_stack::ItemStack as WitItemStack, server::{MovesResult, OfflineInventory, OfflinePlayer}};
+@@ -16,7 +16,9 @@ use wasmtime::component::{Accessor, HasSelf, Resource};
+ use crate::pumpkin::plugin::enchantments::{
+     CustomEnchantment as WitCustomEnchantment, EnchantmentManager as WitEnchantmentManager,
+ };
+-use crate::pumpkin::plugin::recipe::RecipeManager as WitRecipeManager;
++use crate::pumpkin::plugin::recipe::{
++    BookRecipe as WitBookRecipe, RecipeManager as WitRecipeManager,
++};
+ use pumpkin::plugin::server::CommandSender as WasmCommandSender;
+ use pumpkin_core::command::CommandSender;
+ 
+@@ -992,6 +994,57 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
+ }
+ 
+ impl pumpkin::plugin::server::HostServerWithStore<PluginHostState> for HasSelf<PluginHostState> {
++    async fn register_custom_items(
++        accessor: &Accessor<PluginHostState, Self>,
++        _rep: Resource<Server>,
++        namespace: String,
++        items: Vec<(String, Resource<WitItemStack>)>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let (names, stacks): (Vec<_>, Vec<_>) = items.into_iter().unzip();
++        let stacks = accessor.take_stacks(stacks).await?;
++        let items = names.into_iter().zip(stacks).collect();
++        Ok(accessor
++            .own_context()?
++            .register_custom_items(&namespace, items))
++    }
++
++    async fn set_book_recipes(
++        accessor: &Accessor<PluginHostState, Self>,
++        _rep: Resource<Server>,
++        recipes: Vec<WitBookRecipe>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let mut named = Vec::with_capacity(recipes.len());
++        for recipe in recipes {
++            named.push(crate::recipe::to_named_recipe(accessor, recipe).await?);
++        }
++        Ok(accessor.own_context()?.set_book_recipes(named))
++    }
++
++    async fn set_join_bedrock_packs(
++        accessor: &Accessor<PluginHostState, Self>,
++        _rep: Resource<Server>,
++        packs: Vec<JoinBedrockPack>,
++        forced: bool,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let server = accessor.server()?;
++        let folder = accessor.own_context()?.get_data_folder();
++        run_blocking(accessor, move || {
++            let packs = packs
++                .into_iter()
++                .map(|pack| {
++                    crate::bedrock_packs::read(&folder, &pack.path, pack.content_key, pack.sub_pack)
++                })
++                .collect::<Result<Vec<_>, _>>()?;
++            let mut config = (*server.resource_pack_config()).clone();
++            config.bedrock.enabled = !packs.is_empty();
++            config.bedrock.force = forced && !packs.is_empty();
++            config.bedrock.packs = packs;
++            server.set_resource_pack_config(config);
++            Ok(())
++        })
++        .await
++    }
++
+     async fn set_difficulty(
+         accessor: &Accessor<PluginHostState, Self>,
+         _rep: Resource<Server>,
+diff --git a/crates/pumpkin-wasm-host/src/state.rs b/crates/pumpkin-wasm-host/src/state.rs
+index 21a26c45f..f7c4f1641 100644
+--- a/crates/pumpkin-wasm-host/src/state.rs
++++ b/crates/pumpkin-wasm-host/src/state.rs
+@@ -139,6 +139,8 @@ pub struct PluginHostState {
+     pub resource_table: ResourceTable,
+     pub limits: wasmtime::StoreLimits,
+     pub plugin: Option<Weak<WasmPlugin>>,
++    /// The plugin's own context, for what it may do from anywhere, once it loads.
++    pub(crate) context: Weak<pumpkin_core::plugin::Context>,
+     pub server: Option<Arc<Server>>,
+     pub permissions: Vec<String>,
+     /// Sockets the host reads for the plugin; closed when the state goes.
+@@ -176,6 +178,7 @@ impl PluginHostState {
+             resource_table,
+             limits: wasmtime::StoreLimitsBuilder::new().build(),
+             plugin: None,
++            context: Weak::new(),
+             server: None,
+             permissions: Vec::new(),
+             sockets: crate::sockets::Sockets::default(),

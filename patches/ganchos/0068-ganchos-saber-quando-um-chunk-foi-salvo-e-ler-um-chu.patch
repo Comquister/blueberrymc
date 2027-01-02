@@ -1,0 +1,730 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 01:36:07 +0000
+Subject: [PATCH 68/70] ganchos: saber quando um chunk foi salvo e ler um chunk
+ salvo
+
+- fix(wasm): chunk-save-event agora dispara, depois de cada chunk alterado ser salvo e sem segurar o servidor
+- feat(wasm): world.read-saved-chunk le blocos, biomas e alturas de um chunk salvo, sem carrega-lo
+- feat(wasm): client-view.is-block-hidden diz se uma mascara ou o anti X-ray esconde um bloco de um jogador
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |   2 +
+ crates/pumpkin-core/src/chunk_filter.rs       |  36 ++++-
+ crates/pumpkin-core/src/entity/player.rs      |  16 +++
+ .../src/plugin/api/events/world/chunk_save.rs |  13 +-
+ crates/pumpkin-core/src/world/mod.rs          |  29 ++++
+ .../pumpkin-plugin-wit/v0.2/client-view.wit   |   6 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      |   4 +
+ crates/pumpkin-plugin-wit/v0.2/world.wit      |  28 +++-
+ crates/pumpkin-wasm-host/src/client_view.rs   |  10 ++
+ crates/pumpkin-wasm-host/src/events/world.rs  |  46 ++-----
+ crates/pumpkin-wasm-host/src/world.rs         | 100 +++++++++++++-
+ .../src/chunk_system/worker_logic.rs          |   6 +-
+ crates/pumpkin-world/src/level.rs             | 127 ++++++++++++++++--
+ 13 files changed, 364 insertions(+), 59 deletions(-)
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index c4bfb687e..7ff9cdb02 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -53,6 +53,7 @@ impl Plugin for Fixture {
+         for world in server.get_all_worlds() {
+             let flags = world::BlockFlags::NOTIFY_LISTENERS;
+             let _ = world.set_block_states_known_shape(Vec::new(), flags).await;
++            let _ = world.read_saved_chunk(0, 0).await;
+         }
+         let _ = client_view::dress_entities(
+             &[],
+@@ -116,6 +117,7 @@ fn use_masks(server: &Server) {
+         client_view::resend_chunk(&player, 0, 0);
+         client_view::reveal_blocks(&player, &[]);
+         client_view::conceal_blocks(&player, &[]);
++        let _ = client_view::is_block_hidden(&player, BlockPos { x: 0, y: 0, z: 0 });
+         client_view::set_entity_shown(&player, &player.as_entity(), true);
+         client_view::set_sees_all_entities(&player, false);
+     }
+diff --git a/crates/pumpkin-core/src/chunk_filter.rs b/crates/pumpkin-core/src/chunk_filter.rs
+index 2955940ac..990a421a0 100644
+--- a/crates/pumpkin-core/src/chunk_filter.rs
++++ b/crates/pumpkin-core/src/chunk_filter.rs
+@@ -11,7 +11,7 @@ use std::sync::Arc;
+ use dashmap::DashMap;
+ use pumpkin_config::anti_xray::AntiXrayConfig;
+ use pumpkin_data::dimension::Dimension;
+-use pumpkin_data::{Block, BlockStateId};
++use pumpkin_data::{Block, BlockDirection, BlockStateId};
+ use pumpkin_util::math::position::BlockPos;
+ use pumpkin_util::math::vector2::Vector2;
+ use pumpkin_world::chunk::ChunkData;
+@@ -244,6 +244,14 @@ impl ChunkFilter {
+             }
+     }
+ 
++    /// Whether the block at `pos` is changed for clients. `real` answers the state at a position.
++    pub fn hides(&self, pos: &BlockPos, real: impl Fn(&BlockPos) -> BlockStateId) -> bool {
++        self.may_hide(real(pos), pos.0.y)
++            && BlockDirection::all()
++                .into_iter()
++                .all(|side| self.covers(real(&pos.offset(side.to_offset()))))
++    }
++
+     /// Section `index` of the chunk at `chunk`, starting at block height `base_y`, with its
+     /// buried blocks changed, or `None` when nothing in it changes. `shown` is what would be sent
+     /// otherwise, `sections` the real blocks. Each changed position, local to the section, goes to
+@@ -378,6 +386,32 @@ mod tests {
+         let mut hidden = hidden_in(&sections, 0);
+         hidden.sort_unstable();
+         assert_eq!(hidden, vec![(5, 5, 5), (9, 15, 9)]);
++
++        // Asked one by one, with air around the two sections, the answer is the same.
++        let real = |pos: &BlockPos| {
++            let inside = |value: i32| (0..16).contains(&value);
++            if inside(pos.0.x) && inside(pos.0.z) && (0..32).contains(&pos.0.y) {
++                let (x, y, z) = (pos.0.x as usize, pos.0.y as usize, pos.0.z as usize);
++                sections[y / 16].get(x, y % 16, z)
++            } else {
++                Block::AIR.default_state.id
++            }
++        };
++        let filter = filter();
++        for (x, y, z) in [
++            (5, 5, 5),
++            (9, 15, 9),
++            (0, 5, 5),
++            (5, 0, 5),
++            (12, 5, 5),
++            (3, 3, 3),
++        ] {
++            assert_eq!(
++                filter.hides(&BlockPos::new(x, y, z), real),
++                hidden.contains(&(x as usize, y as usize, z as usize)),
++                "{x} {y} {z}"
++            );
++        }
+     }
+ 
+     #[test]
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index 3c6c283e0..7dc351dbd 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -4582,6 +4582,22 @@ impl Player {
+         })
+     }
+ 
++    /// Whether the player is told another block than the real one at `pos` in their world, by a
++    /// plugin's view or by anti X-ray. Blocks shown to them alone do not count.
++    #[must_use]
++    pub fn is_block_hidden(self: &Arc<Self>, server: &Server, pos: &BlockPos) -> bool {
++        // Bedrock clients are sent the real blocks.
++        if matches!(self.client.as_ref(), ClientPlatform::Bedrock(_)) {
++            return false;
++        }
++        let world = self.world();
++        let real = world.get_block_state_id(pos);
++        crate::hooks::block_view(&world, pos, real) != real
++            || self
++                .chunk_filter(server, &world)
++                .is_some_and(|filter| filter.hides(pos, |pos| world.get_block_state_id(pos)))
++    }
++
+     /// Sends the hidden blocks around one the player hits.
+     pub(crate) fn reveal_around(&self, world: &Arc<World>, position: BlockPos) {
+         let Some(filter) = &world.chunk_filter else {
+diff --git a/crates/pumpkin-core/src/plugin/api/events/world/chunk_save.rs b/crates/pumpkin-core/src/plugin/api/events/world/chunk_save.rs
+index e9fb38043..14cacc4bc 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/world/chunk_save.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/world/chunk_save.rs
+@@ -1,18 +1,17 @@
+ use crate::world::World;
+ use pumpkin_macros::{Event, cancellable};
+-use pumpkin_world::chunk::ChunkData;
++use pumpkin_world::level::SyncChunk;
+ use std::sync::Arc;
+-use tokio::sync::RwLock;
+ 
+-/// An event that occurs when a chunk is saved in a world.
++/// An event that occurs when a changed chunk of a world is saved.
+ ///
+-/// This event contains information about the world and the chunk being saved.
++/// It is fired asynchronously after the save, so cancelling it has no effect.
+ #[cancellable]
+ #[derive(Event, Clone)]
+ pub struct ChunkSave {
+-    /// The world in which the chunk is being saved.
++    /// The world in which the chunk was saved.
+     pub world: Arc<World>,
+ 
+-    /// The chunk data being saved, wrapped in a read-write lock for safe concurrent access.
+-    pub chunk: Arc<RwLock<ChunkData>>,
++    /// The saved chunk. It may have been unloaded since.
++    pub chunk: SyncChunk,
+ }
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index baf229799..7b0926163 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -1178,6 +1178,7 @@ impl World {
+             chunk_changes.push(change);
+         }
+         self.fire_chunk_changes(chunk_changes);
++        self.fire_chunk_saves();
+         for pos in newly_active {
+             if loaded_for_poi.insert(pos)
+                 && active_chunks.contains(&pos)
+@@ -12127,6 +12128,34 @@ impl World {
+         });
+     }
+ 
++    /// Fires the save events of the chunks saved since the last tick, without blocking this one.
++    fn fire_chunk_saves(self: &Arc<Self>) {
++        use crate::plugin::api::events::world::chunk_save::ChunkSave;
++
++        let chunks: Vec<_> = self.level.saved_chunks().collect();
++        if chunks.is_empty() {
++            return;
++        }
++        let Some(server) = self.server.upgrade() else {
++            return;
++        };
++        if !server.plugin_manager.has_handlers::<ChunkSave>() {
++            return;
++        }
++        let world = self.clone();
++        let task_server = server.clone();
++        server.spawn_task(async move {
++            for chunk in chunks {
++                let event = ChunkSave {
++                    world: world.clone(),
++                    chunk,
++                    cancelled: false,
++                };
++                task_server.plugin_manager.fire(&task_server, event).await;
++            }
++        });
++    }
++
+     pub fn load_entities(&self, chunk_pos: Vector2<i32>, entity_count: usize) {
+         let load_event = crate::plugin::api::events::world::entities_load::EntitiesLoadEvent::new(
+             chunk_pos,
+diff --git a/crates/pumpkin-plugin-wit/v0.2/client-view.wit b/crates/pumpkin-plugin-wit/v0.2/client-view.wit
+index 5b755caa7..2d06a91e5 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/client-view.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/client-view.wit
+@@ -342,6 +342,12 @@ interface client-view {
+     /// Tells one viewer what the mask shows at these positions again.
+     conceal-blocks: func(viewer: borrow<player>, positions: list<block-pos>);
+ 
++    /// Whether the viewer is told another block than the real one at this position of their
++    /// world, by a mask of any plugin or by the server's anti X-ray. Blocks shown to one viewer
++    /// alone, as by `reveal-blocks`, do not count. Always `false` for Bedrock players, who are
++    /// sent the real blocks, and where the chunk is not loaded.
++    is-block-hidden: func(viewer: borrow<player>, position: block-pos) -> bool;
++
+     /// Every entity farther than `near` blocks from a player is not sent to them until
+     /// `set-entity-shown` says so. `none` removes the gate.
+     set-entity-gate: func(near: option<f64>) -> result<_, string>;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index ffde2cd83..51902d3c3 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -541,6 +541,10 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// A changed chunk was saved. Fired after the save and without holding up the server, so
++    /// cancelling has no effect, and the chunk may be unloaded by then: `world.read-saved-chunk`
++    /// still reads it. Changing the chunk here has it saved again. Not fired for the last save
++    /// while the server stops.
+     record chunk-save-event {
+         target-world: %world,
+         chunk-x: s32,
+diff --git a/crates/pumpkin-plugin-wit/v0.2/world.wit b/crates/pumpkin-plugin-wit/v0.2/world.wit
+index 071d7a72b..040852a04 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/world.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/world.wit
+@@ -126,7 +126,6 @@ interface %world {
+         weaponsmith,
+     }
+ 
+-    /// Specialized data for sheep entities.
+     /// How many entities of one type a chunk holds.
+     record chunk-entity-count {
+         chunk-x: s32,
+@@ -135,6 +134,28 @@ interface %world {
+         count: u32,
+     }
+ 
++    /// A chunk as it was last saved.
++    record saved-chunk {
++        /// Section height (block height divided by 16) of the first of `sections`.
++        min-section-y: s32,
++        /// From the lowest up.
++        sections: list<saved-section>,
++        /// As `chunk.get-top-block-y`, ordered by `x + 16*z`.
++        top-block-y: list<s32>,
++        /// Y of the highest block that stops motion or holds a fluid, in the same order.
++        motion-blocking-y: list<s32>,
++    }
++
++    /// 16x16x16 blocks of a saved chunk.
++    record saved-section {
++        /// Block state ids ordered as in `world.get-chunk-section`, or a single one where all of
++        /// the section is the same.
++        blocks: list<u16>,
++        /// Network ids of the 4x4x4 biome cells ordered by `x + 4*z + 16*y`, or a single one.
++        biomes: list<u8>,
++    }
++
++    /// Specialized data for sheep entities.
+     record sheep-data {
+         color: dye-color,
+         is-sheared: bool,
+@@ -978,6 +999,11 @@ interface %world {
+         /// Asynchronously loads or generates the chunk at the specified chunk coordinates.
+         get-chunk-at-async: async func(x: s32, z: s32) -> chunk;
+ 
++        /// Reads a chunk as it was last saved, without loading it or adding it to the world. `none`
++        /// if it was never saved or its generation is not finished. What changed in a loaded
++        /// chunk since its last save is missing: use `get-chunk` for those.
++        read-saved-chunk: async func(x: s32, z: s32) -> result<option<saved-chunk>, string>;
++
+         /// Deletes an unloaded chunk at the specified chunk coordinates from region storage on disk.
+         /// Returns `false` if the chunk is currently loaded or did not exist on disk.
+         delete-chunk: async func(x: s32, z: s32) -> bool;
+diff --git a/crates/pumpkin-wasm-host/src/client_view.rs b/crates/pumpkin-wasm-host/src/client_view.rs
+index 641ac59f7..2b19c403c 100644
+--- a/crates/pumpkin-wasm-host/src/client_view.rs
++++ b/crates/pumpkin-wasm-host/src/client_view.rs
+@@ -1042,6 +1042,16 @@ impl Host for PluginHostState {
+         Ok(())
+     }
+ 
++    fn is_block_hidden(
++        &mut self,
++        viewer: Resource<WitPlayer>,
++        position: common::BlockPos,
++    ) -> wasmtime::Result<bool> {
++        let viewer = self.get(&viewer)?;
++        let server = self.require_server()?;
++        Ok(viewer.is_block_hidden(server, &BlockPos::new(position.x, position.y, position.z)))
++    }
++
+     fn set_entity_gate(&mut self, near: Option<f64>) -> wasmtime::Result<Result<(), String>> {
+         if near.is_some_and(|near| !near.is_finite() || near < 0.0) {
+             return Ok(Err("the near distance is a number of blocks, 0 or more".to_string()));
+diff --git a/crates/pumpkin-wasm-host/src/events/world.rs b/crates/pumpkin-wasm-host/src/events/world.rs
+index ec3f52495..4cb373194 100644
+--- a/crates/pumpkin-wasm-host/src/events/world.rs
++++ b/crates/pumpkin-wasm-host/src/events/world.rs
+@@ -108,46 +108,28 @@ impl ToFromWasmEvent for ChunkSave {
+             .add(self.world.clone())
+             .expect("failed to add world resource");
+ 
+-        let (chunk_x, chunk_z) = self
+-            .chunk
+-            .try_read()
+-            .map_or((0, 0), |guard| (guard.x, guard.z));
+-
+         Self::Wit {
+             target_world,
+-            chunk_x,
+-            chunk_z,
++            chunk_x: self.chunk.x,
++            chunk_z: self.chunk.z,
+             cancelled: self.cancelled,
+         }
+     }
+ 
+     fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
+-        let world = consume_world(state, &data.target_world);
+-        let chunk_data = pumpkin_world::chunk::ChunkData {
+-            section: pumpkin_world::chunk::ChunkSections::new(24, -64),
+-            heightmap: std::sync::Mutex::new(pumpkin_world::chunk::ChunkHeightmaps::default()),
+-            x: data.chunk_x,
+-            z: data.chunk_z,
+-            block_ticks: pumpkin_world::tick::scheduler::ChunkTickScheduler::default(),
+-            fluid_ticks: pumpkin_world::tick::scheduler::ChunkTickScheduler::default(),
+-            block_entity_snapshot_revision: std::sync::atomic::AtomicU64::new(0),
+-            pending_block_entities: std::sync::Mutex::new(std::collections::HashMap::default()),
+-            light_engine: std::sync::Mutex::new(pumpkin_world::chunk::ChunkLight::default()),
+-            light_populated: std::sync::atomic::AtomicBool::new(false),
+-            status: pumpkin_data::chunk::ChunkStatus::Empty,
+-            blending_data: None,
+-            dirty: std::sync::atomic::AtomicBool::new(false),
+-            inhabited_time: std::sync::atomic::AtomicU64::new(0),
+-            custom_data: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+-            sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
+-            preserved_tags: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+-            structure_spawn_bounds: pumpkin_world::chunk::StructureSpawnCache::empty(),
+-            cold_compressed: std::sync::atomic::AtomicBool::new(false),
+-        };
++        let event = <ChunkLoad as ToFromWasmEvent>::from_wasm_event(
++            ChunkLoadEventData {
++                target_world: data.target_world,
++                chunk_x: data.chunk_x,
++                chunk_z: data.chunk_z,
++                cancelled: data.cancelled,
++            },
++            state,
++        );
+         Self {
+-            world,
+-            chunk: Arc::new(tokio::sync::RwLock::new(chunk_data)),
+-            cancelled: data.cancelled,
++            world: event.world,
++            chunk: event.chunk,
++            cancelled: event.cancelled,
+         }
+     }
+ }
+diff --git a/crates/pumpkin-wasm-host/src/world.rs b/crates/pumpkin-wasm-host/src/world.rs
+index 280747f59..6feb63c49 100644
+--- a/crates/pumpkin-wasm-host/src/world.rs
++++ b/crates/pumpkin-wasm-host/src/world.rs
+@@ -6,10 +6,13 @@ use pumpkin_data::block_properties::NoteblockInstrument as InternalNoteblockInst
+ use pumpkin_data::block_state::PistonBehavior;
+ use pumpkin_data::{BlockDirection as InternalBlockDirection, BlockId, BlockStateId};
+ use pumpkin_util::math::position::BlockPos;
+-use pumpkin_world::chunk::ChunkHeightmapType;
+ use pumpkin_world::chunk::io::Dirtiable;
++use pumpkin_world::chunk::palette::PalettedContainer;
++use pumpkin_world::chunk::{ChunkData, ChunkHeightmapType};
+ use pumpkin_world::world::BlockFlags;
+ use pumpkin_core::world::explosion::Explosion;
++use pumpkin_plugin_runtime::outside_turn;
++use std::hash::Hash;
+ use std::sync::{Arc, Mutex as StdMutex};
+ use wasmtime::component::{Accessor, HasSelf, Resource};
+ 
+@@ -23,7 +26,7 @@ use crate::pumpkin::plugin::world::{
+     BlockStateInfo as WitBlockStateInfo, BoundingBox as WitBoundingBox, Chunk as WitChunk,
+     Flammable as WitFlammable, NoteblockInstrument as WitNoteblockInstrument,
+     PistonBehavior as WitPistonBehavior, RayTraceBlockResult as WitRayTraceBlockResult,
+-    RayTraceEntityResult as WitRayTraceEntityResult, WorldBorder as WitWorldBorder,
++    RayTraceEntityResult as WitRayTraceEntityResult, SavedChunk, SavedSection, WorldBorder as WitWorldBorder,
+     WorldSpawnLocation as WitWorldSpawnLocation,
+ };
+ use crate::pumpkin::{self, plugin::world::World};
+@@ -144,6 +147,51 @@ fn world_from_state(
+ ///
+ /// A chunk resource only holds a [`Weak`](std::sync::Weak) reference, so the chunk can unload while
+ /// the plugin still has the handle.
++/// What plugins get of a chunk that is not in the world.
++fn saved_chunk(chunk: &ChunkData) -> SavedChunk {
++    /// The values of a section, or the only one in all of it.
++    fn cells<V: Hash + Eq + Copy + Default, const DIM: usize, R>(
++        section: &PalettedContainer<V, DIM>,
++        id: impl Fn(V) -> R,
++    ) -> Vec<R> {
++        match section {
++            PalettedContainer::Homogeneous(value) => vec![id(*value)],
++            PalettedContainer::Heterogeneous(_) => section.iter().map(id).collect(),
++        }
++    }
++
++    let blocks = chunk
++        .section
++        .block_sections
++        .read()
++        .unwrap_or_else(std::sync::PoisonError::into_inner);
++    let biomes = chunk
++        .section
++        .biome_sections
++        .read()
++        .unwrap_or_else(std::sync::PoisonError::into_inner);
++    let min_y = chunk.section.min_y;
++    let heightmap = chunk.heightmap.lock_ignore_poison();
++    let heights = |map| {
++        (0..256)
++            .map(|column| heightmap.get(map, column % 16, column / 16, min_y))
++            .collect()
++    };
++    SavedChunk {
++        min_section_y: min_y.div_euclid(16),
++        sections: blocks
++            .iter()
++            .zip(biomes.iter())
++            .map(|(blocks, biomes)| SavedSection {
++                blocks: cells(blocks, BlockStateId::as_u16),
++                biomes: cells(biomes, |id| id),
++            })
++            .collect(),
++        top_block_y: heights(ChunkHeightmapType::WorldSurface),
++        motion_blocking_y: heights(ChunkHeightmapType::MotionBlocking),
++    }
++}
++
+ fn loaded_chunk_data(
+     state: &PluginHostState,
+     chunk: &Resource<WitChunk>,
+@@ -2363,6 +2411,27 @@ impl pumpkin::plugin::world::HostWorldWithStore<PluginHostState> for HasSelf<Plu
+         accessor.add_res((world, Arc::downgrade(&chunk)))
+     }
+ 
++    async fn read_saved_chunk(
++        accessor: &Accessor<PluginHostState, Self>,
++        world: Resource<World>,
++        x: i32,
++        z: i32,
++    ) -> wasmtime::Result<Result<Option<SavedChunk>, String>> {
++        let world = accessor.with(|mut host| world_from_state(host.get(), &world))?;
++        let pos = pumpkin_util::math::vector2::Vector2::new(x, z);
++        outside_turn(async {
++            match world.level.read_saved_chunk(pos).await {
++                Ok(Some(chunk)) => tokio::task::spawn_blocking(move || saved_chunk(&chunk))
++                    .await
++                    .map(|chunk| Ok(Some(chunk)))
++                    .map_err(wasmtime::Error::from),
++                Ok(None) => Ok(Ok(None)),
++                Err(error) => Ok(Err(error.to_string())),
++            }
++        })
++        .await
++    }
++
+     async fn delete_chunk(
+         accessor: &Accessor<PluginHostState, Self>,
+         world: Resource<World>,
+@@ -3922,6 +3991,33 @@ pub(crate) fn from_wit_biome(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_saved_chunk_holds_one_id_for_uniform_sections() {
++        let stone = pumpkin_data::Block::STONE.default_state.id;
++        let mut chunk = ChunkData::empty(0, 0);
++        chunk.section = pumpkin_world::chunk::ChunkSections::new(24, -64);
++        chunk.section.set_block_absolute_y(3, 1, 2, stone);
++        chunk.heightmap.lock_ignore_poison().set(
++            ChunkHeightmapType::WorldSurface,
++            3,
++            2,
++            1,
++            -64,
++        );
++        let saved = saved_chunk(&chunk);
++        assert_eq!(saved.min_section_y, -4);
++        assert_eq!(saved.sections.len(), 24);
++        assert_eq!(saved.sections[3].blocks, [0]);
++        assert_eq!(saved.sections[3].biomes.len(), 1);
++        let blocks = &saved.sections[4].blocks;
++        assert_eq!(blocks.len(), 4096);
++        assert_eq!(blocks[3 + 16 * 2 + 256], stone.as_u16());
++        assert_eq!(blocks.iter().filter(|id| **id != 0).count(), 1);
++        assert_eq!(saved.top_block_y[3 + 16 * 2], 1);
++        assert_eq!(saved.top_block_y[0], -65);
++        assert_eq!(saved.motion_blocking_y.len(), 256);
++    }
++
+     #[test]
+     fn wit_particle_ids_match_internal_particle_ids() {
+         let cases = [
+diff --git a/crates/pumpkin-world/src/chunk_system/worker_logic.rs b/crates/pumpkin-world/src/chunk_system/worker_logic.rs
+index 6a1e8421c..88b4528fb 100644
+--- a/crates/pumpkin-world/src/chunk_system/worker_logic.rs
++++ b/crates/pumpkin-world/src/chunk_system/worker_logic.rs
+@@ -358,11 +358,7 @@ async fn write_group(data: Vec<(ChunkPos, Chunk)>, level: &Arc<Level>, lock: &IO
+     // A chunk that fails must not end the writer: every later save goes through it.
+     match upgrade_result {
+         Ok(vec) => {
+-            if let Err(e) = level
+-                .chunk_saver
+-                .save_chunks(&level.level_folder, vec)
+-                .await
+-            {
++            if let Err(e) = level.save_terrain(vec).await {
+                 error!("Failed to save chunks: {:?}", e);
+             }
+         }
+diff --git a/crates/pumpkin-world/src/level.rs b/crates/pumpkin-world/src/level.rs
+index a25ab7d10..1c3cb405b 100644
+--- a/crates/pumpkin-world/src/level.rs
++++ b/crates/pumpkin-world/src/level.rs
+@@ -26,6 +26,7 @@ use crossbeam::queue::SegQueue;
+ use dashmap::{DashMap, Entry};
+ use pumpkin_config::{chunk::ChunkConfig, lighting::LightingEngineConfig, world::LevelConfig};
+ use pumpkin_data::biome::Biome;
++use pumpkin_data::chunk::ChunkStatus;
+ use pumpkin_data::dimension::Dimension;
+ use pumpkin_data::{Block, BlockStateId, block_properties::has_random_ticks, fluid::Fluid};
+ use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
+@@ -212,6 +213,8 @@ pub struct Level {
+     pub loaded_chunks: Arc<DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>>,
+     pub(crate) io_lock: crate::chunk_system::IOLock,
+     pub(crate) loaded_chunk_changes: Arc<SegQueue<LoadedChunkChange>>,
++    /// Full chunks saved since they were last drained.
++    saved_chunks: SegQueue<SyncChunk>,
+     pub(crate) finishing_veins: Mutex<FxHashSet<Vector2<i32>>>,
+     /// How many scheduled tick dispatches are running. Collecting a tick takes it out of its
+     /// chunk, so no chunk may unload until the tick ran. Vanilla unloads only between ticks.
+@@ -574,6 +577,7 @@ impl Level {
+             loaded_chunks: Arc::default(),
+             io_lock: Arc::default(),
+             loaded_chunk_changes: Arc::new(SegQueue::new()),
++            saved_chunks: SegQueue::new(),
+             finishing_veins: Mutex::default(),
+             tick_dispatches: Mutex::default(),
+             block_epoch: AtomicU64::new(0),
+@@ -1330,6 +1334,75 @@ impl Level {
+         })
+     }
+ 
++    /// Drains the full chunks saved since the last call.
++    pub fn saved_chunks(&self) -> impl Iterator<Item = SyncChunk> + '_ {
++        std::iter::from_fn(|| self.saved_chunks.pop())
++    }
++
++    /// Hands changed chunks to their region files and notes the full ones in
++    /// [`Self::saved_chunks`].
++    pub(crate) async fn save_terrain(
++        &self,
++        chunks: Vec<(Vector2<i32>, SyncChunk)>,
++    ) -> Result<(), crate::chunk::ChunkWritingError> {
++        let changed: Vec<_> = chunks
++            .iter()
++            .map(|(_, chunk)| chunk)
++            .filter(|chunk| chunk.is_dirty() && chunk.status == ChunkStatus::Full)
++            .cloned()
++            .collect();
++        self.chunk_saver
++            .save_chunks(&self.level_folder, chunks)
++            .await?;
++        for chunk in changed {
++            self.saved_chunks.push(chunk);
++        }
++        Ok(())
++    }
++
++    /// Reads a chunk as it was last saved, without loading it. `None` if it was never saved
++    /// whole.
++    pub async fn read_saved_chunk(
++        &self,
++        pos: Vector2<i32>,
++    ) -> Result<Option<SyncChunk>, ChunkReadingError> {
++        // A chunk on its way to the writer is in neither place.
++        loop {
++            let released = self.io_lock.1.notified();
++            if !self
++                .io_lock
++                .0
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .contains_key(&pos)
++            {
++                break;
++            }
++            released.await;
++        }
++        // Reading would leave an entry for a region file that is not there.
++        if !self
++            .chunk_saver
++            .is_chunk_generated(&self.level_folder, pos)
++            .await
++        {
++            return Ok(None);
++        }
++        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
++        self.chunk_saver
++            .fetch_chunks(&self.level_folder, &[pos], tx)
++            .await;
++        match rx.recv().await {
++            Some(LoadedData::Loaded(chunk)) => {
++                Ok((chunk.status == ChunkStatus::Full).then_some(chunk))
++            }
++            Some(LoadedData::Error((_, ChunkReadingError::ChunkNotExist)))
++            | Some(LoadedData::Missing(_))
++            | None => Ok(None),
++            Some(LoadedData::Error((_, error))) => Err(error),
++        }
++    }
++
+     async fn fetch_chunk(self: &Arc<Self>, pos: Vector2<i32>) -> Option<SyncChunk> {
+         let recv = self.chunk_listener.add_single_chunk_listener(pos);
+ 
+@@ -1601,9 +1674,7 @@ impl Level {
+                 entities.push((pos, chunk));
+             }
+         }
+-        self.chunk_saver
+-            .save_chunks(&self.level_folder, terrain)
+-            .await?;
++        self.save_terrain(terrain).await?;
+         self.chunk_saver.sync_regions(positions).await?;
+         self.entity_saver
+             .save_chunks(&self.level_folder, entities)
+@@ -1627,14 +1698,8 @@ impl Level {
+             return;
+         }
+ 
+-        let chunk_saver = self.chunk_saver.clone();
+-        let level_folder = self.level_folder.clone();
+-
+         trace!("Sending chunks to ChunkIO {:}", chunks_to_write.len());
+-        if let Err(error) = chunk_saver
+-            .save_chunks(&level_folder, chunks_to_write)
+-            .await
+-        {
++        if let Err(error) = self.save_terrain(chunks_to_write).await {
+             error!("Failed writing Chunk to disk {error}");
+         }
+     }
+@@ -1645,7 +1710,7 @@ impl Level {
+         chunks: Vec<(Vector2<i32>, SyncChunk)>,
+     ) -> Result<(), crate::chunk::ChunkWritingError> {
+         let coords: Vec<_> = chunks.iter().map(|(pos, _)| *pos).collect();
+-        self.chunk_saver.save_chunks(&self.level_folder, chunks).await?;
++        self.save_terrain(chunks).await?;
+         self.chunk_saver.write_through(&self.level_folder, &coords).await
+     }
+ 
+@@ -2166,6 +2231,46 @@ mod tests {
+         reopened.shutdown().await;
+     }
+ 
++    #[tokio::test]
++    async fn a_saved_chunk_is_noted_and_can_be_read_without_loading_it() {
++        let folder = TempDir::new().unwrap();
++        let level = tick_test_level(&folder, &[]);
++        let pos = Vector2::new(40, -3);
++        assert!(level.read_saved_chunk(pos).await.unwrap().is_none());
++
++        let mut chunk = ChunkData::empty(pos.x, pos.y);
++        chunk.status = ChunkStatus::Full;
++        let chunk = Arc::new(chunk);
++        chunk
++            .section
++            .set_block_absolute_y(1, 64, 2, Block::STONE.default_state.id);
++        chunk.mark_dirty(true);
++        level.write_chunks(vec![(pos, chunk.clone())]).await;
++        let saved: Vec<_> = level.saved_chunks().collect();
++        assert_eq!(saved.len(), 1);
++        assert!(Arc::ptr_eq(&saved[0], &chunk));
++
++        // Nothing changed, so nothing is saved.
++        level.write_chunks(vec![(pos, chunk)]).await;
++        assert_eq!(level.saved_chunks().count(), 0);
++
++        let read = level.read_saved_chunk(pos).await.unwrap().unwrap();
++        assert_eq!(
++            read.section.get_block_absolute_y(1, 64, 2),
++            Some(Block::STONE.default_state.id)
++        );
++        assert!(!level.is_chunk_loaded(&pos));
++
++        let mut unfinished = ChunkData::empty(pos.x + 1, pos.y);
++        unfinished.status = ChunkStatus::NoiseBiomes;
++        unfinished.mark_dirty(true);
++        let next = Vector2::new(pos.x + 1, pos.y);
++        level.write_chunks(vec![(next, Arc::new(unfinished))]).await;
++        assert_eq!(level.saved_chunks().count(), 0);
++        assert!(level.read_saved_chunk(next).await.unwrap().is_none());
++        level.shutdown().await;
++    }
++
+     #[tokio::test]
+     async fn saved_ticks_run_after_the_chunk_loads() {
+         use crate::chunk::format::anvil::SingleChunkDataSerializer;

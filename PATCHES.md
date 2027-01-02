@@ -378,6 +378,45 @@ Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
 Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
+### ganchos: um plugin que espera nao segura os outros
+
+- feat(wasm): enquanto um callback so espera um timer do WASI ou a resposta de um pedido HTTP, callbacks de outros plugins rodam; ele recebe a vez de volta antes de continuar
+- feat(wasm): o log diz o nome do plugin cujo callback deixou os outros esperando por um segundo ou mais
+- fix(wasm): o tempo de uma tarefa lenta nao conta mais a espera pela vez, que apontava o plugin errado
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: carregar plugins que usam WASI 0.2
+
+- feat(wasm): componentes que importam WASI 0.2, como os de Go, carregam, com as mesmas permissoes do WASI 0.3
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: saber quando um chunk foi salvo e ler um chunk salvo
+
+- fix(wasm): chunk-save-event agora dispara, depois de cada chunk alterado ser salvo e sem segurar o servidor
+- feat(wasm): world.read-saved-chunk le blocos, biomas e alturas de um chunk salvo, sem carrega-lo
+- feat(wasm): client-view.is-block-hidden diz se uma mascara ou o anti X-ray esconde um bloco de um jogador
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: escutar pacotes por versao do cliente
+
+- feat(wasm): context.register-packet-version-handler recebe so os pacotes de uma direcao vindos de clientes Java nas versoes dadas, sem chamar o plugin para os outros clientes
+- feat(wasm): Context::register_packet_version_event_handler no SDK
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: itens, blocos e receitas customizados
+
+- feat(wasm): player.use-held-item, use-held-item-on e is-using-item fazem o servidor usar o item da mao de um cliente que nao mandou o clique
+- feat(wasm): player-pick-block-event, registrado pelo nome com context.register-named-event, para um evento novo nao mudar o event-type e os plugins ja compilados continuarem carregando
+- feat(wasm): server.register-custom-items troca os itens customizados com o servidor ligado
+- feat(wasm): server.set-join-bedrock-packs oferece pacotes de recursos do Bedrock lidos da pasta de dados do plugin
+- feat(wasm): receitas do plugin no livro (server.set-book-recipes, player.give-book-recipes e take-book-recipes), receita fantasma e preenchimento da grade aberta
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
 ## desempenho
 
 ### desempenho: chunks e mundo

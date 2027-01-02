@@ -1,0 +1,347 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 01:44:16 +0000
+Subject: [PATCH 69/70] ganchos: escutar pacotes por versao do cliente
+
+- feat(wasm): context.register-packet-version-handler recebe so os pacotes de uma direcao vindos de clientes Java nas versoes dadas, sem chamar o plugin para os outros clientes
+- feat(wasm): Context::register_packet_version_event_handler no SDK
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  8 +-
+ crates/pumpkin-plugin-api/src/events.rs       | 44 +++++++++
+ crates/pumpkin-plugin-wit/v0.2/context.wit    | 16 +++-
+ crates/pumpkin-wasm-host/src/context.rs       | 36 ++++++-
+ crates/pumpkin-wasm-host/src/events/mod.rs    | 96 ++++++++++++++++---
+ 5 files changed, 180 insertions(+), 20 deletions(-)
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 7ff9cdb02..10058f298 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -13,7 +13,7 @@ use pumpkin_plugin_api::{
+     command::CommandNode,
+     events::{EventHandler, EventPriority, EventRef, PacketReceivedEvent},
+     java_packets::ClientboundPacket,
+-    player::InventoryPart,
++    player::{InventoryPart, JavaMinecraftVersion},
+     text::TextComponent,
+     world,
+ };
+@@ -49,6 +49,12 @@ impl Plugin for Fixture {
+             EventPriority::Normal,
+             false,
+         )?;
++        context.register_packet_version_event_handler::<PacketReceivedEvent, _>(
++            MenuInput,
++            &[JavaMinecraftVersion::V1214],
++            EventPriority::Normal,
++            true,
++        );
+         offline_inventory(&server).await;
+         for world in server.get_all_worlds() {
+             let flags = world::BlockFlags::NOTIFY_LISTENERS;
+diff --git a/crates/pumpkin-plugin-api/src/events.rs b/crates/pumpkin-plugin-api/src/events.rs
+index 9bea145f3..2e3906491 100644
+--- a/crates/pumpkin-plugin-api/src/events.rs
++++ b/crates/pumpkin-plugin-api/src/events.rs
+@@ -288,6 +288,50 @@ impl crate::Context {
+     }
+ }
+ 
++/// The two events of play packets, for [`Context::register_packet_version_event_handler`]
++///
++/// [`Context::register_packet_version_event_handler`]: crate::Context::register_packet_version_event_handler
++pub trait PacketEventKind: EventKind {
++    #[doc(hidden)]
++    const DIRECTION: crate::host::context::PacketDirection;
++}
++
++impl PacketEventKind for PacketSentEvent {
++    const DIRECTION: crate::host::context::PacketDirection =
++        crate::host::context::PacketDirection::Sent;
++}
++
++impl PacketEventKind for PacketReceivedEvent {
++    const DIRECTION: crate::host::context::PacketDirection =
++        crate::host::context::PacketDirection::Received;
++}
++
++impl crate::Context {
++    /// Registers a handler of `PacketSentEvent` or `PacketReceivedEvent` for the Java clients on
++    /// one of `versions` only. The host drops the packets of everyone else, Bedrock players
++    /// included, before they reach the plugin.
++    ///
++    /// Register one handler per version to know the version of the client without asking for it.
++    pub fn register_packet_version_event_handler<E, H>(
++        &self,
++        handler: H,
++        versions: &[crate::host::player::JavaMinecraftVersion],
++        event_priority: EventPriority,
++        blocking: bool,
++    ) -> u32
++    where
++        E: PacketEventKind + 'static,
++        H: EventHandler<E>,
++    {
++        let id = EVENT_HANDLERS.register(Arc::new(HandlerWrapper {
++            handler,
++            _kind: PhantomData::<fn() -> E>,
++        }));
++        self.register_packet_version_handler(id, E::DIRECTION, versions, event_priority, blocking);
++        id
++    }
++}
++
+ /// Drops the handler registered under `handler_id` and returns whether there was one
+ ///
+ /// The handler, and everything its struct owns, is released; a dispatch already running keeps its
+diff --git a/crates/pumpkin-plugin-wit/v0.2/context.wit b/crates/pumpkin-plugin-wit/v0.2/context.wit
+index fb82f7a27..57d2643d0 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/context.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/context.wit
+@@ -32,7 +32,14 @@ interface context {
+         issued-at: string,
+     }
+ 
+-    /// A contextual handle for plugin-related operations.
++    /// Which of the two play packet events.
++    enum packet-direction {
++        /// `packet-sent-event`.
++        sent,
++        /// `packet-received-event`.
++        received,
++    }
++
+     /// Returns the server this plugin runs on, for code outside a callback that receives it.
+     ///
+     /// Not available in `init-plugin` or `get-metadata`.
+@@ -43,6 +50,7 @@ interface context {
+     /// Not available in `init-plugin` or `get-metadata`.
+     current-plugin-name: func() -> string;
+ 
++    /// A contextual handle for plugin-related operations.
+     resource context {
+         /// Registers a handler for a specific event.
+         ///
+@@ -59,6 +67,12 @@ interface context {
+         /// as `use-item-on`. Bedrock packets never reach this handler. Fails on an unknown name.
+         register-packet-handler: func(handler-id: u32, packets: list<string>, event-priority: event-priority, blocking: bool) -> result<_, string>;
+ 
++        /// Like `register-event` for `packet-sent-event` or `packet-received-event`, but only the
++        /// packets of Java clients on one of `versions` cross into the plugin. The packets of
++        /// everyone else, Bedrock players included, cost nothing. Register one handler per
++        /// version to know the version of the client without asking for it.
++        register-packet-version-handler: func(handler-id: u32, direction: packet-direction, versions: list<java-minecraft-version>, event-priority: event-priority, blocking: bool);
++
+         /// Registers a new command.
+         ///
+         /// * `command`: The command definition.
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index 4903533bf..729807407 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -1,16 +1,15 @@
+-use pumpkin_core::plugin::PacketIds;
+ use std::{collections::HashMap, sync::Arc};
+ use wasmtime::component::{Accessor, HasSelf, Resource};
+ 
+ use crate::RequireServer;
+ use crate::state::PluginHostState;
+ use crate::{
+-    events::WasmPluginEventHandler,
++    events::{PacketFilter, WasmPluginEventHandler},
+     pumpkin::{
+         self,
+         plugin::{
+             command::Command,
+-            context::{Context as WitContext, MarketplaceMetadata},
++            context::{Context as WitContext, MarketplaceMetadata, PacketDirection},
+             event::{EventPriority, EventType},
+             permission::{Permission, PermissionDefault, PermissionLevel},
+             server::Server,
+@@ -711,11 +710,38 @@ impl pumpkin::plugin::context::HostContext for PluginHostState {
+             EventType::PacketReceived,
+             event_priority,
+             blocking,
+-            Some(packets),
++            Some(PacketFilter::Ids(packets)),
+         )?;
+         Ok(Ok(()))
+     }
+ 
++    fn register_packet_version_handler(
++        &mut self,
++        context: Resource<WitContext>,
++        handler_id: u32,
++        direction: PacketDirection,
++        versions: Vec<pumpkin::plugin::player::JavaMinecraftVersion>,
++        event_priority: EventPriority,
++        blocking: bool,
++    ) -> wasmtime::Result<()> {
++        let event_type = match direction {
++            PacketDirection::Sent => EventType::PacketSent,
++            PacketDirection::Received => EventType::PacketReceived,
++        };
++        let versions = versions
++            .into_iter()
++            .map(crate::player::from_wasm_java_version)
++            .collect();
++        self.add_event_handler(
++            context,
++            handler_id,
++            event_type,
++            event_priority,
++            blocking,
++            Some(PacketFilter::Versions(versions)),
++        )
++    }
++
+     fn register_permission(
+         &mut self,
+         context: Resource<WitContext>,
+@@ -893,7 +919,7 @@ impl PluginHostState {
+         event_type: EventType,
+         event_priority: EventPriority,
+         blocking: bool,
+-        packets: Option<PacketIds>,
++        packets: Option<PacketFilter>,
+     ) -> wasmtime::Result<()> {
+         let priority = match event_priority {
+             EventPriority::Highest => pumpkin_core::plugin::EventPriority::Highest,
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index 42623e654..f41d85f76 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -1,16 +1,20 @@
+ use pumpkin_core::net::ClientPlatform;
+-use pumpkin_core::plugin::{PacketIds, PacketInterest, server::packet::PacketReceivedEvent};
++use pumpkin_core::plugin::{
++    PacketIds, PacketInterest,
++    server::packet::{PacketReceivedEvent, PacketSentEvent},
++};
+ use std::sync::Arc;
+ 
+ use pumpkin_data::item_stack::ItemStack;
+ use tokio::sync::Mutex;
+ 
+-use pumpkin_data::{Block, entity::EntityType};
++use pumpkin_data::{Block, entity::EntityType, packet::CURRENT_MC_VERSION};
+ use pumpkin_inventory::screen_handler::ClickType;
+ use pumpkin_protocol::java::server::play::ActionType;
+ use pumpkin_util::{
+     GameMode, Hand,
+     math::{position::BlockPos, vector3::Vector3},
++    version::JavaMinecraftVersion,
+ };
+ use wasmtime::component::Resource;
+ 
+@@ -1728,9 +1732,48 @@ pub struct WasmPluginEventHandler {
+     pub blocking: bool,
+     pub plugin: Arc<WasmPlugin>,
+     pub source: String,
+-    /// For a handler of `PacketReceivedEvent` that named what it reads: only Java packets with
+-    /// these ids cross into the plugin.
+-    pub packets: Option<PacketIds>,
++    /// For a handler of packet events that said what it reads: nothing else crosses into the
++    /// plugin.
++    pub packets: Option<PacketFilter>,
++}
++
++/// The packets of Java clients a handler reads.
++pub enum PacketFilter {
++    /// Those with these ids, in `PacketReceivedEvent`.
++    Ids(PacketIds),
++    /// Those of clients on these versions.
++    Versions(Vec<JavaMinecraftVersion>),
++}
++
++impl PacketFilter {
++    fn wants(&self, player: &Player, packet_id: i32) -> bool {
++        let ClientPlatform::Java(client) = player.client.as_ref() else {
++            return false;
++        };
++        match self {
++            Self::Ids(ids) => ids.contains(packet_id),
++            Self::Versions(versions) => versions.contains(&client.version.load()),
++        }
++    }
++
++    fn interest(&self) -> PacketInterest {
++        match self {
++            Self::Ids(ids) => PacketInterest::both(*ids),
++            Self::Versions(versions) => {
++                let all_if = |wanted| {
++                    if wanted {
++                        PacketIds::ALL
++                    } else {
++                        PacketIds::NONE
++                    }
++                };
++                PacketInterest {
++                    native: all_if(versions.contains(&CURRENT_MC_VERSION)),
++                    older: all_if(versions.iter().any(|version| *version != CURRENT_MC_VERSION)),
++                }
++            }
++        }
++    }
+ }
+ 
+ pub trait ToFromWasmEvent {
+@@ -1932,13 +1975,18 @@ pub(super) fn consume_world(
+ impl DynEventHandler for WasmPluginEventHandler {
+     fn handle_dyn<'a>(&'a self, server: &'a Arc<Server>, event: QueuedEvent) -> BoxFuture<'a, ()> {
+         Box::pin(async move {
+-            if let Some(packets) = self.packets
+-                && event.read::<PacketReceivedEvent>().is_some_and(|event| {
+-                    !matches!(event.player.client.as_ref(), ClientPlatform::Java(_))
+-                        || !packets.contains(event.packet_id)
+-                })
+-            {
+-                return;
++            if let Some(filter) = &self.packets {
++                let wanted = event
++                    .read::<PacketReceivedEvent>()
++                    .map(|event| filter.wants(&event.player, event.packet_id))
++                    .or_else(|| {
++                        event
++                            .read::<PacketSentEvent>()
++                            .map(|event| filter.wants(&event.player, event.packet_id))
++                    });
++                if wanted == Some(false) {
++                    return;
++                }
+             }
+             let server = Arc::clone(server);
+             let handler_id = self.handler_id;
+@@ -1989,6 +2037,28 @@ impl DynEventHandler for WasmPluginEventHandler {
+     }
+ 
+     fn packet_interest(&self) -> PacketInterest {
+-        self.packets.map_or(PacketInterest::ALL, PacketInterest::both)
++        self.packets
++            .as_ref()
++            .map_or(PacketInterest::ALL, PacketFilter::interest)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_version_filter_only_opens_the_gates_it_needs() {
++        let older = JavaMinecraftVersion::V_1_8;
++        for (versions, native, others) in [
++            (vec![], PacketIds::NONE, PacketIds::NONE),
++            (vec![older], PacketIds::NONE, PacketIds::ALL),
++            (vec![CURRENT_MC_VERSION], PacketIds::ALL, PacketIds::NONE),
++            (vec![older, CURRENT_MC_VERSION], PacketIds::ALL, PacketIds::ALL),
++        ] {
++            let interest = PacketFilter::Versions(versions.clone()).interest();
++            assert_eq!(interest.native, native, "{versions:?}");
++            assert_eq!(interest.older, others, "{versions:?}");
++        }
+     }
+ }
