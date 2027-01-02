@@ -2,7 +2,7 @@
 
 [English](../en/Languages.md) · **Português**
 
-Rust é a única linguagem com SDK. O [guia para agentes](../../AGENTS.md) (em inglês) tem o exemplo em Rust. Esta página tem o menor plugin que carrega em JavaScript e em Python, os dois testados na versão `build-83` com um comando pelo console. Eventos e jogador de verdade não foram testados.
+Rust é a única linguagem com SDK. O [guia para agentes](../../AGENTS.md) (em inglês) tem o exemplo em Rust. Esta página tem o menor plugin que carrega em JavaScript e em Python, os dois testados na versão `build-88` com um comando pelo console. Eventos e jogador de verdade não foram testados.
 
 | Linguagem | Ferramenta | Resultado |
 |---|---|---|
@@ -166,4 +166,4 @@ componentize-py -d wit -w my-plugin componentize app -o py-plugin.wasm
 
 ## Go
 
-Desde a `build-83` o servidor carrega plugins que importam a WASI 0.2, que é o que as ferramentas de Go geram. O que impede o Go é a ferramenta: o `componentize-go` 0.5.4 gera código que não compila para esta interface (um tipo com mais de 127 casos e um nome repetido). Com esse código corrigido à mão, um plugin carregou e respondeu a um comando na `build-83`. **Não espere dentro de um callback em um plugin WASI 0.2**: na `build-83` isso pode travar todos os plugins até o servidor ser reiniciado ([issue #90](https://github.com/Comquister/blueberrymc/issues/90)).
+Desde a `build-83` o servidor carrega plugins que importam a WASI 0.2, que é o que as ferramentas de Go geram. O que impede o Go é a ferramenta: o `componentize-go` 0.5.4 gera código que não compila para esta interface (um tipo com mais de 127 casos e um nome repetido). Com esse código corrigido à mão, um plugin carregou e respondeu a um comando na `build-88`. Um callback que espera em um plugin WASI 0.2 segura todos os plugins até continuar, então mantenha essas esperas curtas. Na `build-83` essa espera podia travar todos os plugins até o servidor ser reiniciado ([issue #90](https://github.com/Comquister/blueberrymc/issues/90)).
