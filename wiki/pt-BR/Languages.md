@@ -2,13 +2,13 @@
 
 [English](../en/Languages.md) · **Português**
 
-Rust é a única linguagem com SDK. O [guia para agentes](../../AGENTS.md) (em inglês) tem o exemplo em Rust. Esta página tem o menor plugin que carrega em JavaScript e em Python, os dois testados na versão `build-80` com um comando pelo console. Eventos e jogador de verdade não foram testados.
+Rust é a única linguagem com SDK. O [guia para agentes](../../AGENTS.md) (em inglês) tem o exemplo em Rust. Esta página tem o menor plugin que carrega em JavaScript e em Python, os dois testados na versão `build-83` com um comando pelo console. Eventos e jogador de verdade não foram testados.
 
 | Linguagem | Ferramenta | Resultado |
 |---|---|---|
 | JavaScript | componentize-qjs 0.7.0 | funciona, 4,2 MB, 4 s na primeira vez que o servidor liga e 0,1 s depois |
-| Python | componentize-py 0.26.0 | funciona, 43,7 MB, mais de 10 s na primeira vez que o servidor liga e 0,4 s depois |
-| Go | componentize-go 0.5.4 | não funciona, veja abaixo |
+| Python | componentize-py 0.26.0 | funciona, 43,7 MB, mais de 10 s na primeira vez que o servidor liga e 0,2 s depois |
+| Go | componentize-go 0.5.4 | o código gerado não compila, veja abaixo |
 | C, C++, C#, outras | | não testadas |
 
 Sem SDK, você chama as funções do WIT direto e exporta todas as funções da interface de plugin, inclusive as que não usa. Cada tratador é um número: você escolhe um id ao registrar um comando ou evento, e o servidor chama `handle-command` ou `handle-event` com ele.
@@ -166,9 +166,4 @@ componentize-py -d wit -w my-plugin componentize app -o py-plugin.wasm
 
 ## Go
 
-Duas coisas impedem hoje:
-
-1. O `componentize-go` 0.5.4 gera código que não compila para esta interface (um tipo com mais de 127 casos e um nome repetido).
-2. Com isso corrigido à mão, o servidor recusa o plugin: `component imports instance wasi:cli/environment@0.2.12, but a matching implementation was not found in the linker`. As ferramentas de Go ainda importam a WASI 0.2, e o servidor só oferece a WASI 0.3 aos plugins.
-
-Qualquer ferramenta que ainda gere WASI 0.2 esbarra no segundo ponto. É a [issue #78](https://github.com/Comquister/blueberrymc/issues/78).
+Desde a `build-83` o servidor carrega plugins que importam a WASI 0.2, que é o que as ferramentas de Go geram. O que impede o Go é a ferramenta: o `componentize-go` 0.5.4 gera código que não compila para esta interface (um tipo com mais de 127 casos e um nome repetido). Com esse código corrigido à mão, um plugin carregou e respondeu a um comando na `build-83`. Enquanto um plugin em WASI 0.2 espera, os outros callbacks dele também esperam.

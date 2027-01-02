@@ -13,10 +13,10 @@ Blueberry (this repository, blueberrymc) is the [Pumpkin](https://github.com/Pum
 The short version:
 
 - Build the plugin against the same release tag as the server it runs on (section 1).
-- While a callback of one plugin works or waits, all the other plugins wait (section 4).
+- While one plugin computes in a callback, all the other plugins wait, and an event handler that waits holds up what the server is doing (section 4).
 - **The API is meant to grow.** When something belongs in the server and is missing, open an issue here yourself. If the change is small, open the pull request too (section 6).
 
-Statements marked *tested* were run on the `build-80` release. The rest was read in the code. Limits with an issue number may be gone in a newer release: look at the issue (section 7).
+Statements marked *tested* were run on the `build-83` release. The rest was read in the code. Limits with an issue number may be gone in a newer release: look at the issue (section 7).
 
 ## 1. Start a plugin
 
@@ -28,7 +28,7 @@ The Blueberry SDK is not on crates.io. It is in the `Pumpkin/` folder that `scri
 rustup target add wasm32-wasip3
 git clone https://github.com/Comquister/blueberrymc
 cd blueberrymc
-git checkout build-80        # the tag of the server you run
+git checkout build-83        # the tag of the server you run
 bash scripts/apply.sh        # creates Pumpkin/ with the patches
 cd .. && mkdir my-plugin     # next to blueberrymc/, not inside it
 ```
@@ -154,7 +154,7 @@ Rules the server enforces:
 This plugin runs on Blueberry. Before writing code, read and follow
 https://raw.githubusercontent.com/Comquister/blueberrymc/main/AGENTS.md
 
-- Server and SDK: build-80
+- Server and SDK: build-83
 - When the server API is missing something, open an issue there (section 6 of the guide).
 - Waiting on Blueberry: none yet
 ```
@@ -164,7 +164,7 @@ https://raw.githubusercontent.com/Comquister/blueberrymc/main/AGENTS.md
 **Build against the tag of the release your server runs**, and write it down in the plugin's repository.
 
 - An SDK newer than the server: the plugin may not load.
-- An SDK older than the server: it loads only if the types it uses did not change. Each new event changes one (`event-type`), and every plugin that registers an event uses it. *Tested* on `build-80`: a plugin built at `build-75` loaded, one built at `build-73` did not, because events were added in between.
+- An SDK older than the server: it loads only if the types it uses did not change. *Tested* on `build-83`: a plugin built at `build-75` loaded, one built at `build-73` did not, because events had been added in between. Since `build-83` a new event is registered by name, so it no longer changes the types of older plugins.
 - So when the server is updated, rebuild the plugins.
 
 The error is `Plugin was built against a different iteration of the API`. To fix it, run `git fetch --tags` in `blueberrymc/`, check out the server's tag, run `apply.sh` again and rebuild.
@@ -190,14 +190,14 @@ Search these before you decide something does not exist. Paths are inside `Pumpk
 
 ## 2. Other languages
 
-A plugin is a WebAssembly component that imports WASI 0.3, so the language's tool has to produce that.
+A plugin is a WebAssembly component that imports WASI 0.3 or, since `build-83`, WASI 0.2. While a WASI 0.2 plugin waits, its own other callbacks wait too.
 
-| Language | Status on `build-80` |
+| Language | Status on `build-83` |
 |---|---|
-| Rust | Works, and is the only one with an SDK. 265 KB for the plugin above. |
+| Rust | Works, and is the only one with an SDK. 267 KB for the plugin above. |
 | JavaScript | Works with componentize-qjs 0.7.0: loaded and answered a command. 4.2 MB. |
 | Python | Works with componentize-py 0.26.0: loaded and answered a command. 43.7 MB, and more than 10 s on the first start. |
-| Go | Does not work with componentize-go 0.5.4. Its generated code does not compile, and after fixing that by hand the server refuses the plugin, because it imports WASI 0.2 ([#78](https://github.com/Comquister/blueberrymc/issues/78)). |
+| Go | Does not work out of the box with componentize-go 0.5.4: the code it generates does not compile. The server itself loads WASI 0.2 since `build-83`: with that code fixed by hand, a plugin loaded and answered a command. |
 | C, C++, C#, others | Not tested. |
 
 JavaScript and Python were tested with a command, not with events or a player. [wiki/en/Languages.md](wiki/en/Languages.md) has the code and the commands. Prefer Rust unless the person asks for another language.
@@ -244,11 +244,11 @@ allowed_permissions = ["fs.write.data"]
 
 ## 4. Performance
 
-**All WebAssembly plugins of a server take turns.** While a callback of one plugin runs, no other plugin's callback starts, and that includes the time it spends waiting at an `.await`. Nothing stops a callback that takes too long. [#79](https://github.com/Comquister/blueberrymc/issues/79) is about changing this.
+**All WebAssembly plugins of a server take turns.** While a callback of one plugin computes, no other plugin's callback starts, and nothing stops a callback that takes too long. Waiting is different since `build-83`: while a callback only waits for a WASI timer or for the answer to an HTTP request, the callbacks of other plugins run. Reading the body of that answer, sockets, and calling another plugin that waits still hold them up. Other callbacks of your own plugin may run during the wait. The log names a plugin that kept the others waiting for a second or more.
 
-*Tested* with two plugins: a scheduled task that waited 3 seconds made the other plugin's command answer 3 seconds later. A task that computed for 3 seconds did the same.
+*Tested* with two plugins: one that waited 3 seconds inside a callback left the other's command answering at once. One that computed for 3 seconds delayed it by 3 seconds.
 
-- **Never wait inside a callback**, neither in an event, nor in a command, nor in a scheduled task. Waiting means network, sleep or anything slow. Start it with `spawn_local` and return. *Tested*: with an 8 second wait inside `spawn_local` the other plugin answered normally, and the spawned code could still send messages and run commands afterwards.
+- **Wait outside the callback anyway.** The server still waits for your handler, so an event handler that waits holds up the thing the event is about. Waiting means network, sleep or anything slow. Start it with `spawn_local` and return. *Tested*: the spawned code could still send messages and run commands after a 3 second wait.
 
   ```rust
   // Cargo.toml: wasip3 = { version = "0.12", features = ["async-spawn"] }
@@ -258,16 +258,16 @@ allowed_permissions = ["fs.write.data"]
   });
   ```
 
-  `wasip3` has to use the same `wit-bindgen` version as the SDK (see `Pumpkin/Cargo.toml`), or `spawn_local` panics. 0.12 is right for `build-80`.
-- **Everything you spawn must end by itself.** For work that repeats use `schedule_repeating_task`, and give every request a timeout. When the server stops, `on_unload` has 30 seconds and what it leaves running has 5 more. Then the server drops it and names the plugin in the log. *Tested* with an endless loop inside `spawn_local`. Up to `build-78` such a loop kept the server from stopping and from saving the worlds.
+  `wasip3` has to use the same `wit-bindgen` version as the SDK (see `Pumpkin/Cargo.toml`), or `spawn_local` panics. 0.12 is right for `build-83`.
+- **Everything you spawn must end by itself.** For work that repeats use `schedule_repeating_task`, and give every request a timeout. When the server stops, `on_unload` has 30 seconds and what it leaves running has 5 more. Then the server drops it and names the plugin in the log. *Tested* with an endless loop that waits, inside `spawn_local`. Up to `build-78` such a loop kept the server from stopping and from saving the worlds. A loop that computes and never waits is still worse: *tested*, the console did not take `stop`, and only a termination signal ended the server, which saved the worlds about 26 seconds later.
 - **Inside `spawn_local`, wait only with `.await`.** `std::thread::sleep`, `std::net` and large `std::fs` operations block your whole plugin even there, and everyone else as soon as the server calls it.
 - **Split long computation** over several runs of `scheduler::schedule_repeating_task`, a few milliseconds each. A tick lasts 50 ms.
 - **The server waits for the handlers of almost every event before it goes on**, blocking or not. Pass `true` for `blocking` only when the handler changes or cancels the event. Blocking handlers run one after another.
 - Return early. A handler for a frequent event (movement, redstone, packets) should check the cheapest condition first.
-- For packets that Java players send, use `register_packet_event_handler` with the names you need, so the server filters them. Bedrock packets never reach it, and packets the server sends still need `PacketSentEvent`.
+- For packets that Java players send, use `register_packet_event_handler` with the names you need, so the server filters them. To follow the packets of certain Java versions, sent or received, there is `register_packet_version_event_handler`. Bedrock packets never reach either.
 - Use the bulk calls instead of a loop: `world.get-chunk-section`, `world.set-block-states`, `server.send-system-message-to`, `client-view.set-chunk-mask`.
 - Keep what you read in memory and write files from time to time, not on every event.
-- Measure. The server logs `Slow plugin task` for scheduled tasks above 50 ms. That includes waiting for the turn, so the plugin it names may only have been stuck behind another: test yours alone first. There are also `server.set-slow-task-threshold`, `take-slow-tasks` and `get-plugin-load-times`.
+- Measure. The server logs `Slow plugin task` for scheduled tasks above 50 ms, counting only the time in which the task kept other plugins waiting. There are also `server.set-slow-task-threshold`, `take-slow-tasks` and `get-plugin-load-times`.
 
 Two more rules that keep the server up:
 
@@ -276,7 +276,7 @@ Two more rules that keep the server up:
 
 ### HTTP requests
 
-The SDK has no HTTP helper. The `wasip3` crate has the client, and the permission is `http.outbound`. *Tested* with `Scheme::Http` against a local server that took 3 seconds to answer, without delaying the other plugin, and the timeout worked. HTTPS was not tested.
+The SDK has no HTTP helper. The `wasip3` crate has the client, and the permission is `http.outbound`. *Tested* with `Scheme::Http` against a local server that took 3 seconds to answer, also awaited directly in a command, without delaying the other plugin, and the timeout worked. HTTPS was not tested.
 
 ```rust
 use wasip3::{
@@ -333,7 +333,7 @@ enabled = false
 [plugins.overrides."my-plugin"]
 allowed_permissions = []
 EOF
-curl -fLO https://github.com/Comquister/blueberrymc/releases/download/build-80/blueberrymc-linux-x64
+curl -fLO https://github.com/Comquister/blueberrymc/releases/download/build-83/blueberrymc-linux-x64
 chmod +x blueberrymc-linux-x64
 cp ../target/wasm32-wasip3/release/my_plugin.wasm plugins/my-plugin.bbmc
 ( sleep 15; printf 'plugins\nhello\n'; sleep 2; echo stop ) | ./blueberrymc-linux-x64 > out.log 2>&1
@@ -475,8 +475,7 @@ A plugin API goes through these layers, in `Pumpkin/crates/`:
 Rules:
 
 - **Do not add fields, cases or flags to WIT types that exist.** Plugins that use them stop loading. Add a new function or type.
-- A new event is the exception, since it always adds a case to `event-type`. Say in the pull request that plugins with events must be rebuilt. Prefer a function if one is enough.
-- In `kinds.rs`, an event record goes under `by_ref` when it holds a string or a list and no player, entity, world or item. Every other record goes under `by_value`. The compiler points at the line if it is in the wrong one.
+- **A new event does not go into `event-type` either.** Give its record a `get-` and `set-` pair in `event.wit`, its name in `named_event` in `pumpkin-wasm-host/src/context.rs`, and a line under `named` in `kinds.rs`. Plugins register it by name, so the ones already built keep loading.
 - A function that can run a plugin callback before it returns stays `async`. One that only reads or writes state goes in the `sync:` list in `pumpkin-plugin-api/src/lib.rs`.
 - Anything that reaches files, network or the machine needs a permission.
 - Do not run `cargo fmt --all` in `Pumpkin/`: it rewrites files that are not yours.
