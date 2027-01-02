@@ -1,0 +1,2228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 03:24:59 +0000
+Subject: [PATCH 72/76] ganchos: mundos com opcoes, geradores com nome e quem
+ mexeu no inventario
+
+- feat(wasm): server.open-world abre um mundo em uma pasta propria ou como dimensao do mundo principal, com nome, seed, formato dos chunks e terreno (do jogo, de um bioma, plano, vazio ou de um gerador com nome)
+- feat(wasm): server.register-world-generator da nome a um gerador do plugin, com versao e regras de jogo, e server.get-world-generator le o que foi registrado
+- feat(wasm): server.get-saved-worlds lista os mundos do disco e server.delete-world-files apaga um que nao esta carregado, com a permissao server.delete-worlds
+- feat(wasm): server.keep-unknown-biomes mantem os biomas que o servidor nao conhece
+- feat(wasm): player.last-plugin-write diz qual plugin mudou por ultimo os itens de um jogador e ha quantos ticks
+- feat(wasm): server.get-world-folder da a pasta do mundo principal
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  41 ++
+ crates/pumpkin-core/src/entity/player.rs      |   4 +
+ .../src/entity/player/plugin_write.rs         |  62 ++
+ crates/pumpkin-core/src/plugin/api/context.rs |  33 +-
+ crates/pumpkin-core/src/plugin/permissions.rs |   6 +
+ crates/pumpkin-core/src/server/mod.rs         |  97 +---
+ crates/pumpkin-core/src/server/world_files.rs | 372 ++++++++++++
+ .../pumpkin-core/src/server/world_options.rs  | 539 ++++++++++++++++++
+ crates/pumpkin-plugin-api/src/permissions.rs  |   3 +
+ crates/pumpkin-plugin-wit/v0.2/player.wit     |   5 +
+ crates/pumpkin-plugin-wit/v0.2/server.wit     | 113 +++-
+ crates/pumpkin-plugin-wit/v0.2/world.wit      |   3 +-
+ crates/pumpkin-wasm-host/src/inventory.rs     |  32 +-
+ crates/pumpkin-wasm-host/src/lib.rs           |  40 ++
+ crates/pumpkin-wasm-host/src/player.rs        |  21 +-
+ crates/pumpkin-wasm-host/src/server.rs        | 143 ++++-
+ crates/pumpkin-wasm-host/src/world.rs         |  51 +-
+ crates/pumpkin-wasm-host/src/world_options.rs | 104 ++++
+ 18 files changed, 1547 insertions(+), 122 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/entity/player/plugin_write.rs
+ create mode 100644 crates/pumpkin-core/src/server/world_files.rs
+ create mode 100644 crates/pumpkin-core/src/server/world_options.rs
+ create mode 100644 crates/pumpkin-wasm-host/src/world_options.rs
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index b1bfa4e4c..9dcc699c1 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -15,6 +15,9 @@ use pumpkin_plugin_api::{
+     java_packets::ClientboundPacket,
+     player::{InventoryPart, JavaMinecraftVersion},
+     recipe::{BookRecipe, BookSlot, GridFill, RecipeCategory},
++    server::{
++        ChunkFormat, Dimension, WorldGeneratorSource, WorldOptions, WorldPlace, WorldTerrain,
++    },
+     text::TextComponent,
+     world,
+ };
+@@ -59,6 +62,7 @@ impl Plugin for Fixture {
+         context.register_event_handler(KeepPick, EventPriority::Normal, true);
+         offline_inventory(&server).await;
+         custom_items(&server).await?;
++        worlds(&server).await?;
+         for world in server.get_all_worlds() {
+             let flags = world::BlockFlags::NOTIFY_LISTENERS;
+             let _ = world.set_block_states_known_shape(Vec::new(), flags).await;
+@@ -117,6 +121,43 @@ async fn custom_items(server: &Server) -> Result<(), String> {
+     Ok(())
+ }
+ 
++async fn worlds(server: &Server) -> Result<(), String> {
++    let layer = world::WorldgenLayer {
++        climate_biomes: Vec::new(),
++        biome_replacements: Vec::new(),
++        terrain_shape: None,
++        removed_structures: vec!["minecraft:village_plains".into()],
++        removed_features: Vec::new(),
++    };
++    let name = || "fixture:no_villages".to_string();
++    server
++        .register_world_generator(name(), 1, WorldGeneratorSource::Layer(layer), Vec::new())
++        .await?;
++    server.keep_unknown_biomes();
++    if server.get_world_generator(&name()).is_some() {
++        let opened = server
++            .open_world(WorldOptions {
++                place: WorldPlace::Folder("fixture".into()),
++                key: Some("fixture:arena".into()),
++                dimension: Dimension::Overworld,
++                seed: Some(1),
++                chunk_format: Some(ChunkFormat::Anvil),
++                terrain: WorldTerrain::Registered(name()),
++            })
++            .await?;
++        drop(opened);
++    }
++    for saved in server.get_saved_worlds().await {
++        if !saved.loaded && server.get_world_folder() == "world" {
++            server.delete_world_files(saved.place, saved.key).await?;
++        }
++    }
++    for player in server.get_all_players() {
++        let _ = player.last_plugin_write();
++    }
++    Ok(())
++}
++
+ struct MenuInput;
+ 
+ impl EventHandler<PacketReceivedEvent> for MenuInput {
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index 20fcb4c97..765ce006a 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -3,6 +3,7 @@ pub mod advancement;
+ pub mod client_move;
+ pub mod client_push;
+ mod held_item;
++mod plugin_write;
+ mod profile;
+ mod shoulders;
+ pub mod simulated_player;
+@@ -895,6 +896,8 @@ pub struct Player {
+     pub waits_for_window_turn: AtomicBool,
+     /// Inventory and ender chest as plugins last heard of them; `None` while none listens.
+     inventory_seen: Mutex<Option<(Vec<ItemStack>, Vec<ItemStack>)>>,
++    /// The plugin that last changed the items of this player and the server tick it did.
++    plugin_write: Mutex<Option<(String, i32)>>,
+     pub per_player_weather: AtomicCell<Option<PlayerWeather>>,
+     pub custom_scoreboard: std::sync::Mutex<Option<CustomScoreboard>>,
+     pub compass_target: AtomicCell<Option<pumpkin_util::math::position::BlockPos>>,
+@@ -1279,6 +1282,7 @@ impl Player {
+             items_left: Mutex::new(false),
+             waits_for_window_turn: AtomicBool::new(false),
+             inventory_seen: Mutex::new(None),
++            plugin_write: Mutex::new(None),
+             per_player_weather: AtomicCell::new(None),
+             custom_scoreboard: std::sync::Mutex::new(None),
+             compass_target: AtomicCell::new(None),
+diff --git a/crates/pumpkin-core/src/entity/player/plugin_write.rs b/crates/pumpkin-core/src/entity/player/plugin_write.rs
+new file mode 100644
+index 000000000..e99daaad9
+--- /dev/null
++++ b/crates/pumpkin-core/src/entity/player/plugin_write.rs
+@@ -0,0 +1,62 @@
++//! Which plugin last changed the items of a player, for whoever keeps a record of them.
++
++use std::sync::PoisonError;
++use std::sync::atomic::Ordering;
++
++use super::Player;
++
++impl Player {
++    /// Remembers that `plugin` changes the items of this player.
++    pub fn note_plugin_write(&self, plugin: &str) {
++        let Some(server) = self.world().server.upgrade() else {
++            return;
++        };
++        let tick = server.tick_count.load(Ordering::Relaxed);
++        let mut last = self
++            .plugin_write
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner);
++        match &mut *last {
++            Some((name, at)) if name == plugin => *at = tick,
++            last => *last = Some((plugin.to_owned(), tick)),
++        }
++    }
++
++    /// The plugin that last changed the items of this player, and how many ticks ago.
++    #[must_use]
++    pub fn last_plugin_write(&self) -> Option<(String, u32)> {
++        let server = self.world().server.upgrade()?;
++        let (plugin, at) = self
++            .plugin_write
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .clone()?;
++        let ago = server.tick_count.load(Ordering::Relaxed).wrapping_sub(at);
++        Some((plugin, ago.max(0) as u32))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::entity::ai::test_support;
++    use pumpkin_data::dimension::Dimension;
++
++    #[tokio::test]
++    async fn the_last_plugin_is_told_with_its_age() -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
++        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Owner")?;
++        assert_eq!(player.last_plugin_write(), None);
++
++        player.note_plugin_write("shop");
++        player.note_plugin_write("kits");
++        server.tick_count.fetch_add(3, Ordering::Relaxed);
++        assert_eq!(player.last_plugin_write(), Some(("kits".into(), 3)));
++        player.note_plugin_write("kits");
++        assert_eq!(player.last_plugin_write(), Some(("kits".into(), 0)));
++        server.shutdown().await;
++        Ok(())
++    }
++}
+diff --git a/crates/pumpkin-core/src/plugin/api/context.rs b/crates/pumpkin-core/src/plugin/api/context.rs
+index 6c73f29a3..2dfa3f4c1 100644
+--- a/crates/pumpkin-core/src/plugin/api/context.rs
++++ b/crates/pumpkin-core/src/plugin/api/context.rs
+@@ -10,6 +10,7 @@ use std::{
+ 
+ use pumpkin_data::item_stack::ItemStack;
+ use pumpkin_data::{custom_items, recipe_filter};
++use pumpkin_world::generation::generator::WorldGenerator;
+ use crate::{
+     LoggerOption,
+     command::client_suggestions,
+@@ -20,7 +21,7 @@ use crate::{
+         TypedEventRoHandler, TypedEventRwHandler,
+     },
+     plugin_log,
+-    server::{Server, recipe_book::NamedRecipe},
++    server::{Server, recipe_book::NamedRecipe, world_options::NamedGenerator},
+ };
+ use pumpkin_util::{
+     PermissionLvl,
+@@ -494,7 +495,34 @@ impl Context {
+         self.server.set_book_recipes(&self.metadata.name, recipes)
+     }
+ 
+-    /// Takes back the custom items, the book recipes and the recipes this plugin switched off.
++    /// Gives a generator a name, for any plugin to open worlds with.
++    pub fn register_generator(
++        &self,
++        name: &str,
++        version: u32,
++        game_rules: Vec<(String, String)>,
++        build: impl Fn(&WorldGenerator) -> Result<Arc<WorldGenerator>, String> + Send + Sync + 'static,
++    ) -> Result<(), String> {
++        let generators = &self.server.named_generators;
++        generators.register(
++            name,
++            NamedGenerator {
++                owner: self.metadata.name.clone(),
++                version,
++                game_rules,
++                build: Arc::new(build),
++            },
++        )?;
++        // Looked at after it is in, so the sweep of an unload cannot miss it.
++        if self.is_closed() {
++            generators.remove_of(&self.metadata.name);
++            return Err("the plugin is unloading".to_string());
++        }
++        Ok(())
++    }
++
++    /// Takes back the custom items, the recipes and the generators of this plugin, and the recipes
++    /// it switched off.
+     pub(crate) fn unregister_items_and_recipes(&self) {
+         let owned = std::mem::take(
+             &mut *self
+@@ -507,6 +535,7 @@ impl Context {
+         }
+         recipe_filter::set_removed_by(&self.metadata.name, []);
+         let _ = self.server.set_book_recipes(&self.metadata.name, Vec::new());
++        self.server.named_generators.remove_of(&self.metadata.name);
+         self.server.resend_recipe_book();
+     }
+ 
+diff --git a/crates/pumpkin-core/src/plugin/permissions.rs b/crates/pumpkin-core/src/plugin/permissions.rs
+index accee828c..cb7433730 100644
+--- a/crates/pumpkin-core/src/plugin/permissions.rs
++++ b/crates/pumpkin-core/src/plugin/permissions.rs
+@@ -75,6 +75,9 @@ pub const SERVER_READ_FILES: &str = "server.read-files";
+ /// **Warning:** it reaches worlds, player data and other plugins.
+ pub const SERVER_RESET_FILES: &str = "server.reset-files";
+ 
++/// Allows the plugin to delete the files of worlds that are not loaded.
++pub const SERVER_DELETE_WORLDS: &str = "server.delete-worlds";
++
+ /// Allows the plugin to initiate a server shutdown.
+ pub const SERVER_SHUTDOWN: &str = "server.shutdown";
+ 
+@@ -122,6 +125,9 @@ pub fn get_permission_description(permission: &str) -> Option<&'static str> {
+         SERVER_RESET_FILES => Some(
+             "Allows the plugin to move or delete server files, worlds included, at the next start. (POWERFUL)",
+         ),
++        SERVER_DELETE_WORLDS => Some(
++            "Allows the plugin to delete the files of worlds that are not loaded, the main world apart. (POWERFUL)",
++        ),
+         p if p.starts_with(SYS_ENV_PREFIX) => {
+             Some("Allows the plugin to read specific environment variables.")
+         }
+diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
+index e5be331ab..ad8881d6c 100644
+--- a/crates/pumpkin-core/src/server/mod.rs
++++ b/crates/pumpkin-core/src/server/mod.rs
+@@ -31,7 +31,7 @@ use pumpkin_data::dimension::Dimension;
+ use pumpkin_util::permission::PermissionManager;
+ use pumpkin_util::text::color::NamedColor;
+ use pumpkin_world::generation::generator::{GeneratorInit, WorldGenerator};
+-use pumpkin_world::level::{Level, LevelFolder};
++use pumpkin_world::level::Level;
+ use pumpkin_world::world::WorldPortalExt;
+ use pumpkin_world::world_info::data_files::read_world_gen_settings;
+ use tracing::{debug, error, info, warn};
+@@ -43,7 +43,6 @@ use pumpkin_util::Difficulty;
+ use pumpkin_util::GameMode;
+ use pumpkin_util::math::vector3::Vector3;
+ use pumpkin_util::text::TextComponent;
+-use pumpkin_util::world_seed::Seed;
+ use pumpkin_world::world_info::anvil::{
+     AnvilLevelInfo, LEVEL_DAT_BACKUP_FILE_NAME, LEVEL_DAT_FILE_NAME,
+ };
+@@ -83,9 +82,12 @@ mod test_environment;
+ pub mod tick_rate_manager;
+ pub mod nether_origins;
+ pub mod ticker;
++pub mod world_files;
++pub mod world_options;
+ 
+ pub use pumpkin_gametest::{GameTestOutcome, GameTestOutcomeStatus, GameTestReporter};
+ pub use recipe::RecipeManager;
++use world_options::{WorldOptions, WorldPlace, WorldTerrain};
+ pub use server_test_manager::{GameTestBatchReport, GameTestRetryOptions, GameTestRunRequest};
+ 
+ use crate::data::advancement_data::AdvancementManager;
+@@ -163,6 +165,8 @@ pub struct Server {
+     pub worlds: ArcSwap<Vec<Arc<World>>>,
+     /// Held from the loaded-world check until the new world is published.
+     world_creation: std::sync::Mutex<()>,
++    /// The generators plugins gave a name.
++    pub named_generators: world_options::NamedGenerators,
+     metadata_save: std::sync::Mutex<()>,
+     /// Worlds players entered the Nether from, so portals return them there.
+     nether_origins: nether_origins::NetherOrigins<World>,
+@@ -458,6 +462,7 @@ impl Server {
+             enchantment_manager: Arc::new(enchantment::EnchantmentManager::new()),
+             worlds: ArcSwap::from_pointee(vec![]),
+             world_creation: std::sync::Mutex::default(),
++            named_generators: world_options::NamedGenerators::default(),
+             metadata_save: std::sync::Mutex::default(),
+             nether_origins: nether_origins::NetherOrigins::default(),
+             dimensions,
+@@ -650,6 +655,7 @@ impl Server {
+         server.worlds.store(Arc::new(worlds_vec));
+ 
+         info!("All worlds loaded successfully.");
++        server.purge_deleted_worlds();
+ 
+         let source = crate::command::CommandSender::Console.into_source(&server);
+         let _ = server
+@@ -827,85 +833,14 @@ impl Server {
+         seed_override: Option<i64>,
+         build_generator: impl FnOnce(&WorldGenerator) -> Result<Arc<WorldGenerator>, String>,
+     ) -> Result<Arc<World>, String> {
+-        let name = PathBuf::from(name);
+-        let world = {
+-            let _creating = self.lock_world_creation();
+-            let path = world_storage_path(&self.basic_config.get_world_path(), &name)
+-                .ok_or_else(|| format!("invalid world name '{}'", name.display()))?;
+-            if self.find_world(&path, &dimension).is_some() {
+-                return Err(format!("world '{}' is already loaded", name.display()));
+-            }
+-            let dimension = self
+-                .datapack_manager
+-                .with_dimension_type_attributes(dimension);
+-            let existing = self.level_info_for_root(&path)?;
+-            let saved = existing.as_ref().map(|info| info.load_full());
+-            let seed = seed_override
+-                .or_else(|| saved.as_ref().map(|info| info.world_gen_settings.seed))
+-                .unwrap_or_else(|| self.level_info.load().world_gen_settings.seed);
+-            let changing_seed = saved
+-                .as_ref()
+-                .is_some_and(|info| info.world_gen_settings.seed != seed);
+-            if changing_seed
+-                && self
+-                    .worlds
+-                    .load()
+-                    .iter()
+-                    .any(|world| same_folder(&world.level.level_folder.root_folder, &path))
+-            {
+-                return Err("cannot change the seed while another dimension is loaded".into());
+-            }
+-            let generator = saved
+-                .as_ref()
+-                .and_then(|info| {
+-                    info.world_gen_settings
+-                        .dimensions
+-                        .get(dimension.minecraft_name)
+-                })
+-                .map(|settings| &settings.generator);
+-            let default_generator =
+-                Level::configured_generator(Seed(seed as u64), dimension.clone(), generator);
+-            let world_gen = build_generator(&default_generator)?;
+-            if world_gen.dimension().minecraft_name != dimension.minecraft_name {
+-                return Err("worker generator dimension mismatch".into());
+-            }
+-            let initialize = existing.is_none()
+-                && (!path.exists()
+-                    || std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none()));
+-            let folder = LevelFolder::open(path, &dimension, &self.advanced_config.world.chunk)
+-                .map_err(|err| format!("failed to open world storage: {err}"))?;
+-            let info = if let Some(info) = existing {
+-                if changing_seed {
+-                    let mut updated = (**info.load()).clone();
+-                    updated.world_gen_settings.seed = seed;
+-                    AnvilLevelInfo::write_seed(&updated, &folder.root_folder)
+-                        .map_err(|err| err.to_string())?;
+-                    info.store(Arc::new(updated));
+-                }
+-                info
+-            } else {
+-                let mut info = LevelData::default(Seed(seed as u64));
+-                if initialize {
+-                    let spawn = world_gen.find_spawn_position();
+-                    info.spawn_dimension = dimension.minecraft_name.to_string();
+-                    info.spawn_x = spawn.0.x;
+-                    info.spawn_y = spawn.0.y;
+-                    info.spawn_z = spawn.0.z;
+-                    self.world_info_writer
+-                        .write_world_info(&info, &folder.root_folder)
+-                        .map_err(|err| err.to_string())?;
+-                }
+-                Arc::new(ArcSwap::from_pointee(info))
+-            };
+-            let level = Level::from_folder_with_world_generator(
+-                &self.advanced_config.world,
+-                folder,
+-                world_gen,
+-            );
+-            self.publish_world(level, dimension, info)
+-        };
+-        self.announce_world(&world);
+-        Ok(world)
++        self.open_world(WorldOptions {
++            place: WorldPlace::Folder(name),
++            key: None,
++            dimension,
++            seed: seed_override,
++            chunk_format: None,
++            terrain: WorldTerrain::Built(Box::new(build_generator)),
++        })
+     }
+ 
+     fn lock_world_creation(&self) -> std::sync::MutexGuard<'_, ()> {
+diff --git a/crates/pumpkin-core/src/server/world_files.rs b/crates/pumpkin-core/src/server/world_files.rs
+new file mode 100644
+index 000000000..2c1be2448
+--- /dev/null
++++ b/crates/pumpkin-core/src/server/world_files.rs
+@@ -0,0 +1,372 @@
++//! Lists the worlds on disk and deletes those that are not loaded, while the server runs.
++
++use std::path::{Component, Path, PathBuf};
++use std::time::Duration;
++
++use tracing::{error, warn};
++
++use super::Server;
++use super::world_options::{WorldPlace, check_key};
++
++/// Where the files of a deleted world wait for the disk, in the folder of the main world: moving
++/// them there is instant, and the place is on the same disk.
++const DELETED: &str = ".deleted-worlds";
++/// What the game keeps in the folder of a world. None of it is a world of its own.
++const PARTS_OF_A_WORLD: [&str; 14] = [
++    "DIM-1",
++    "DIM1",
++    "advancements",
++    "data",
++    "datapacks",
++    "dimensions",
++    "entities",
++    "generated",
++    "playerdata",
++    "players",
++    "poi",
++    "region",
++    "serverconfig",
++    "stats",
++];
++/// How deep worlds are looked for, such as `maps/arena`.
++const MOST_FOLDERS_DEEP: usize = 4;
++
++/// A world with files.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct SavedWorld {
++    pub place: WorldPlace,
++    /// The name of the dimension, for those of the main world.
++    pub key: Option<String>,
++    pub loaded: bool,
++}
++
++/// The folders in `folder`, in order. Links are followed.
++fn folders_in(folder: &Path) -> Vec<(String, PathBuf)> {
++    let Ok(entries) = std::fs::read_dir(folder) else {
++        return Vec::new();
++    };
++    let mut folders: Vec<_> = entries
++        .flatten()
++        .map(|entry| {
++            (
++                entry.file_name().to_string_lossy().into_owned(),
++                entry.path(),
++            )
++        })
++        .filter(|(name, path)| !name.starts_with('.') && path.is_dir())
++        .collect();
++    folders.sort();
++    folders
++}
++
++fn is_world(folder: &Path) -> bool {
++    ["level.dat", "region", "dimensions"]
++        .iter()
++        .any(|part| folder.join(part).exists())
++}
++
++/// Calls `found` with the name and the folder of each world below `folder`, except in `skip`.
++fn find_worlds(
++    folder: &Path,
++    parent: &str,
++    skip: &[&str],
++    is_world: fn(&Path) -> bool,
++    found: &mut impl FnMut(String, &Path),
++) {
++    for (name, path) in folders_in(folder) {
++        if skip.contains(&name.as_str()) {
++            continue;
++        }
++        let name = if parent.is_empty() {
++            name
++        } else {
++            format!("{parent}/{name}")
++        };
++        if is_world(&path) {
++            found(name, &path);
++        } else if name.split('/').count() < MOST_FOLDERS_DEEP {
++            find_worlds(&path, &name, &[], is_world, found);
++        }
++    }
++}
++
++/// Whether `inner` is `outer` or in it.
++fn is_in(inner: &Path, outer: &Path) -> bool {
++    inner.starts_with(outer)
++        || matches!((inner.canonicalize(), outer.canonicalize()),
++            (Ok(inner), Ok(outer)) if inner.starts_with(&outer))
++}
++
++impl Server {
++    /// Whether a loaded world has files in `folder`.
++    fn is_in_use(&self, folder: &Path) -> bool {
++        self.worlds
++            .load()
++            .iter()
++            .any(|world| is_in(&world.level.level_folder.dim_folder, folder))
++    }
++
++    /// The worlds that have files: the folders of worlds below that of the main world, and the
++    /// dimensions of the main world that are not the game's.
++    #[must_use]
++    pub fn saved_worlds(&self) -> Vec<SavedWorld> {
++        let main = self.basic_config.get_world_path();
++        let mut worlds = Vec::new();
++        find_worlds(&main, "", &PARTS_OF_A_WORLD, is_world, &mut |name, path| {
++            worlds.push(SavedWorld {
++                place: WorldPlace::Folder(name),
++                key: None,
++                loaded: self.is_in_use(path),
++            });
++        });
++        for (namespace, folder) in folders_in(&main.join("dimensions")) {
++            if namespace == "minecraft" {
++                continue;
++            }
++            let has_chunks = |path: &Path| path.join("region").exists();
++            find_worlds(&folder, "", &[], has_chunks, &mut |name, path| {
++                worlds.push(SavedWorld {
++                    place: WorldPlace::MainWorld,
++                    key: Some(format!("{namespace}:{name}")),
++                    loaded: self.is_in_use(path),
++                });
++            });
++        }
++        worlds
++    }
++
++    /// Deletes the files of a world that is not loaded. They are out of the way when this returns,
++    /// so a world can take the same place at once, and leave the disk little by little. `false` if
++    /// there were none.
++    pub fn delete_world_files(
++        &self,
++        place: &WorldPlace,
++        key: Option<&str>,
++    ) -> Result<bool, String> {
++        let main = self.basic_config.get_world_path();
++        let folder = match (place, key) {
++            (WorldPlace::Folder(name), None) => {
++                let name = Path::new(name);
++                let mut parts = name.components();
++                let first = match parts.next() {
++                    Some(Component::Normal(first)) => first.to_string_lossy(),
++                    _ => return Err(format!("invalid world name '{}'", name.display())),
++                };
++                if !parts.all(|part| matches!(part, Component::Normal(_)))
++                    || first.starts_with('.')
++                    || PARTS_OF_A_WORLD
++                        .iter()
++                        .any(|part| first.eq_ignore_ascii_case(part))
++                {
++                    return Err(format!("invalid world name '{}'", name.display()));
++                }
++                main.join(name)
++            }
++            (WorldPlace::Folder(_), Some(_)) => {
++                return Err("the files of a world with its own folder go by the folder".into());
++            }
++            (WorldPlace::MainWorld, None) => {
++                return Err("a dimension of the main world needs a name".into());
++            }
++            (WorldPlace::MainWorld, Some(key)) => {
++                check_key(key)?;
++                let (namespace, name) = key.split_once(':').unwrap_or_default();
++                main.join("dimensions").join(namespace).join(name)
++            }
++        };
++
++        // No world opens here in between.
++        let creating = self.lock_world_creation();
++        if !folder.exists() {
++            return Ok(false);
++        }
++        if !is_world(&folder) {
++            return Err(format!("{} is not a world", folder.display()));
++        }
++        // A link among the parents could lead out of the main world, or back to it.
++        let parent = folder
++            .parent()
++            .and_then(|parent| parent.canonicalize().ok());
++        let inside = main
++            .canonicalize()
++            .is_ok_and(|main| parent.is_some_and(|parent| parent.starts_with(main)));
++        if !inside || is_in(&main, &folder) {
++            return Err(format!("{} leads out of the main world", folder.display()));
++        }
++        if self.is_in_use(&folder) {
++            return Err(format!("the world in {} is loaded", folder.display()));
++        }
++
++        let deleted = main.join(DELETED);
++        std::fs::create_dir_all(&deleted).map_err(|err| err.to_string())?;
++        let stamp = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .unwrap_or_default()
++            .as_nanos();
++        let target = deleted.join(stamp.to_string());
++        std::fs::rename(&folder, &target)
++            .map_err(|err| format!("cannot move {}: {err}", folder.display()))?;
++        drop(creating);
++        purge(target);
++        Ok(true)
++    }
++
++    /// Goes on with the worlds that were still leaving the disk when the server stopped.
++    pub(super) fn purge_deleted_worlds(&self) {
++        let deleted = self.basic_config.get_world_path().join(DELETED);
++        if deleted.exists() {
++            purge(deleted);
++        }
++    }
++}
++
++/// Deletes `folder` on a thread of its own.
++fn purge(folder: PathBuf) {
++    let name = folder.display().to_string();
++    let spawned = std::thread::Builder::new()
++        .name("World deleter".into())
++        .spawn(move || {
++            if let Err(err) = remove_slowly(&folder) {
++                warn!("Failed to delete {}: {err}", folder.display());
++            }
++        });
++    if let Err(err) = spawned {
++        error!("Failed to start deleting {name}: {err}");
++    }
++}
++
++/// Like `remove_dir_all`, leaving the disk to the server between files. A link is removed, not
++/// what it points to.
++fn remove_slowly(path: &Path) -> std::io::Result<()> {
++    if !std::fs::symlink_metadata(path)?.is_dir() {
++        // On Windows a link to a folder goes like a folder.
++        return std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path));
++    }
++    for entry in std::fs::read_dir(path)? {
++        remove_slowly(&entry?.path())?;
++        std::thread::sleep(Duration::from_millis(2));
++    }
++    std::fs::remove_dir(path)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::entity::ai::test_support;
++
++    fn world_in(folder: &Path) -> std::io::Result<()> {
++        std::fs::create_dir_all(folder.join("region"))?;
++        std::fs::write(folder.join("region/r.0.0.mca"), "x")
++    }
++
++    fn at(name: &str) -> WorldPlace {
++        WorldPlace::Folder(name.to_owned())
++    }
++
++    #[tokio::test]
++    async fn worlds_are_listed_and_only_those_not_loaded_deleted()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let main = folder.path();
++        let server = test_support::server(&folder).await?;
++        for world in ["old", "maps/one", "dimensions/my-plugin/arena"] {
++            world_in(&main.join(world))?;
++        }
++        std::fs::create_dir_all(main.join("notes"))?;
++        let loaded = {
++            let server = server.clone();
++            tokio::task::spawn_blocking(move || {
++                server.try_create_world_with_seed(
++                    "maps/two".into(),
++                    pumpkin_data::dimension::Dimension::OVERWORLD,
++                    None,
++                )
++            })
++            .await??
++        };
++
++        let saved = |place, key: Option<&str>, loaded| SavedWorld {
++            place,
++            key: key.map(ToOwned::to_owned),
++            loaded,
++        };
++        assert_eq!(
++            server.saved_worlds(),
++            [
++                saved(at("maps/one"), None, false),
++                saved(at("maps/two"), None, true),
++                saved(at("old"), None, false),
++                saved(WorldPlace::MainWorld, Some("my-plugin:arena"), false),
++            ]
++        );
++
++        for refused in [
++            "",
++            ".",
++            "..",
++            "../x",
++            "/",
++            "maps",
++            "maps/two",
++            "maps/../old",
++            "notes",
++            "dimensions",
++            "region",
++            "dimensions/minecraft/overworld",
++            ".deleted-worlds",
++        ] {
++            let result = server.delete_world_files(&at(refused), None);
++            assert!(result.is_err(), "{refused}: {result:?}");
++        }
++        let main_world = WorldPlace::MainWorld;
++        assert!(server.delete_world_files(&main_world, None).is_err());
++        for refused in ["minecraft:overworld", "my-plugin:../minecraft"] {
++            let result = server.delete_world_files(&main_world, Some(refused));
++            assert!(result.is_err(), "{refused}");
++        }
++
++        assert_eq!(server.delete_world_files(&at("old"), None), Ok(true));
++        assert!(!main.join("old").exists());
++        assert_eq!(server.delete_world_files(&at("old"), None), Ok(false));
++        assert_eq!(
++            server.delete_world_files(&main_world, Some("my-plugin:arena")),
++            Ok(true)
++        );
++        assert!(!main.join("dimensions/my-plugin/arena").exists());
++        assert!(main.join("maps/one/region/r.0.0.mca").exists());
++        // The files leave the disk in the background.
++        let deleted = main.join(DELETED);
++        for _ in 0..200 {
++            if std::fs::read_dir(&deleted)?.next().is_none() {
++                break;
++            }
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++        assert!(std::fs::read_dir(&deleted)?.next().is_none());
++        drop(loaded);
++        server.shutdown().await;
++        Ok(())
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn a_link_does_not_lead_out_of_the_main_world() -> Result<(), Box<dyn std::error::Error>>
++    {
++        let folder = tempfile::tempdir()?;
++        let outside = tempfile::tempdir()?;
++        world_in(&outside.path().join("world"))?;
++        let server = test_support::server(&folder).await?;
++        std::os::unix::fs::symlink(outside.path(), folder.path().join("maps"))?;
++        let result = server.delete_world_files(&at("maps/world"), None);
++        assert!(result.is_err(), "{result:?}");
++        assert!(outside.path().join("world/region/r.0.0.mca").exists());
++
++        // A world that is a link goes, what it points to stays.
++        std::os::unix::fs::symlink(outside.path().join("world"), folder.path().join("linked"))?;
++        assert_eq!(server.delete_world_files(&at("linked"), None), Ok(true));
++        assert!(!folder.path().join("linked").exists());
++        assert!(outside.path().join("world/region/r.0.0.mca").exists());
++        server.shutdown().await;
++        Ok(())
++    }
++}
+diff --git a/crates/pumpkin-core/src/server/world_options.rs b/crates/pumpkin-core/src/server/world_options.rs
+new file mode 100644
+index 000000000..63b043c9e
+--- /dev/null
++++ b/crates/pumpkin-core/src/server/world_options.rs
+@@ -0,0 +1,539 @@
++//! Opens worlds with options: where their files go, the name of their dimension, the format of
++//! their chunks and what they generate.
++
++use std::collections::{HashMap, HashSet};
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, LazyLock, Mutex, PoisonError};
++
++use arc_swap::ArcSwap;
++use pumpkin_config::chunk::ChunkConfig;
++use pumpkin_data::{Block, biome_extra, dimension::Dimension};
++use pumpkin_util::world_seed::Seed;
++use pumpkin_world::generation::generator::WorldGenerator;
++use pumpkin_world::level::{Level, LevelFolder};
++use pumpkin_world::world_info::anvil::AnvilLevelInfo;
++use pumpkin_world::world_info::data_files::write_world_gen_settings;
++use pumpkin_world::world_info::{
++    self, BiomeSource, Generator, GeneratorSettings, LevelData, WorldGenSettings,
++};
++use serde_json::json;
++
++use super::{Server, same_folder, world_storage_path};
++use crate::world::World;
++
++/// Where the files of a world are.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum WorldPlace {
++    /// A folder below that of the main world, with its own `level.dat`.
++    Folder(String),
++    /// The main world, as one more of its dimensions. They share `level.dat`.
++    MainWorld,
++}
++
++/// Builds the generator of a world from the one it would have.
++pub type BuildGenerator<'a> =
++    Box<dyn FnOnce(&WorldGenerator) -> Result<Arc<WorldGenerator>, String> + 'a>;
++
++/// What a world generates.
++pub enum WorldTerrain<'a> {
++    /// What the files of the world say. The terrain of the game for a new one.
++    Saved,
++    /// A generator of the game. Saved with a world that has its own folder.
++    Game(Generator),
++    /// One that is not saved with the world.
++    Built(BuildGenerator<'a>),
++}
++
++pub struct WorldOptions<'a> {
++    pub place: WorldPlace,
++    /// The name of the dimension, `namespace:name`, if not that of its type.
++    pub key: Option<String>,
++    /// The type of the dimension: one of the game's.
++    pub dimension: Dimension,
++    pub seed: Option<i64>,
++    /// The server's format if `None`. Chunks in another one are converted.
++    pub chunk_format: Option<ChunkConfig>,
++    pub terrain: WorldTerrain<'a>,
++}
++
++/// Checks the name of a dimension that is not one of the game's. It is also a folder.
++pub(super) fn check_key(key: &str) -> Result<(), String> {
++    let valid = |part: &str| {
++        !part.is_empty()
++            && part.bytes().any(|c| c != b'.')
++            && part
++                .bytes()
++                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-.".contains(&c))
++    };
++    match key.split_once(':') {
++        Some(("minecraft", _)) => Err(format!("{key} is a dimension of the game")),
++        Some((namespace, name)) if valid(namespace) && name.split('/').all(valid) => Ok(()),
++        _ => Err(format!("invalid dimension name: {key}")),
++    }
++}
++
++/// `key` for as long as the server runs, which is what [`Dimension`] takes.
++fn kept(key: &str) -> &'static str {
++    static KEYS: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Mutex::default);
++    let mut keys = KEYS.lock().unwrap_or_else(PoisonError::into_inner);
++    if let Some(key) = keys.get(key) {
++        return key;
++    }
++    let key: &'static str = Box::leak(key.to_owned().into_boxed_str());
++    keys.insert(key);
++    key
++}
++
++fn check_biome(biome: &str) -> Result<(), String> {
++    biome_extra::by_name(biome)
++        .map(|_| ())
++        .ok_or_else(|| format!("unknown biome: {biome}"))
++}
++
++/// The terrain the game gives a world of this type.
++#[must_use]
++pub fn normal_terrain(dimension: &Dimension) -> Option<Generator> {
++    WorldGenSettings::new(Seed(0))
++        .dimensions
++        .remove(dimension.minecraft_name)
++        .map(|settings| settings.generator)
++}
++
++/// The terrain the game gives a world of this type, all of it in one biome.
++pub fn single_biome_terrain(dimension: &Dimension, biome: &str) -> Result<Generator, String> {
++    check_biome(biome)?;
++    let normal = normal_terrain(dimension)
++        .ok_or_else(|| format!("{} is not a type of the game", dimension.minecraft_name))?;
++    Ok(Generator {
++        biome_source: Some(BiomeSource::Fixed {
++            biome: biome.to_owned(),
++            biome_type: "minecraft:fixed".to_owned(),
++        }),
++        ..normal
++    })
++}
++
++/// Flat terrain with `layers` of blocks from the bottom up. Without any, the world is empty.
++pub fn flat_terrain(
++    dimension: &Dimension,
++    layers: &[(String, u32)],
++    biome: &str,
++) -> Result<Generator, String> {
++    check_biome(biome)?;
++    let mut height = 0;
++    for (block, thickness) in layers {
++        if Block::from_name(block).is_none() {
++            return Err(format!("unknown block: {block}"));
++        }
++        if *thickness == 0 {
++            return Err(format!("a layer of {block} has no height"));
++        }
++        height += u64::from(*thickness);
++    }
++    if height > dimension.height as u64 {
++        return Err(format!(
++            "the layers are {height} blocks high, more than the {} of the world",
++            dimension.height
++        ));
++    }
++    let layers: Vec<_> = layers
++        .iter()
++        .map(|(block, height)| json!({ "block": block, "height": height }))
++        .collect();
++    Ok(Generator {
++        settings: Some(GeneratorSettings::Compound(json!({
++            "biome": biome,
++            "features": false,
++            "lakes": false,
++            "layers": layers,
++            "structure_overrides": [],
++        }))),
++        biome_source: None,
++        generator_type: "minecraft:flat".to_owned(),
++    })
++}
++
++/// A generator that plugins can open worlds with by its name.
++#[derive(Clone)]
++pub struct NamedGenerator {
++    /// The plugin it belongs to.
++    pub owner: String,
++    /// Changes when the same seed gives another terrain.
++    pub version: u32,
++    /// The game rules its worlds are meant to start with.
++    pub game_rules: Vec<(String, String)>,
++    pub build: Arc<dyn Fn(&WorldGenerator) -> Result<Arc<WorldGenerator>, String> + Send + Sync>,
++}
++
++#[derive(Default)]
++pub struct NamedGenerators(Mutex<HashMap<String, NamedGenerator>>);
++
++impl NamedGenerators {
++    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, NamedGenerator>> {
++        self.0.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// Replaces the one the same plugin has under `name`. Fails if it is of another plugin.
++    pub fn register(&self, name: &str, generator: NamedGenerator) -> Result<(), String> {
++        check_key(name).map_err(|_| format!("invalid generator name: {name}"))?;
++        let mut named = self.lock();
++        if let Some(other) = named.get(name)
++            && other.owner != generator.owner
++        {
++            return Err(format!("{name} is a generator of {}", other.owner));
++        }
++        named.insert(name.to_owned(), generator);
++        Ok(())
++    }
++
++    #[must_use]
++    pub fn get(&self, name: &str) -> Option<NamedGenerator> {
++        self.lock().get(name).cloned()
++    }
++
++    /// Worlds that are open keep the generators of `owner`.
++    pub fn remove_of(&self, owner: &str) {
++        self.lock().retain(|_, generator| generator.owner != owner);
++    }
++}
++
++impl Server {
++    /// The folder of a world and that of its dimension.
++    pub(super) fn folders_of(
++        &self,
++        place: &WorldPlace,
++        dimension: &Dimension,
++        key: Option<&str>,
++    ) -> Result<(PathBuf, Dimension), String> {
++        if let Some(key) = key {
++            check_key(key)?;
++        }
++        let main = self.basic_config.get_world_path();
++        match place {
++            WorldPlace::Folder(name) => {
++                let path = world_storage_path(&main, Path::new(name))
++                    .ok_or_else(|| format!("invalid world name '{name}'"))?;
++                // The folder stays one that any server can open: its dimensions have the names
++                // of the game there.
++                Ok((path, dimension.clone()))
++            }
++            WorldPlace::MainWorld => {
++                let key = key.ok_or("a dimension of the main world needs a name")?;
++                let mut named = dimension.clone();
++                named.minecraft_name = kept(key);
++                Ok((main, named))
++            }
++        }
++    }
++
++    /// Opens a world, making it if it has no files. A loaded world cannot be replaced.
++    ///
++    /// An explicit seed overrides the saved one. `level.dat` only has room for one, so the seed of
++    /// a dimension of the main world is not saved if it is another.
++    pub fn open_world(self: &Arc<Self>, options: WorldOptions<'_>) -> Result<Arc<World>, String> {
++        let WorldOptions {
++            place,
++            key,
++            dimension: kind,
++            seed,
++            chunk_format,
++            terrain,
++        } = options;
++        let (path, in_folder) = self.folders_of(&place, &kind, key.as_deref())?;
++        let own_folder = place != WorldPlace::MainWorld;
++        let world = {
++            let _creating = self.lock_world_creation();
++            if self.find_world(&path, &in_folder).is_some() {
++                return Err(format!("world '{}' is already loaded", path.display()));
++            }
++            let mut dimension = self.datapack_manager.with_dimension_type_attributes(kind);
++            if let Some(key) = &key {
++                dimension.minecraft_name = kept(key);
++                let taken = |world: &Arc<World>| world.dimension.minecraft_name == key;
++                if self.worlds.load().iter().any(taken) {
++                    return Err(format!("dimension '{key}' is already loaded"));
++                }
++            }
++
++            let existing = self.level_info_for_root(&path)?;
++            let saved = existing.as_ref().map(|info| info.load_full());
++            let seed = seed
++                .or_else(|| saved.as_ref().map(|info| info.world_gen_settings.seed))
++                .unwrap_or_else(|| self.level_info.load().world_gen_settings.seed);
++            let changing_seed = own_folder
++                && saved
++                    .as_ref()
++                    .is_some_and(|info| info.world_gen_settings.seed != seed);
++            if changing_seed
++                && self
++                    .worlds
++                    .load()
++                    .iter()
++                    .any(|world| same_folder(&world.level.level_folder.root_folder, &path))
++            {
++                return Err("cannot change the seed while another dimension is loaded".into());
++            }
++
++            let in_file = saved.as_ref().and_then(|info| {
++                let dimensions = &info.world_gen_settings.dimensions;
++                dimensions
++                    .get(in_folder.minecraft_name)
++                    .map(|settings| &settings.generator)
++            });
++            let (described, build) = match terrain {
++                WorldTerrain::Saved => (None, None),
++                WorldTerrain::Game(generator) => (Some(generator), None),
++                WorldTerrain::Built(build) => (None, Some(build)),
++            };
++            let world_gen = Level::configured_generator(
++                Seed(seed as u64),
++                dimension.clone(),
++                described.as_ref().or(in_file),
++            );
++            let world_gen = match build {
++                Some(build) => build(&world_gen)?,
++                None => world_gen,
++            };
++            if world_gen.dimension().minecraft_name != dimension.minecraft_name {
++                return Err("worker generator dimension mismatch".into());
++            }
++            let to_save = described.filter(|generator| own_folder && in_file != Some(generator));
++
++            let is_new = existing.is_none()
++                && (!path.exists()
++                    || std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none()));
++            let mut config = self.advanced_config.world.clone();
++            if let Some(format) = chunk_format {
++                config.chunk = format;
++            }
++            let folder = LevelFolder::open(path, &in_folder, &config.chunk)
++                .map_err(|err| format!("failed to open world storage: {err}"))?;
++            let root = &folder.root_folder;
++            let describe = |info: &mut LevelData, generator| {
++                let name = in_folder.minecraft_name.to_owned();
++                let settings = world_info::Dimension {
++                    generator,
++                    dimension_type: name.clone(),
++                };
++                info.world_gen_settings.dimensions.insert(name, settings);
++            };
++            let info = if let Some(info) = existing {
++                let mut updated = (**info.load()).clone();
++                if changing_seed {
++                    updated.world_gen_settings.seed = seed;
++                    AnvilLevelInfo::write_seed(&updated, root).map_err(|err| err.to_string())?;
++                }
++                let save_terrain = to_save.is_some();
++                if let Some(generator) = to_save {
++                    describe(&mut updated, generator);
++                    write_world_gen_settings(
++                        root,
++                        &updated.world_gen_settings,
++                        updated.data_version,
++                    )
++                    .map_err(|err| err.to_string())?;
++                }
++                if changing_seed || save_terrain {
++                    info.store(Arc::new(updated));
++                }
++                info
++            } else {
++                let mut info = LevelData::default(Seed(seed as u64));
++                let save_terrain = to_save.is_some();
++                if let Some(generator) = to_save {
++                    describe(&mut info, generator);
++                }
++                if is_new {
++                    let spawn = world_gen.find_spawn_position();
++                    info.spawn_dimension = dimension.minecraft_name.to_string();
++                    info.spawn_x = spawn.0.x;
++                    info.spawn_y = spawn.0.y;
++                    info.spawn_z = spawn.0.z;
++                    self.world_info_writer
++                        .write_world_info(&info, root)
++                        .map_err(|err| err.to_string())?;
++                } else if save_terrain {
++                    write_world_gen_settings(root, &info.world_gen_settings, info.data_version)
++                        .map_err(|err| err.to_string())?;
++                }
++                Arc::new(ArcSwap::from_pointee(info))
++            };
++            let level = Level::from_folder_with_world_generator(&config, folder, world_gen);
++            self.publish_world(level, dimension, info)
++        };
++        self.announce_world(&world);
++        Ok(world)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::entity::ai::test_support;
++
++    const KEY: &str = "my-plugin:arena";
++
++    fn arena(terrain: WorldTerrain<'_>) -> WorldOptions<'_> {
++        WorldOptions {
++            place: WorldPlace::Folder("arena".into()),
++            key: Some(KEY.into()),
++            dimension: Dimension::OVERWORLD,
++            seed: Some(42),
++            chunk_format: Some(ChunkConfig::Linear),
++            terrain,
++        }
++    }
++
++    fn flat(layers: &[(&str, u32)]) -> Result<Generator, String> {
++        let layers: Vec<_> = layers
++            .iter()
++            .map(|(block, height)| ((*block).to_owned(), *height))
++            .collect();
++        flat_terrain(&Dimension::OVERWORLD, &layers, "minecraft:desert")
++    }
++
++    #[test]
++    fn only_names_that_are_folders_of_their_own_are_taken() {
++        for key in ["my-plugin:arena", "a:b/c_d.1"] {
++            assert_eq!(check_key(key), Ok(()));
++        }
++        for key in [
++            "arena",
++            "minecraft:overworld",
++            "a:",
++            ":a",
++            "a:../b",
++            "a:b/../../c",
++            "..:a",
++            "a:b//c",
++            "A:b",
++            "a:b\\c",
++        ] {
++            assert!(check_key(key).is_err(), "{key}");
++        }
++    }
++
++    #[test]
++    fn terrain_with_something_unknown_is_refused() {
++        assert!(flat(&[("minecraft:bedrock", 1), ("minecraft:dirt", 3)]).is_ok());
++        assert!(flat(&[]).is_ok());
++        assert!(flat(&[("minecraft:nope", 1)]).is_err());
++        assert!(flat(&[("minecraft:dirt", 0)]).is_err());
++        assert!(flat(&[("minecraft:dirt", 400)]).is_err());
++        assert!(single_biome_terrain(&Dimension::OVERWORLD, "minecraft:nope").is_err());
++    }
++
++    #[tokio::test]
++    async fn a_world_keeps_its_terrain_and_its_folder_keeps_the_names_of_the_game()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let terrain = flat(&[("minecraft:bedrock", 1), ("minecraft:dirt", 3)])?;
++        let world = {
++            let server = server.clone();
++            tokio::task::spawn_blocking(move || {
++                let world = server.open_world(arena(WorldTerrain::Game(terrain)))?;
++                assert!(server.open_world(arena(WorldTerrain::Saved)).is_err());
++                let mut other = arena(WorldTerrain::Saved);
++                other.place = WorldPlace::Folder("other".into());
++                assert!(server.open_world(other).is_err(), "the name is taken");
++                Ok::<_, String>(world)
++            })
++            .await??
++        };
++        assert!(!folder.path().join("other").exists());
++        assert_eq!(world.dimension.minecraft_name, KEY);
++        assert_eq!(world.level.seed.0, 42);
++        assert!(
++            folder
++                .path()
++                .join("arena/dimensions/minecraft/overworld/region")
++                .exists()
++        );
++        assert!(Arc::ptr_eq(
++            &server.get_world_by_name(KEY).ok_or("not found")?,
++            &world
++        ));
++        let block = world
++            .get_block_state_async(&pumpkin_util::math::position::BlockPos::new(0, -64, 0))
++            .await;
++        assert_eq!(block.id, Block::BEDROCK.default_state.id);
++        drop(world);
++        server.unload_world(KEY).await?;
++
++        let world = {
++            let server = server.clone();
++            tokio::task::spawn_blocking(move || {
++                let mut again = arena(WorldTerrain::Saved);
++                again.seed = None;
++                server.open_world(again)
++            })
++            .await??
++        };
++        assert_eq!(world.level.seed.0, 42);
++        let WorldGenerator::Flat(flat) = &*world.level.world_gen() else {
++            return Err("the terrain was not saved".into());
++        };
++        assert_eq!(flat.layers.len(), 2);
++        assert_eq!(flat.biome, "minecraft:desert");
++        drop(world);
++        server.shutdown().await;
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn a_dimension_of_the_main_world_leaves_its_settings_alone()
++    -> Result<(), Box<dyn std::error::Error>> {
++        let folder = tempfile::tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let before = server.level_info.load_full();
++        let world = {
++            let server = server.clone();
++            tokio::task::spawn_blocking(move || {
++                let mut options = arena(WorldTerrain::Game(flat(&[])?));
++                options.place = WorldPlace::MainWorld;
++                options.key = None;
++                assert!(server.open_world(options).is_err(), "it has no name");
++                let mut options = arena(WorldTerrain::Game(flat(&[])?));
++                options.place = WorldPlace::MainWorld;
++                server.open_world(options)
++            })
++            .await??
++        };
++        assert!(Arc::ptr_eq(&world.level_info, &server.level_info));
++        assert_eq!(
++            server.level_info.load().world_gen_settings,
++            before.world_gen_settings
++        );
++        assert_eq!(world.level.seed.0, 42);
++        assert!(
++            folder
++                .path()
++                .join("dimensions/my-plugin/arena/region")
++                .exists()
++        );
++        drop(world);
++        server.shutdown().await;
++        Ok(())
++    }
++
++    #[test]
++    fn a_generator_belongs_to_its_plugin() {
++        let generators = NamedGenerators::default();
++        let of = |owner: &str, version| NamedGenerator {
++            owner: owner.into(),
++            version,
++            game_rules: Vec::new(),
++            build: Arc::new(|_| Err("not built here".into())),
++        };
++        assert!(generators.register("a:islands", of("a", 1)).is_ok());
++        assert!(generators.register("a:islands", of("b", 1)).is_err());
++        assert!(generators.register("a:islands", of("a", 2)).is_ok());
++        assert!(generators.register("islands", of("a", 1)).is_err());
++        assert_eq!(generators.get("a:islands").map(|it| it.version), Some(2));
++        generators.remove_of("b");
++        assert!(generators.get("a:islands").is_some());
++        generators.remove_of("a");
++        assert!(generators.get("a:islands").is_none());
++    }
++}
+diff --git a/crates/pumpkin-plugin-api/src/permissions.rs b/crates/pumpkin-plugin-api/src/permissions.rs
+index 8131adaa3..3b1f9aeb8 100644
+--- a/crates/pumpkin-plugin-api/src/permissions.rs
++++ b/crates/pumpkin-plugin-api/src/permissions.rs
+@@ -70,3 +70,6 @@ pub const SERVER_READ_FILES: &str = "server.read-files";
+ 
+ /// Allows the plugin to have files of the server moved or deleted at the next start.
+ pub const SERVER_RESET_FILES: &str = "server.reset-files";
++
++/// Delete the files of worlds that are not loaded
++pub const SERVER_DELETE_WORLDS: &str = "server.delete-worlds";
+diff --git a/crates/pumpkin-plugin-wit/v0.2/player.wit b/crates/pumpkin-plugin-wit/v0.2/player.wit
+index f4aa12290..658b7bb31 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/player.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/player.wit
+@@ -1218,6 +1218,11 @@ interface player {
+ 
+         /// Returns the player's inventory handle for managing main storage, armor, and equipment.
+         get-inventory: func () -> player-inventory;
++        /// The plugin whose calls last changed the items of this player (inventory, ender chest or
++        /// cursor), and how many ticks ago. `none` if none did since the player joined. In a
++        /// `player-inventory-change-event`, 1 tick or less means the plugin made the change, or part
++        /// of it. Commands a plugin runs and edits in `open-inventory-of` do not count.
++        last-plugin-write: func() -> option<tuple<string, u32>>;
+         /// The permission nodes explicitly set on the player that start with `prefix`, with
+         /// their values. An empty prefix lists all of them.
+         get-set-permissions-with-prefix: func(prefix: string) -> list<tuple<string, bool>>;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index 414569d4c..9b20a7b45 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -3,7 +3,7 @@ interface server {
+     use item-stack.{item-stack};
+     use player.{player, ban-player-options, ban-ip-options, server-link, known-server-link, server-link-label};
+     use common.{game-mode, block-pos};
+-    use %world.{%world, generator-phases};
++    use %world.{%world, generator-phases, worldgen-layer};
+     use text.{text-component};
+     use uuid.{uuid};
+     use recipe.{recipe-manager, book-recipe};
+@@ -161,6 +161,82 @@ interface server {
+         end,
+     }
+ 
++    /// Where the files of a world are.
++    variant world-place {
++        /// A folder below that of the main world, such as `arena` or `maps/arena`, with its own
++        /// `level.dat`: seed, spawn, time and game rules. The worlds of `create-world` are these.
++        folder(string),
++        /// The main world, as one more of its dimensions: `dimensions/<namespace>/<name>`. They
++        /// share `level.dat`, so also the spawn, the time and the game rules.
++        main-world,
++    }
++
++    /// How chunks are saved.
++    enum chunk-format {
++        anvil,
++        linear,
++        pump,
++    }
++
++    record flat-terrain {
++        /// Blocks and how many of each, from the bottom of the world up. Without any, the world is
++        /// empty.
++        layers: list<tuple<string, u32>>,
++        biome: string,
++    }
++
++    /// What a world generates. The terrain of the game, a biome of its own and flat terrain are
++    /// saved with a world that has its own folder; they do not change the chunks it has.
++    variant world-terrain {
++        /// What the files of the world say. The terrain of the game for a new one.
++        saved,
++        normal,
++        /// The terrain of the game, all of it in this biome.
++        single-biome(string),
++        flat(flat-terrain),
++        /// The generator a plugin gave this name with `register-world-generator`. It is not saved
++        /// with the world: give it every time the world is opened.
++        registered(string),
++    }
++
++    record world-options {
++        place: world-place,
++        /// The name of the dimension, such as `my-plugin:arena`. Players see it, and the server
++        /// remembers by it where they left. Needed in the main world. A world with its own folder
++        /// goes by the name of its type without one.
++        key: option<string>,
++        /// The type of the dimension: height, light, sky.
++        dimension: dimension,
++        /// Overrides the saved one. Without it, that one or else the one of the main world. A
++        /// dimension of the main world does not save it: give it every time.
++        seed: option<s64>,
++        /// The one of the server if not given. Chunks in another format are converted.
++        chunk-format: option<chunk-format>,
++        terrain: world-terrain,
++    }
++
++    /// A world with files.
++    record saved-world {
++        place: world-place,
++        /// For those in the main world.
++        key: option<string>,
++        loaded: bool,
++    }
++
++    /// What makes the chunks of a generator with a name.
++    variant world-generator-source {
++        /// As in `create-world-with-worker`.
++        worker(tuple<list<u8>, list<u8>, generator-phases>),
++        /// The terrain of the game with this over it, as in `world.set-worldgen-layer`.
++        layer(worldgen-layer),
++    }
++
++    record world-generator-info {
++        plugin: string,
++        version: u32,
++        game-rules: list<tuple<string, string>>,
++    }
++
+     record mob-limits {
+         /// Natural spawn caps as a percentage of vanilla, 100 is vanilla.
+         cap-percent: u8,
+@@ -324,6 +400,11 @@ interface server {
+         /// them in `server/`.
+         move-on-next-start: func(moves: list<tuple<string, string>>) -> result<_, string>;
+ 
++        /// The folder of the main world (`default_level_name` in `pumpkin.toml`), relative to the
++        /// server's directory unless it is set to somewhere else. With `server.read-files`, a
++        /// plugin finds it in `server/`.
++        get-world-folder: func() -> string;
++
+         /// What became of the last moves that a start made or undid. Needs the
+         /// `server.reset-files` permission.
+         get-last-moves: func() -> result<option<moves-result>, string>;
+@@ -453,6 +534,36 @@ interface server {
+         /// Returns an error if the world cannot be found, is the primary/default world, or still has players inside.
+         unload-world: async func(name: string) -> result<_, string>;
+ 
++        /// Opens a world with options, making it if it has no files. Fails if it is loaded, and on
++        /// a name, biome, block or generator that is not known, before it writes anything.
++        open-world: async func(options: world-options) -> result<%world, string>;
++
++        /// The worlds that have files, loaded or not: the folders of worlds below that of the main
++        /// world, and the dimensions of the main world that are not the game's. A folder that was
++        /// put there shows up too, to be opened with `world-terrain.saved`.
++        get-saved-worlds: async func() -> list<saved-world>;
++
++        /// Deletes the files of a world that is not loaded (see `unload-world`). They are out of
++        /// the way at once, so a new world can take the place right after, and leave the disk
++        /// little by little. `false` if there were none. `key` is for those in the main world.
++        /// Needs the `server.delete-worlds` permission.
++        delete-world-files: async func(place: world-place, key: option<string>) -> result<bool, string>;
++
++        /// Gives a generator a name, such as `my-plugin:islands`, for any plugin to open worlds
++        /// with until this one unloads. Replaces the one this plugin has under the name; worlds
++        /// that are open keep theirs. `version` is for whoever keeps the worlds to tell that the
++        /// same seed gives another terrain now, and `game-rules` are what they should start with:
++        /// the server applies neither.
++        register-world-generator: async func(name: string, version: u32, source: world-generator-source, game-rules: list<tuple<string, string>>) -> result<_, string>;
++
++        /// The generator with this name, if a plugin that is loaded registered one.
++        get-world-generator: func(name: string) -> option<world-generator-info>;
++
++        /// Loads chunks with a biome that is not known as plains, and keeps its name for when they
++        /// are saved, from now until the server stops. Otherwise such a chunk waits for a plugin to
++        /// register the biome. Call it once all biomes are registered.
++        keep-unknown-biomes: func();
++
+         /// Saves all players, player advancements, and loaded worlds to disk.
+         save-all: async func() -> result<_, string>;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/world.wit b/crates/pumpkin-plugin-wit/v0.2/world.wit
+index 040852a04..be05118ba 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/world.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/world.wit
+@@ -1304,7 +1304,8 @@ interface %world {
+         /// structures. It replaces the world's base generator, and the layer set before, and
+         /// keeps its overlays. Chunks that are already generated keep their terrain, so set it
+         /// before they are, and set the same layer on every start: it is not saved with the
+-        /// world. Fails on flat worlds, on worlds with a custom generator or worker, on an
++        /// world. The server loads plugins before its own worlds generate, so `on-load` is the
++        /// place for those. Fails on flat worlds, on worlds with a custom generator or worker, on an
+         /// unknown biome or structure, and on a terrain shape outside the overworld.
+         @since(version = 0.2.1)
+         set-worldgen-layer: async func(layer: worldgen-layer) -> result<_, string>;
+diff --git a/crates/pumpkin-wasm-host/src/inventory.rs b/crates/pumpkin-wasm-host/src/inventory.rs
+index 9f1f351a1..858355830 100644
+--- a/crates/pumpkin-wasm-host/src/inventory.rs
++++ b/crates/pumpkin-wasm-host/src/inventory.rs
+@@ -349,7 +349,7 @@ impl HostInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
+             pumpkin_data::item_stack::ItemStack::EMPTY.clone()
+         };
+ 
+-        let provider = accessor.get_res(&res)?;
++        let provider = accessor.get_to_change(&res)?;
+         match provider {
+             InventoryProvider::Generic(inv) => {
+                 inv.set_stack(slot as usize, stack);
+@@ -376,7 +376,7 @@ impl HostInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
+         res: Resource<WitInventory>,
+         slot: u32,
+     ) -> wasmtime::Result<Option<Resource<WitHostItemStack>>> {
+-        let provider = accessor.get_res(&res)?;
++        let provider = accessor.get_to_change(&res)?;
+         let old_stack = match provider {
+             InventoryProvider::Generic(inv) => {
+                 let s = inv.remove_stack(slot as usize);
+@@ -423,7 +423,7 @@ impl HostInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
+         accessor: &Accessor<PluginHostState, Self>,
+         res: Resource<WitInventory>,
+     ) -> wasmtime::Result<()> {
+-        let provider = accessor.get_res(&res)?;
++        let provider = accessor.get_to_change(&res)?;
+         match provider {
+             InventoryProvider::Generic(inv) => {
+                 inv.clear();
+@@ -484,7 +484,7 @@ impl HostInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
+         item: Resource<WitHostItemStack>,
+     ) -> wasmtime::Result<Option<Resource<WitHostItemStack>>> {
+         let stack = accessor.take_res(item)?.lock().await.clone();
+-        let provider = accessor.get_res(&res)?;
++        let provider = accessor.get_to_change(&res)?;
+         let leftover = insert_into_provider(&provider, stack);
+         if let Some(leftover) = leftover {
+             Ok(Some(accessor.add_res(Arc::new(Mutex::new(leftover)))?))
+@@ -498,7 +498,7 @@ impl HostInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
+         res: Resource<WitInventory>,
+         items: Vec<Resource<WitHostItemStack>>,
+     ) -> wasmtime::Result<Vec<Resource<WitHostItemStack>>> {
+-        let provider = accessor.get_res(&res)?;
++        let provider = accessor.get_to_change(&res)?;
+         let mut leftovers = Vec::new();
+         for item_res in items {
+             let stack = accessor.take_res(item_res)?.lock().await.clone();
+@@ -518,7 +518,7 @@ impl HostInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
+         if target.is_empty() {
+             return Ok(None);
+         }
+-        let provider = accessor.get_res(&res)?;
++        let provider = accessor.get_to_change(&res)?;
+         let size = provider_size(&provider);
+ 
+         for slot in (0..size).rev() {
+@@ -991,7 +991,7 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState>
+         state: Resource<WitInventoryState>,
+     ) -> wasmtime::Result<()> {
+         let state = accessor.get_res(&state)?;
+-        let player = accessor.get_res(&res)?;
++        let player = accessor.get_to_change(&res)?;
+ 
+         let cursor = state.restore(player.inventory());
+         update_cursor_stack(&player, &cursor);
+@@ -1039,7 +1039,7 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState>
+         if stack.is_empty() {
+             return Ok(None);
+         }
+-        let player = accessor.get_res(&res)?;
++        let player = accessor.get_to_change(&res)?;
+         let inv = player.inventory();
+         let max_per_slot = stack
+             .get_max_stack_size()
+@@ -1106,7 +1106,7 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState>
+         } else {
+             pumpkin_data::item_stack::ItemStack::EMPTY.clone()
+         };
+-        let player = accessor.get_res(&res)?;
++        let player = accessor.get_to_change(&res)?;
+         update_cursor_stack(&player, &stack);
+         let serializer = ItemStackSerializer::from(stack);
+         let packet = pumpkin_protocol::java::client::play::CSetCursorItem::new(&serializer);
+@@ -1125,7 +1125,7 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState>
+         } else {
+             pumpkin_data::item_stack::ItemStack::EMPTY.clone()
+         };
+-        let player = accessor.get_res(&res)?;
++        let player = accessor.get_to_change(&res)?;
+ 
+         let hand = from_wasm_hand(hand);
+         let slot = match hand {
+@@ -1144,7 +1144,7 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState>
+         res: Resource<WitPlayerInventory>,
+         items: Vec<Option<Resource<WitHostItemStack>>>,
+     ) -> wasmtime::Result<()> {
+-        let player = accessor.get_res(&res)?;
++        let player = accessor.get_to_change(&res)?;
+         let mut items = items.into_iter();
+         for (slot, item) in items.by_ref().take(36).enumerate() {
+             let stack = if let Some(item_res) = item {
+@@ -1199,7 +1199,7 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState>
+         } else {
+             pumpkin_data::item_stack::ItemStack::EMPTY.clone()
+         };
+-        let player = accessor.get_res(&res)?;
++        let player = accessor.get_to_change(&res)?;
+         player.inventory().set_slot(39, stack.clone());
+         let stack_serializer = ItemStackSerializer::from(stack);
+         let packet = CSetContainerSlot::new(0, 0, 5, &stack_serializer);
+@@ -1217,7 +1217,7 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState>
+         } else {
+             pumpkin_data::item_stack::ItemStack::EMPTY.clone()
+         };
+-        let player = accessor.get_res(&res)?;
++        let player = accessor.get_to_change(&res)?;
+         player.inventory().set_slot(38, stack.clone());
+         let stack_serializer = ItemStackSerializer::from(stack);
+         let packet = CSetContainerSlot::new(0, 0, 6, &stack_serializer);
+@@ -1235,7 +1235,7 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState>
+         } else {
+             pumpkin_data::item_stack::ItemStack::EMPTY.clone()
+         };
+-        let player = accessor.get_res(&res)?;
++        let player = accessor.get_to_change(&res)?;
+         player.inventory().set_slot(37, stack.clone());
+         let stack_serializer = ItemStackSerializer::from(stack);
+         let packet = CSetContainerSlot::new(0, 0, 7, &stack_serializer);
+@@ -1253,7 +1253,7 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState>
+         } else {
+             pumpkin_data::item_stack::ItemStack::EMPTY.clone()
+         };
+-        let player = accessor.get_res(&res)?;
++        let player = accessor.get_to_change(&res)?;
+         player.inventory().set_slot(36, stack.clone());
+         let stack_serializer = ItemStackSerializer::from(stack);
+         let packet = CSetContainerSlot::new(0, 0, 8, &stack_serializer);
+@@ -1271,7 +1271,7 @@ impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState>
+         } else {
+             pumpkin_data::item_stack::ItemStack::EMPTY.clone()
+         };
+-        let player = accessor.get_res(&res)?;
++        let player = accessor.get_to_change(&res)?;
+         player.inventory().set_slot(40, stack.clone());
+         let stack_serializer = ItemStackSerializer::from(stack);
+         let packet = CSetContainerSlot::new(0, 0, 45, &stack_serializer);
+diff --git a/crates/pumpkin-wasm-host/src/lib.rs b/crates/pumpkin-wasm-host/src/lib.rs
+index c76692b83..fbf8a6bcc 100644
+--- a/crates/pumpkin-wasm-host/src/lib.rs
++++ b/crates/pumpkin-wasm-host/src/lib.rs
+@@ -78,6 +78,7 @@ pub mod text;
+ pub mod uuid;
+ mod wasi;
+ pub mod world;
++mod world_options;
+ pub mod worldgen_worker;
+ 
+ /// The plugin handed to the plugin manager for a loaded wasm plugin.
+@@ -717,12 +718,37 @@ pub(crate) async fn in_active_context<R>(
+ 
+ /// Resource-table access from an [`Accessor`] without holding the store borrow across an
+ /// `.await`.
++/// Something with items that may be those of a player.
++pub(crate) trait ItemHolder {
++    fn player(&self) -> Option<&std::sync::Arc<pumpkin_core::entity::player::Player>>;
++}
++
++impl ItemHolder for std::sync::Arc<pumpkin_core::entity::player::Player> {
++    fn player(&self) -> Option<&std::sync::Arc<pumpkin_core::entity::player::Player>> {
++        Some(self)
++    }
++}
++
++impl ItemHolder for state::InventoryProvider {
++    fn player(&self) -> Option<&std::sync::Arc<pumpkin_core::entity::player::Player>> {
++        match self {
++            Self::Generic(_) => None,
++            Self::PlayerMain(player) | Self::PlayerEnderChest(player) => Some(player),
++        }
++    }
++}
++
+ pub(crate) trait AccessorExt {
+     fn get_res<T: FromResource>(&self, res: &Resource<T>) -> wasmtime::Result<T::Internal>
+     where
+         T::Internal: Clone;
+     fn take_res<T: FromResource>(&self, res: Resource<T>) -> wasmtime::Result<T::Internal>;
+     fn add_res<T: FromResource>(&self, item: T::Internal) -> wasmtime::Result<Resource<T>>;
++    /// [`Self::get_res`] of what a plugin is about to change the items of. The player they belong
++    /// to, if any, remembers which plugin it was.
++    fn get_to_change<T: FromResource>(&self, res: &Resource<T>) -> wasmtime::Result<T::Internal>
++    where
++        T::Internal: Clone + ItemHolder;
+     fn server(&self) -> wasmtime::Result<std::sync::Arc<pumpkin_core::server::Server>>;
+     /// The plugin's own context.
+     fn own_context(&self) -> wasmtime::Result<std::sync::Arc<Context>>;
+@@ -749,6 +775,20 @@ impl AccessorExt for Accessor<PluginHostState, HasSelf<PluginHostState>> {
+         self.with(|mut host| host.get().add(item))
+     }
+ 
++    fn get_to_change<T: FromResource>(&self, res: &Resource<T>) -> wasmtime::Result<T::Internal>
++    where
++        T::Internal: Clone + ItemHolder,
++    {
++        self.with(|mut host| {
++            let state = host.get();
++            let holder = state.get(res)?.clone();
++            if let (Some(player), Some(plugin)) = (holder.player(), &state.name) {
++                player.note_plugin_write(plugin);
++            }
++            Ok(holder)
++        })
++    }
++
+     fn server(&self) -> wasmtime::Result<std::sync::Arc<pumpkin_core::server::Server>> {
+         self.with(|mut host| host.get().require_server().cloned())
+     }
+diff --git a/crates/pumpkin-wasm-host/src/player.rs b/crates/pumpkin-wasm-host/src/player.rs
+index 13f0bab02..f3af1ff46 100644
+--- a/crates/pumpkin-wasm-host/src/player.rs
++++ b/crates/pumpkin-wasm-host/src/player.rs
+@@ -2370,6 +2370,13 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
+         Ok(player.can_see(&other.gameprofile.id))
+     }
+ 
++    fn last_plugin_write(
++        &mut self,
++        player: Resource<Player>,
++    ) -> wasmtime::Result<Option<(String, u32)>> {
++        Ok(self.get(&player)?.last_plugin_write())
++    }
++
+     fn is_using_item(&mut self, player: Resource<Player>) -> wasmtime::Result<bool> {
+         Ok(self.get(&player)?.is_using_item())
+     }
+@@ -3419,7 +3426,7 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
+         accepted: Vec<Vec<Resource<WitHostItemStack>>>,
+         most: bool,
+     ) -> wasmtime::Result<pumpkin::plugin::recipe::GridFill> {
+-        let player = accessor.get_res(&player)?;
++        let player = accessor.get_to_change(&player)?;
+         let mut stacks = Vec::with_capacity(accepted.len());
+         for ingredient in accepted {
+             stacks.push(accessor.take_stacks(ingredient).await?);
+@@ -3569,7 +3576,7 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
+         } else {
+             pumpkin_data::item_stack::ItemStack::EMPTY.clone()
+         };
+-        let player = accessor.get_res(&player)?;
++        let player = accessor.get_to_change(&player)?;
+ 
+         let hand = from_wasm_hand(hand);
+         let slot = match hand {
+@@ -3594,7 +3601,7 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
+         } else {
+             pumpkin_data::item_stack::ItemStack::EMPTY.clone()
+         };
+-        let player = accessor.get_res(&player)?;
++        let player = accessor.get_to_change(&player)?;
+ 
+         player.inventory().set_stack(slot as usize, stack.clone());
+ 
+@@ -3609,7 +3616,7 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
+         slot: pumpkin::plugin::world::EquipmentSlot,
+         amount: i32,
+     ) -> wasmtime::Result<bool> {
+-        let player = accessor.get_res(&player)?;
++        let player = accessor.get_to_change(&player)?;
+         let internal_slot = crate::living_entity::from_wit_equipment_slot(slot);
+         run_blocking(accessor, move || {
+             let Some(slot_index) = player.inventory().equipment_slot_index(&internal_slot) else {
+@@ -3630,7 +3637,7 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
+         player: Resource<Player>,
+         amount: i32,
+     ) -> wasmtime::Result<bool> {
+-        let player = accessor.get_res(&player)?;
++        let player = accessor.get_to_change(&player)?;
+         run_blocking(accessor, move || {
+             let slot_index = player.inventory().get_selected_slot() as usize;
+             if player.inventory().get_slot(slot_index).is_empty() {
+@@ -3699,7 +3706,7 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
+         } else {
+             pumpkin_data::item_stack::ItemStack::EMPTY.clone()
+         };
+-        let player = accessor.get_res(&player)?;
++        let player = accessor.get_to_change(&player)?;
+ 
+         let ec = player.ender_chest_inventory();
+         ec.set_stack(slot as usize, stack.clone());
+@@ -3731,7 +3738,7 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
+         accessor: &Accessor<PluginHostState, Self>,
+         player: Resource<Player>,
+     ) -> wasmtime::Result<()> {
+-        let player = accessor.get_res(&player)?;
++        let player = accessor.get_to_change(&player)?;
+         let ec = player.ender_chest_inventory();
+         ec.clear();
+ 
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index 3e20d6cba..31fa0efdc 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -49,6 +49,22 @@ use pumpkin_core::plugin::permissions;
+ use crate::pumpkin::plugin::server::MobLimits as WitMobLimits;
+ use pumpkin_core::world::mob_limits::MobLimits;
+ 
++/// `folder` as seen from `server`, with `/` between its parts. Whole if it is not in there.
++fn relative_folder(folder: &std::path::Path, server: Option<&std::path::Path>) -> String {
++    let inside = server
++        .and_then(|server| folder.strip_prefix(server).ok())
++        .unwrap_or(folder);
++    if inside.is_absolute() {
++        return inside.to_string_lossy().into_owned();
++    }
++    let parts: Vec<_> = inside
++        .components()
++        .filter(|part| *part != std::path::Component::CurDir)
++        .map(|part| part.as_os_str().to_string_lossy())
++        .collect();
++    parts.join("/")
++}
++
+ fn process_memory() -> Option<u64> {
+     let pid = sysinfo::get_current_pid().ok()?;
+     let mut system = sysinfo::System::new().ok()?;
+@@ -362,6 +378,31 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
+             .and_then(|()| pumpkin_core::reset::queue(std::path::Path::new("."), &paths)))
+     }
+ 
++    fn get_world_generator(
++        &mut self,
++        _rep: Resource<Server>,
++        name: String,
++    ) -> wasmtime::Result<Option<pumpkin::plugin::server::WorldGeneratorInfo>> {
++        let generator = self.require_server()?.named_generators.get(&name);
++        Ok(
++            generator.map(|generator| pumpkin::plugin::server::WorldGeneratorInfo {
++                plugin: generator.owner,
++                version: generator.version,
++                game_rules: generator.game_rules,
++            }),
++        )
++    }
++
++    fn keep_unknown_biomes(&mut self, _rep: Resource<Server>) -> wasmtime::Result<()> {
++        pumpkin_world::biome::custom::keep_unknown_names();
++        Ok(())
++    }
++
++    fn get_world_folder(&mut self, _rep: Resource<Server>) -> wasmtime::Result<String> {
++        let folder = self.require_server()?.basic_config.get_world_path();
++        Ok(relative_folder(&folder, std::env::current_dir().ok().as_deref()))
++    }
++
+     fn move_on_next_start(
+         &mut self,
+         _rep: Resource<Server>,
+@@ -1353,6 +1394,72 @@ impl pumpkin::plugin::server::HostServerWithStore<PluginHostState> for HasSelf<P
+         }
+     }
+ 
++    async fn open_world(
++        accessor: &Accessor<PluginHostState, Self>,
++        _rep: Resource<Server>,
++        options: pumpkin::plugin::server::WorldOptions,
++    ) -> wasmtime::Result<Result<Resource<pumpkin::plugin::world::World>, String>> {
++        let server = accessor.server()?;
++        let dimension = to_internal_dimension(options.dimension);
++        let world = run_blocking(accessor, move || {
++            let options = crate::world_options::from_wit_options(options, dimension, &server)?;
++            server.open_world(options)
++        })
++        .await?;
++        Ok(match world {
++            Ok(world) => Ok(accessor.add_res(world)?),
++            Err(error) => Err(error),
++        })
++    }
++
++    async fn get_saved_worlds(
++        accessor: &Accessor<PluginHostState, Self>,
++        _rep: Resource<Server>,
++    ) -> wasmtime::Result<Vec<pumpkin::plugin::server::SavedWorld>> {
++        let server = accessor.server()?;
++        let worlds = run_blocking(accessor, move || server.saved_worlds()).await?;
++        Ok(worlds
++            .into_iter()
++            .map(crate::world_options::to_wit_saved_world)
++            .collect())
++    }
++
++    async fn delete_world_files(
++        accessor: &Accessor<PluginHostState, Self>,
++        _rep: Resource<Server>,
++        place: pumpkin::plugin::server::WorldPlace,
++        key: Option<String>,
++    ) -> wasmtime::Result<Result<bool, String>> {
++        let allowed =
++            accessor.with(|mut host| host.get().may(permissions::SERVER_DELETE_WORLDS, "delete worlds"));
++        if let Err(refused) = allowed {
++            return Ok(Err(refused));
++        }
++        let server = accessor.server()?;
++        let place = crate::world_options::from_wit_place(place);
++        run_blocking(accessor, move || {
++            server.delete_world_files(&place, key.as_deref())
++        })
++        .await
++    }
++
++    async fn register_world_generator(
++        accessor: &Accessor<PluginHostState, Self>,
++        _rep: Resource<Server>,
++        name: String,
++        version: u32,
++        source: pumpkin::plugin::server::WorldGeneratorSource,
++        game_rules: Vec<(String, String)>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let context = accessor.own_context()?;
++        let cache_dir = accessor.with(|mut host| host.get().cache_dir.clone());
++        run_blocking(accessor, move || {
++            let build = crate::world_options::from_wit_source(source, cache_dir)?;
++            context.register_generator(&name, version, game_rules, build)
++        })
++        .await
++    }
++
+     async fn unload_world(
+         accessor: &Accessor<PluginHostState, Self>,
+         _rep: Resource<Server>,
+@@ -2025,17 +2132,23 @@ const fn to_internal_dimension(dimension: Dimension) -> pumpkin_data::dimension:
+ }
+ 
+ impl PluginHostState {
+-    fn may_reset_files(&self) -> Result<(), String> {
+-        let permission = pumpkin_core::plugin::permissions::SERVER_RESET_FILES;
++    fn may(&self, permission: &str, what: &str) -> Result<(), String> {
+         if self.permissions.iter().any(|p| p == permission) {
+             Ok(())
+         } else {
+             Err(format!(
+-                "Plugin lacks required `{permission}` permission to move or clear server files"
++                "Plugin lacks required `{permission}` permission to {what}"
+             ))
+         }
+     }
+ 
++    fn may_reset_files(&self) -> Result<(), String> {
++        self.may(
++            permissions::SERVER_RESET_FILES,
++            "move or clear server files",
++        )
++    }
++
+     /// Opens a socket if the plugin has one of `permissions`, and starts the task that runs its
+     /// handler whenever the socket has something.
+     fn listen(
+@@ -2088,3 +2201,27 @@ impl PluginHostState {
+         Ok(Ok(id))
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::relative_folder;
++    use std::path::Path;
++
++    #[test]
++    fn the_world_folder_is_told_from_the_server_directory() {
++        let server = std::env::temp_dir();
++        for (folder, told) in [
++            ("world".into(), "world"),
++            ("./worlds/main/".into(), "worlds/main"),
++            (server.join("worlds").join("main"), "worlds/main"),
++        ] {
++            assert_eq!(relative_folder(&folder, Some(&server)), told);
++        }
++        let elsewhere = server.join("world");
++        let server = server.join("server");
++        assert_eq!(
++            Path::new(&relative_folder(&elsewhere, Some(&server))),
++            elsewhere
++        );
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/world.rs b/crates/pumpkin-wasm-host/src/world.rs
+index 6feb63c49..91f91821d 100644
+--- a/crates/pumpkin-wasm-host/src/world.rs
++++ b/crates/pumpkin-wasm-host/src/world.rs
+@@ -3817,13 +3817,49 @@ fn convert_worldgen_layer(
+     }
+ }
+ 
++pub(crate) fn declared_layer(
++    layer: pumpkin::plugin::world::WorldgenLayer,
++) -> Result<Arc<pumpkin_world::generation::declared_layer::DeclaredLayer>, String> {
++    use pumpkin_world::generation::declared_layer::DeclaredLayer;
++    DeclaredLayer::new(convert_worldgen_layer(layer)).map(Arc::new)
++}
++
++fn with_layer(
++    seed: pumpkin_util::world_seed::Seed,
++    dimension: &pumpkin_data::dimension::Dimension,
++    layer: &Arc<pumpkin_world::generation::declared_layer::DeclaredLayer>,
++) -> Result<Arc<pumpkin_world::generation::generator::VanillaGenerator>, String> {
++    use pumpkin_world::generation::generator::VanillaGenerator;
++    if layer.shapes_terrain() && *dimension != pumpkin_data::dimension::Dimension::OVERWORLD {
++        return Err("only the overworld has a relief to reshape".to_string());
++    }
++    Ok(Arc::new(VanillaGenerator::new_with_layer(
++        seed,
++        dimension.clone(),
++        layer.clone(),
++    )))
++}
++
++/// The terrain of the game with `layer` over it, for a world with the seed and the dimension of
++/// `existing`.
++pub(crate) fn layered_generator(
++    existing: &pumpkin_world::generation::generator::WorldGenerator,
++    layer: &Arc<pumpkin_world::generation::declared_layer::DeclaredLayer>,
++) -> Result<Arc<pumpkin_world::generation::generator::WorldGenerator>, String> {
++    let seed = pumpkin_util::world_seed::Seed(existing.seed());
++    with_layer(seed, existing.dimension(), layer).map(|generator| {
++        Arc::new(pumpkin_world::generation::generator::WorldGenerator::Noise(
++            generator,
++        ))
++    })
++}
++
+ /// Swaps the world's base generator for the vanilla one with the layer on top.
+ fn apply_worldgen_layer(
+     world: &pumpkin_core::world::World,
+     layer: pumpkin::plugin::world::WorldgenLayer,
+ ) -> Result<(), String> {
+-    use pumpkin_world::generation::declared_layer::DeclaredLayer;
+-    use pumpkin_world::generation::generator::{VanillaGenerator, WorldGenerator};
++    use pumpkin_world::generation::generator::WorldGenerator;
+ 
+     const REFUSED: &str = "flat worlds and custom generators can't take a worldgen layer";
+     let takes_layer = |generator: &WorldGenerator| match generator {
+@@ -3832,18 +3868,11 @@ fn apply_worldgen_layer(
+         _ => false,
+     };
+ 
+-    let layer = DeclaredLayer::new(convert_worldgen_layer(layer))?;
+-    if layer.shapes_terrain() && world.dimension != pumpkin_data::dimension::Dimension::OVERWORLD {
+-        return Err("only the overworld has a relief to reshape".to_string());
+-    }
++    let layer = declared_layer(layer)?;
+     if !takes_layer(&world.level.world_gen()) {
+         return Err(REFUSED.to_string());
+     }
+-    let layered = Arc::new(VanillaGenerator::new_with_layer(
+-        world.level.seed,
+-        world.dimension.clone(),
+-        Arc::new(layer),
+-    ));
++    let layered = with_layer(world.level.seed, &world.dimension, &layer)?;
+ 
+     let mut result = Ok(());
+     world.level.world_gen.rcu(|current| {
+diff --git a/crates/pumpkin-wasm-host/src/world_options.rs b/crates/pumpkin-wasm-host/src/world_options.rs
+new file mode 100644
+index 000000000..adc8208af
+--- /dev/null
++++ b/crates/pumpkin-wasm-host/src/world_options.rs
+@@ -0,0 +1,104 @@
++//! What a plugin gives to open a world with, in the terms of the server.
++
++use std::sync::Arc;
++
++use pumpkin_config::chunk::{AnvilChunkConfig, ChunkConfig};
++use pumpkin_core::server::Server;
++use pumpkin_core::server::world_files::SavedWorld;
++use pumpkin_core::server::world_options::{
++    WorldOptions, WorldPlace, WorldTerrain, flat_terrain, normal_terrain, single_biome_terrain,
++};
++use pumpkin_data::dimension::Dimension;
++use pumpkin_world::generation::generator::WorldGenerator;
++
++use crate::pumpkin::plugin::server::{
++    ChunkFormat as WitChunkFormat, SavedWorld as WitSavedWorld,
++    WorldGeneratorSource as WitGeneratorSource, WorldOptions as WitWorldOptions,
++    WorldPlace as WitWorldPlace, WorldTerrain as WitWorldTerrain,
++};
++
++/// Builds a generator from the one a world would have.
++pub(crate) type Build =
++    Box<dyn Fn(&WorldGenerator) -> Result<Arc<WorldGenerator>, String> + Send + Sync>;
++
++pub(crate) fn from_wit_place(place: WitWorldPlace) -> WorldPlace {
++    match place {
++        WitWorldPlace::Folder(name) => WorldPlace::Folder(name),
++        WitWorldPlace::MainWorld => WorldPlace::MainWorld,
++    }
++}
++
++pub(crate) fn to_wit_saved_world(world: SavedWorld) -> WitSavedWorld {
++    WitSavedWorld {
++        place: match world.place {
++            WorldPlace::Folder(name) => WitWorldPlace::Folder(name),
++            WorldPlace::MainWorld => WitWorldPlace::MainWorld,
++        },
++        key: world.key,
++        loaded: world.loaded,
++    }
++}
++
++pub(crate) fn from_wit_options(
++    options: WitWorldOptions,
++    dimension: Dimension,
++    server: &Server,
++) -> Result<WorldOptions<'static>, String> {
++    let terrain = match options.terrain {
++        WitWorldTerrain::Saved => WorldTerrain::Saved,
++        WitWorldTerrain::Normal => normal_terrain(&dimension)
++            .map(WorldTerrain::Game)
++            .ok_or("the terrain of the game is missing")?,
++        WitWorldTerrain::SingleBiome(biome) => {
++            WorldTerrain::Game(single_biome_terrain(&dimension, &biome)?)
++        }
++        WitWorldTerrain::Flat(flat) => {
++            WorldTerrain::Game(flat_terrain(&dimension, &flat.layers, &flat.biome)?)
++        }
++        WitWorldTerrain::Registered(name) => {
++            let generator = server
++                .named_generators
++                .get(&name)
++                .ok_or_else(|| format!("no plugin registered the generator {name}"))?;
++            WorldTerrain::Built(Box::new(move |existing| (generator.build)(existing)))
++        }
++    };
++    Ok(WorldOptions {
++        place: from_wit_place(options.place),
++        key: options.key,
++        dimension,
++        seed: options.seed,
++        chunk_format: options.chunk_format.map(|format| match format {
++            WitChunkFormat::Anvil => match &server.advanced_config.world.chunk {
++                // With the compression the server is set to.
++                ChunkConfig::Anvil(config) => ChunkConfig::Anvil(config.clone()),
++                _ => ChunkConfig::Anvil(AnvilChunkConfig::default()),
++            },
++            WitChunkFormat::Linear => ChunkConfig::Linear,
++            WitChunkFormat::Pump => ChunkConfig::Pump,
++        }),
++        terrain,
++    })
++}
++
++/// Fails on a layer with something unknown. A worker is only compiled with the first world.
++pub(crate) fn from_wit_source(
++    source: WitGeneratorSource,
++    cache_dir: Option<std::path::PathBuf>,
++) -> Result<Build, String> {
++    Ok(match source {
++        WitGeneratorSource::Worker((wasm_bytes, config, phases)) => Box::new(move |existing| {
++            crate::world::build_hybrid_generator(
++                &wasm_bytes,
++                config.clone(),
++                cache_dir.as_deref(),
++                phases,
++                existing,
++            )
++        }),
++        WitGeneratorSource::Layer(layer) => {
++            let layer = crate::world::declared_layer(layer)?;
++            Box::new(move |existing| crate::world::layered_generator(existing, &layer))
++        }
++    })
++}

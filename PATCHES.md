@@ -423,6 +423,51 @@ Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
 Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
+### ganchos: mundos com opcoes, geradores com nome e quem mexeu no inventario
+
+- feat(wasm): server.open-world abre um mundo em uma pasta propria ou como dimensao do mundo principal, com nome, seed, formato dos chunks e terreno (do jogo, de um bioma, plano, vazio ou de um gerador com nome)
+- feat(wasm): server.register-world-generator da nome a um gerador do plugin, com versao e regras de jogo, e server.get-world-generator le o que foi registrado
+- feat(wasm): server.get-saved-worlds lista os mundos do disco e server.delete-world-files apaga um que nao esta carregado, com a permissao server.delete-worlds
+- feat(wasm): server.keep-unknown-biomes mantem os biomas que o servidor nao conhece
+- feat(wasm): player.last-plugin-write diz qual plugin mudou por ultimo os itens de um jogador e ha quantos ticks
+- feat(wasm): server.get-world-folder da a pasta do mundo principal
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: programas auxiliares de um plugin
+
+- feat(wasm): server.start-program mantem um programa ao lado do servidor, como um tunel, e avisa o plugin a cada linha escrita e quando ele termina (program-events); stop-program o encerra
+- feat(wasm): so inicia o que o dono liberou em "plugins: programs" do blueberry.yml, com a permissao server.run-programs; um arquivo que o plugin poderia trocar e recusado
+- feat(wasm): o programa para quando o plugin e descarregado ou o servidor para
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: dano com autor, pergunta se pode ferir e ajustes de flechas
+
+- feat(wasm): `living-entity.damage-by` fere com um autor, que leva o credito da morte
+- feat(wasm): `server.may-damage` diz se o jogador pode ferir a entidade, pelas regras do jogo e pelos plugins (evento nomeado `player-damage-check`)
+- feat(wasm): `entity.get-arrow-data` e `set-arrow-data` leem e mudam dano, perfuracao, critico e quem pode recolher a flecha
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: estruturas, biomas e decoracoes de um plugin no gerador do jogo
+
+- feat(wasm): server.register-worldgen-files registra arquivos de um datapack (estruturas jigsaw, conjuntos, pools, processadores, modelos, loot, tags)
+- feat(wasm): server.register-worldgen-biome registra um bioma que gera como um do jogo, com os mobs dele
+- feat(wasm): layer-builder e world.set-built-layer poem estruturas e decoracoes em um mundo
+- feat(wasm): world.get-structure-ids, find-structure e get-chunk-structures
+- feat(worldgen): um worker le as pecas de estrutura do seu chunk com get_structures
+- feat(command): /locate structure acha as estruturas adicionadas
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: um plugin nao trava mais o servidor com um evento que ele mesmo causou
+
+- fix(wasm): living-entity.add-effect, player.chat, player.perform-command e register-custom-items rodam fora da thread do plugin, e ele recebe os eventos que causou
+- fix(wasm): um evento causado por uma funcao sincrona nao espera mais pelo proprio plugin: o ouvinte dele fica de fora e o log avisa uma vez
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
 ## desempenho
 
 ### desempenho: chunks e mundo

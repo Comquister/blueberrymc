@@ -1,0 +1,468 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 08:25:27 +0000
+Subject: [PATCH 76/76] ganchos: um plugin nao trava mais o servidor com um
+ evento que ele mesmo causou
+
+- fix(wasm): living-entity.add-effect, player.chat, player.perform-command e register-custom-items rodam fora da thread do plugin, e ele recebe os eventos que causou
+- fix(wasm): um evento causado por uma funcao sincrona nao espera mais pelo proprio plugin: o ouvinte dele fica de fora e o log avisa uma vez
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ crates/pumpkin-core/src/plugin/mod.rs         | 15 +++-
+ crates/pumpkin-plugin-runtime/src/chain.rs    | 54 ++++++++++++
+ .../src/executor/mod.rs                       |  7 +-
+ crates/pumpkin-plugin-runtime/src/lib.rs      |  2 +-
+ crates/pumpkin-plugin-runtime/src/tests.rs    | 83 ++++++++++++++++++-
+ crates/pumpkin-wasm-host/src/context.rs       |  7 +-
+ crates/pumpkin-wasm-host/src/events/mod.rs    | 24 +++++-
+ crates/pumpkin-wasm-host/src/lib.rs           |  4 +
+ crates/pumpkin-wasm-host/src/living_entity.rs | 10 ++-
+ crates/pumpkin-wasm-host/src/player.rs        | 27 +++---
+ crates/pumpkin-wasm-host/src/server.rs        |  8 +-
+ 11 files changed, 214 insertions(+), 27 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/plugin/mod.rs b/crates/pumpkin-core/src/plugin/mod.rs
+index 971c4556a..3e10940b9 100644
+--- a/crates/pumpkin-core/src/plugin/mod.rs
++++ b/crates/pumpkin-core/src/plugin/mod.rs
+@@ -14,7 +14,7 @@ use std::{
+     path::{Path, PathBuf},
+     pin::{Pin, pin},
+     sync::{
+-        Arc, Mutex as SyncMutex, PoisonError, RwLock as SyncRwLock,
++        Arc, Mutex as SyncMutex, OnceLock, PoisonError, RwLock as SyncRwLock,
+         atomic::{AtomicBool, AtomicU64},
+     },
+     thread::ThreadId,
+@@ -69,6 +69,18 @@ static NEXT_MANAGER_ID: AtomicU64 = AtomicU64::new(0);
+ /// (waiting plugin, awaited plugin) for every `on_load` waiting on an initialization.
+ /// Shared by all managers, a cycle can run through more than one.
+ static INIT_WAITS: SyncMutex<Vec<(PluginKey, PluginKey)>> = SyncMutex::new(Vec::new());
++
++/// Called before an event dispatch blocks its thread. What it returns is dropped once the
++/// handlers are done.
++type BeforeBlocking = fn() -> Option<Box<dyn Any>>;
++static BEFORE_BLOCKING: OnceLock<BeforeBlocking> = OnceLock::new();
++
++/// Lets the host of the WASM plugins know when a thread it runs guests on blocks for event
++/// handlers. Only the first call counts.
++pub fn before_blocking_dispatch(hook: BeforeBlocking) {
++    let _ = BEFORE_BLOCKING.set(hook);
++}
++
+ pub use api::*;
+ pub use packet_interest::{PacketGates, PacketIds, PacketInterest};
+ 
+@@ -2669,6 +2681,7 @@ impl PluginManager {
+     }
+ 
+     fn block_on_dispatch(server: &Arc<Server>, dispatch: Pin<&mut dyn Future<Output = ()>>) {
++        let _blocked = BEFORE_BLOCKING.get().and_then(|hook| hook());
+         let dispatch = || server.runtime.block_on(dispatch);
+         if tokio::runtime::Handle::try_current().is_ok() {
+             tokio::task::block_in_place(dispatch);
+diff --git a/crates/pumpkin-plugin-runtime/src/chain.rs b/crates/pumpkin-plugin-runtime/src/chain.rs
+index 8cb14e84a..950823e3a 100644
+--- a/crates/pumpkin-plugin-runtime/src/chain.rs
++++ b/crates/pumpkin-plugin-runtime/src/chain.rs
+@@ -521,6 +521,8 @@ pub struct ReentryState {
+     roots: Mutex<Vec<RootCall>>,
+     /// Tells waits that want their turn back to go on without it.
+     go_on: Notify,
++    /// The chain of each host call that blocks the driver's thread, see [`block_driver`].
++    blocked: Mutex<Vec<Option<u64>>>,
+ }
+ 
+ struct ActiveCall {
+@@ -556,9 +558,30 @@ impl ReentryState {
+             groups: Mutex::new(TaskGroups::default()),
+             roots: Mutex::new(Vec::new()),
+             go_on: Notify::new(),
++            blocked: Mutex::new(Vec::new()),
+         }
+     }
+ 
++    fn blocked(&self) -> std::sync::MutexGuard<'_, Vec<Option<u64>>> {
++        self.blocked.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// Whether a call into this Store from here would wait for itself: the Store's thread is
++    /// blocked until the caller is done.
++    pub fn is_blocked_on_caller(self: &Arc<Self>) -> bool {
++        let blocked = self.blocked();
++        if blocked.is_empty() {
++            return false;
++        }
++        let chain_id = ReentryContext::current().map(|context| context.chain_id);
++        (chain_id.is_some() && blocked.contains(&chain_id))
++            || DRIVER_REENTRY.with_borrow(|driver| {
++                driver
++                    .as_ref()
++                    .is_some_and(|driver| Arc::ptr_eq(driver, self))
++            })
++    }
++
+     fn roots(&self) -> std::sync::MutexGuard<'_, Vec<RootCall>> {
+         self.roots.lock().unwrap_or_else(PoisonError::into_inner)
+     }
+@@ -821,6 +844,37 @@ thread_local! {
+     static DRIVER_REENTRY: RefCell<Option<Arc<ReentryState>>> = const { RefCell::new(None) };
+ }
+ 
++/// A Store whose thread is blocked by host code, until this is dropped.
++pub struct BlockedDriver {
++    state: Arc<ReentryState>,
++    chain_id: Option<u64>,
++}
++
++/// Host code calls this before it blocks its thread for other guest calls. If a Store runs on
++/// the thread, its guest sits in a synchronous import, and no call can enter it until the host
++/// code is done: a call that this same host code waits for fails with [`StoreBlocked`] instead
++/// of never returning.
++pub fn block_driver() -> Option<BlockedDriver> {
++    let state = DRIVER_REENTRY.with_borrow(Clone::clone)?;
++    let chain_id = ReentryContext::current().map(|context| context.chain_id);
++    state.blocked().push(chain_id);
++    Some(BlockedDriver { state, chain_id })
++}
++
++impl Drop for BlockedDriver {
++    fn drop(&mut self) {
++        let mut blocked = self.state.blocked();
++        if let Some(index) = blocked.iter().rposition(|chain| *chain == self.chain_id) {
++            blocked.remove(index);
++        }
++    }
++}
++
++/// A guest was called while it waits for the caller in a synchronous import.
++#[derive(Clone, Copy, Debug, thiserror::Error)]
++#[error("the plugin is waiting for this in a synchronous call to the server")]
++pub struct StoreBlocked;
++
+ /// Swaps its slot with `DRIVER_REENTRY` on creation and again on drop, so a poll costs no
+ /// reference count changes and nested drivers restore the outer one.
+ struct DriverReentryGuard<'a>(&'a mut Option<Arc<ReentryState>>);
+diff --git a/crates/pumpkin-plugin-runtime/src/executor/mod.rs b/crates/pumpkin-plugin-runtime/src/executor/mod.rs
+index cd950b139..09b51ec72 100644
+--- a/crates/pumpkin-plugin-runtime/src/executor/mod.rs
++++ b/crates/pumpkin-plugin-runtime/src/executor/mod.rs
+@@ -26,8 +26,8 @@ use self::{
+ use crate::{
+     RuntimeSpawner,
+     chain::{
+-        ReentryContext, ReentryState, RootAdmissionGuard, WriterCallback, driver_scope,
+-        import_scope, import_sync_scope,
++        ReentryContext, ReentryState, RootAdmissionGuard, StoreBlocked, WriterCallback,
++        driver_scope, import_scope, import_sync_scope,
+     },
+     lifecycle::{DriverError, DriverJoin, DriverState, Lifecycle},
+     policy::{LegacySyncReentry, StorePolicy},
+@@ -248,6 +248,9 @@ where
+                 "Wasm plugin store failed during a guest call: {message}"
+             )));
+         }
++        if self.shared.reentry.is_blocked_on_caller() {
++            return Err(StoreBlocked.into());
++        }
+         // The writer waits only as long as this call is awaited, not as long as its guest tasks.
+         let writer_callback = packet_writer.map(WriterCallback::wait);
+         let (result, receiver) = oneshot::channel();
+diff --git a/crates/pumpkin-plugin-runtime/src/lib.rs b/crates/pumpkin-plugin-runtime/src/lib.rs
+index bb7fad855..4afd5af3c 100644
+--- a/crates/pumpkin-plugin-runtime/src/lib.rs
++++ b/crates/pumpkin-plugin-runtime/src/lib.rs
+@@ -4,7 +4,7 @@ mod lifecycle;
+ mod policy;
+ mod spawn;
+ 
+-pub use chain::{current_packet_writer, outside_turn};
++pub use chain::{BlockedDriver, StoreBlocked, block_driver, current_packet_writer, outside_turn};
+ pub use executor::{
+     LegacyGuestScope, LegacyStore, StoreDataMut, StoreExecutor, StoreFuture, StoreHandle,
+ };
+diff --git a/crates/pumpkin-plugin-runtime/src/tests.rs b/crates/pumpkin-plugin-runtime/src/tests.rs
+index 73d67863e..cb63b80fe 100644
+--- a/crates/pumpkin-plugin-runtime/src/tests.rs
++++ b/crates/pumpkin-plugin-runtime/src/tests.rs
+@@ -24,7 +24,7 @@ use wasmtime::{
+ 
+ use super::{
+     DriverError, DriverState, LegacyStore, LegacySyncReentry, MAX_SYNC_REENTRY_DEPTH,
+-    RuntimeSpawner, SpawnError, SpawnFuture,
++    RuntimeSpawner, SpawnError, SpawnFuture, StoreBlocked, StoreHandle, block_driver,
+     chain::{ReentryContext, RootAdmission, before_root_release, scope},
+ };
+ 
+@@ -1171,6 +1171,87 @@ async fn sync_host_import_into_another_store_joins_the_chain() {
+     }
+ }
+ 
++/// A synchronous import that blocks its thread for a call into its own Store, directly or through
++/// another plugin, gets an error for that call. Without it both would wait for each other.
++#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
++async fn a_blocked_store_refuses_the_calls_it_waits_for() {
++    for through_another in [false, true] {
++        let policy = LegacySyncReentry::new();
++        let other = legacy_store(test_store(), &policy).await;
++        let own: Arc<std::sync::OnceLock<StoreHandle<TestHostState, LegacySyncReentry>>> =
++            Arc::default();
++        let refused = Arc::new(AtomicUsize::new(0));
++        let engine = test_engine();
++        let component =
++            Component::new(&engine, host_call_component(false)).expect("test component");
++        let mut linker = Linker::<TestHostState>::new(&engine);
++        let (own_for_host, other_for_host) = (Arc::clone(&own), other.handle());
++        let refused_for_host = Arc::clone(&refused);
++        linker
++            .root()
++            .func_wrap("host", move |_store, ()| {
++                let own = own_for_host.get().expect("the store started").clone();
++                let other = other_for_host.clone();
++                let refused = Arc::clone(&refused_for_host);
++                let back = async move {
++                    let result = own.call_guest(|_| Box::pin(async { Ok(()) })).await;
++                    if result.is_err_and(|error| error.is::<StoreBlocked>()) {
++                        refused.fetch_add(1, Ordering::SeqCst);
++                    }
++                };
++                let runtime = tokio::runtime::Handle::current();
++                let _blocked = block_driver();
++                tokio::task::block_in_place(|| {
++                    runtime.block_on(timeout(Duration::from_secs(1), async move {
++                        if through_another {
++                            other
++                                .call_guest(move |_| {
++                                    Box::pin(async move {
++                                        back.await;
++                                        Ok(())
++                                    })
++                                })
++                                .await
++                        } else {
++                            back.await;
++                            Ok(())
++                        }
++                    }))
++                })
++                .map_err(|_| wasmtime::Error::msg("the store waited for itself"))?
++            })
++            .expect("link host function");
++        let mut store = Store::new(&engine, TestHostState);
++        let instance = linker
++            .instantiate_async(&mut store, &component)
++            .await
++            .expect("instantiate test component");
++        let run = instance
++            .get_typed_func::<(), ()>(&mut store, "run")
++            .expect("run export");
++        let driver = legacy_store(store, &policy).await;
++        assert!(own.set(driver.handle()).is_ok());
++
++        driver
++            .call_guest(move |mut context| Box::pin(async move { context.call(run, ()).await }))
++            .await
++            .expect("the import returned");
++        assert_eq!(refused.load(Ordering::SeqCst), 1);
++
++        // The Store takes calls again once the import is over.
++        driver
++            .call_guest(|_| Box::pin(async { Ok(()) }))
++            .await
++            .expect("a call after the import");
++        for store in [driver, other] {
++            store
++                .shutdown(|_| Box::pin(async move { Ok(()) }))
++                .await
++                .expect("shut down test store");
++        }
++    }
++}
++
+ /// The unload call holds the admission like any root, so its imports join its chain.
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn sync_host_import_during_shutdown_joins_the_chain() {
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index 5239bf50e..64063638c 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -892,7 +892,10 @@ impl pumpkin::plugin::context::HostContextWithStore<PluginHostState> for HasSelf
+         let (names, stacks): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+         let stacks = accessor.take_stacks(stacks).await?;
+         let items = names.into_iter().zip(stacks).collect();
+-        Ok(context.register_custom_items(&namespace, items))
++        crate::run_blocking(accessor, move || {
++            context.register_custom_items(&namespace, items)
++        })
++        .await
+     }
+ 
+     async fn register_command(
+@@ -965,6 +968,8 @@ impl PluginHostState {
+             plugin,
+             packets,
+             source: ctx.get_metadata().name.clone(),
++            event,
++            missed: std::sync::atomic::AtomicBool::new(false),
+         });
+ 
+         ctx.register_event_dyn(event, &handler);
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index 2ed34bf4f..1f5d68553 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -3,7 +3,11 @@ use pumpkin_core::plugin::{
+     PacketIds, PacketInterest,
+     server::packet::{PacketReceivedEvent, PacketSentEvent},
+ };
+-use std::sync::Arc;
++use pumpkin_plugin_runtime::StoreBlocked;
++use std::sync::{
++    Arc,
++    atomic::{AtomicBool, Ordering},
++};
+ 
+ use pumpkin_data::item_stack::ItemStack;
+ use tokio::sync::Mutex;
+@@ -1745,6 +1749,9 @@ pub struct WasmPluginEventHandler {
+     /// For a handler of packet events that said what it reads: nothing else crosses into the
+     /// plugin.
+     pub packets: Option<PacketFilter>,
++    pub event: &'static str,
++    /// Whether the log already says that this handler missed an event of its own plugin.
++    pub missed: AtomicBool,
+ }
+ 
+ /// The packets of Java clients a handler reads.
+@@ -2028,9 +2035,20 @@ impl DynEventHandler for WasmPluginEventHandler {
+                     })
+                 })
+                 .await;
+-            if let Err(error) = result {
+-                tracing::error!(handler_id, %error, "Wasm event dispatch failed");
++            let Err(error) = result else {
++                return;
++            };
++            if error.is::<StoreBlocked>() {
++                if !self.missed.swap(true, Ordering::Relaxed) {
++                    tracing::warn!(
++                        "Plugin {} caused the event {} with a synchronous call, so its own handler cannot run for it: {error}",
++                        self.source,
++                        self.event
++                    );
++                }
++                return;
+             }
++            tracing::error!(handler_id, %error, "Wasm event dispatch failed");
+         })
+     }
+ 
+diff --git a/crates/pumpkin-wasm-host/src/lib.rs b/crates/pumpkin-wasm-host/src/lib.rs
+index 9daf66ca2..812767d81 100644
+--- a/crates/pumpkin-wasm-host/src/lib.rs
++++ b/crates/pumpkin-wasm-host/src/lib.rs
+@@ -134,6 +134,10 @@ impl WasmPluginLoader {
+                 "Plugin signature verification is disabled. Only do this if you fully trust your plugins and their sources, because unsigned or tampered WASM plugins will be loaded without verification."
+             );
+         }
++        pumpkin_core::plugin::before_blocking_dispatch(|| {
++            pumpkin_plugin_runtime::block_driver()
++                .map(|blocked| Box::new(blocked) as Box<dyn std::any::Any>)
++        });
+         Self {
+             verify_signatures,
+             legacy_sync_reentry: LegacySyncReentry::new(),
+diff --git a/crates/pumpkin-wasm-host/src/living_entity.rs b/crates/pumpkin-wasm-host/src/living_entity.rs
+index c2cc7962b..2d69863c0 100644
+--- a/crates/pumpkin-wasm-host/src/living_entity.rs
++++ b/crates/pumpkin-wasm-host/src/living_entity.rs
+@@ -688,10 +688,12 @@ impl HostLivingEntityWithStore<PluginHostState> for HasSelf<PluginHostState> {
+             show_icon: effect.show_icon,
+             blend: false,
+         };
+-        if let Some(living) = entity.get_living_entity() {
+-            living.add_effect(effect);
+-        }
+-        Ok(())
++        run_blocking(accessor, move || {
++            if let Some(living) = entity.get_living_entity() {
++                living.add_effect(effect);
++            }
++        })
++        .await
+     }
+ 
+     async fn clear_effects(
+diff --git a/crates/pumpkin-wasm-host/src/player.rs b/crates/pumpkin-wasm-host/src/player.rs
+index f3af1ff46..1a205995f 100644
+--- a/crates/pumpkin-wasm-host/src/player.rs
++++ b/crates/pumpkin-wasm-host/src/player.rs
+@@ -3499,10 +3499,13 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
+             ))
+         })?;
+ 
+-        let command_str = command.strip_prefix('/').unwrap_or(&command);
+-        let dispatcher = server.command_dispatcher.load();
+-        let source = player.get_command_source(&server);
+-        dispatcher.handle_command(&source, command_str);
++        run_blocking(accessor, move || {
++            let command = command.strip_prefix('/').unwrap_or(&command);
++            let dispatcher = server.command_dispatcher.load();
++            let source = player.get_command_source(&server);
++            dispatcher.handle_command(&source, command);
++        })
++        .await?;
+         Ok(true)
+     }
+ 
+@@ -3519,11 +3522,13 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
+             ))
+         })?;
+ 
+-        if let Some(command) = message.strip_prefix('/') {
+-            let dispatcher = server.command_dispatcher.load();
+-            let source = player.get_command_source(&server);
+-            dispatcher.handle_command(&source, command);
+-        } else {
++        run_blocking(accessor, move || {
++            if let Some(command) = message.strip_prefix('/') {
++                let dispatcher = server.command_dispatcher.load();
++                let source = player.get_command_source(&server);
++                dispatcher.handle_command(&source, command);
++                return;
++            }
+             let config = &server.advanced_config;
+             let decorated = pumpkin_util::text::TextComponent::chat_decorated(
+                 &config.chat.format,
+@@ -3536,8 +3541,8 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
+                 0,
+                 None,
+             );
+-        }
+-        Ok(())
++        })
++        .await
+     }
+ 
+     async fn send_equipment_change(
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index 71a228b2f..bb595498c 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -1063,9 +1063,11 @@ impl pumpkin::plugin::server::HostServerWithStore<PluginHostState> for HasSelf<P
+         let (names, stacks): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+         let stacks = accessor.take_stacks(stacks).await?;
+         let items = names.into_iter().zip(stacks).collect();
+-        Ok(accessor
+-            .own_context()?
+-            .register_custom_items(&namespace, items))
++        let context = accessor.own_context()?;
++        run_blocking(accessor, move || {
++            context.register_custom_items(&namespace, items)
++        })
++        .await
+     }
+ 
+     async fn set_book_recipes(

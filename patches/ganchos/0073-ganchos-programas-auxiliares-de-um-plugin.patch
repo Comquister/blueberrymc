@@ -1,0 +1,944 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 04:03:35 +0000
+Subject: [PATCH 73/76] ganchos: programas auxiliares de um plugin
+
+- feat(wasm): server.start-program mantem um programa ao lado do servidor, como um tunel, e avisa o plugin a cada linha escrita e quando ele termina (program-events); stop-program o encerra
+- feat(wasm): so inicia o que o dono liberou em "plugins: programs" do blueberry.yml, com a permissao server.run-programs; um arquivo que o plugin poderia trocar e recusado
+- feat(wasm): o programa para quando o plugin e descarregado ou o servidor para
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ Cargo.lock                                    |   1 +
+ .../examples/blueberry_fixture.rs             |   6 +
+ crates/pumpkin-config/src/blueberry.rs        |  36 +-
+ crates/pumpkin-core/src/plugin/permissions.rs |   6 +
+ crates/pumpkin-plugin-api/src/lib.rs          |   1 +
+ crates/pumpkin-plugin-api/src/permissions.rs  |   3 +
+ crates/pumpkin-plugin-api/src/programs.rs     |  35 ++
+ crates/pumpkin-plugin-wit/v0.2/server.wit     |  30 ++
+ crates/pumpkin-wasm-host/Cargo.toml           |   4 +
+ crates/pumpkin-wasm-host/src/lib.rs           |   1 +
+ crates/pumpkin-wasm-host/src/plugin.rs        |   2 +
+ crates/pumpkin-wasm-host/src/programs.rs      | 458 ++++++++++++++++++
+ crates/pumpkin-wasm-host/src/runtime.rs       |  14 +-
+ crates/pumpkin-wasm-host/src/server.rs        |  93 +++-
+ 14 files changed, 687 insertions(+), 3 deletions(-)
+ create mode 100644 crates/pumpkin-plugin-api/src/programs.rs
+ create mode 100644 crates/pumpkin-wasm-host/src/programs.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 922591db6..d1b2d5278 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3460,6 +3460,7 @@ dependencies = [
+  "flate2",
+  "hex",
+  "hyper",
++ "libc",
+  "postcard",
+  "pumpkin-auth",
+  "pumpkin-config",
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 9dcc699c1..c654c8914 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -223,6 +223,12 @@ fn use_extensions(server: &Server) {
+         server.socket_close(socket);
+     }
+     let _ = pumpkin_plugin_api::sockets::listen_tcp(server, 0, |_| async {});
++    if let Ok(program) =
++        pumpkin_plugin_api::programs::start(server, "tunnel", &[], &[], |_| async {})
++    {
++        let _ = server.program_events(program);
++        server.stop_program(program);
++    }
+     let _ = server.get_biome_names();
+     for world in server.get_all_worlds() {
+         let _ = world.get_chunk_section(0, 0, 0);
+diff --git a/crates/pumpkin-config/src/blueberry.rs b/crates/pumpkin-config/src/blueberry.rs
+index bf0c3ff9d..2fb245a90 100644
+--- a/crates/pumpkin-config/src/blueberry.rs
++++ b/crates/pumpkin-config/src/blueberry.rs
+@@ -8,9 +8,10 @@
+ //!   enabled: false
+ //! ```
+ 
++use std::collections::BTreeMap;
+ use std::fs;
+ use std::io::ErrorKind;
+-use std::path::Path;
++use std::path::{Path, PathBuf};
+ 
+ use serde::{Deserialize, Serialize};
+ use serde_norway::Value;
+@@ -39,6 +40,13 @@ const PLUGINS_WARNING: &str = "\
+ # (.dll, .so, .dylib) has no sandbox at all: if the server does not run in a
+ # container, it can reach your whole machine. A WebAssembly plugin stays inside
+ # its sandbox, but can be given the network and the environment variables.
++#
++# programs: the programs each plugin may start on this machine, by the name the
++# plugin asks for. A plugin also needs the permission `server.run-programs`, and
++# chooses the arguments, so never name a shell or an interpreter. For example:
++#   programs:
++#     my-plugin:
++#       tunnel: /usr/local/bin/cloudflared
+ ";
+ 
+ /// What `blueberry.yml` and `blueberry-world.yml` can say.
+@@ -62,6 +70,17 @@ pub struct BlueberryPluginsConfig {
+     /// sandbox: outside a container it can reach the whole machine. A WebAssembly
+     /// plugin stays sandboxed, but can be given the network and the environment variables.
+     pub accept_all_permissions: bool,
++    /// The files of the programs each plugin may start, by the name of the plugin and then the
++    /// one it asks for. The plugin chooses the arguments and needs `server.run-programs` too.
++    pub programs: BTreeMap<String, BTreeMap<String, PathBuf>>,
++}
++
++impl BlueberryPluginsConfig {
++    /// The file of the program `plugin` knows as `name`, if it may start it.
++    #[must_use]
++    pub fn program(&self, plugin: &str, name: &str) -> Option<PathBuf> {
++        self.programs.get(plugin)?.get(name).cloned()
++    }
+ }
+ 
+ impl BlueberryConfig {
+@@ -213,6 +232,21 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn a_program_is_of_the_plugin_it_is_named_for() {
++        let folder = tempfile::tempdir().unwrap();
++        let file = folder.path().join(CONFIG_FILE);
++        fs::write(
++            &file,
++            "plugins:\n  programs:\n    site:\n      tunnel: /opt/tunnel\n",
++        )
++        .unwrap();
++        let plugins = BlueberryConfig::load_server(&file).plugins;
++        assert_eq!(plugins.program("site", "tunnel"), Some("/opt/tunnel".into()));
++        assert_eq!(plugins.program("site", "other"), None);
++        assert_eq!(plugins.program("other", "tunnel"), None);
++    }
++
+     #[test]
+     fn a_new_file_warns_about_accepting_all_permissions() {
+         let folder = tempfile::tempdir().unwrap();
+diff --git a/crates/pumpkin-core/src/plugin/permissions.rs b/crates/pumpkin-core/src/plugin/permissions.rs
+index cb7433730..2d74c614c 100644
+--- a/crates/pumpkin-core/src/plugin/permissions.rs
++++ b/crates/pumpkin-core/src/plugin/permissions.rs
+@@ -78,6 +78,9 @@ pub const SERVER_RESET_FILES: &str = "server.reset-files";
+ /// Allows the plugin to delete the files of worlds that are not loaded.
+ pub const SERVER_DELETE_WORLDS: &str = "server.delete-worlds";
+ 
++/// Allows the plugin to start the programs the owner named for it in `blueberry.yml`.
++pub const SERVER_RUN_PROGRAMS: &str = "server.run-programs";
++
+ /// Allows the plugin to initiate a server shutdown.
+ pub const SERVER_SHUTDOWN: &str = "server.shutdown";
+ 
+@@ -128,6 +131,9 @@ pub fn get_permission_description(permission: &str) -> Option<&'static str> {
+         SERVER_DELETE_WORLDS => Some(
+             "Allows the plugin to delete the files of worlds that are not loaded, the main world apart. (POWERFUL)",
+         ),
++        SERVER_RUN_PROGRAMS => Some(
++            "Allows the plugin to start the programs that `plugins: programs` in blueberry.yml names for it. (POWERFUL)",
++        ),
+         p if p.starts_with(SYS_ENV_PREFIX) => {
+             Some("Allows the plugin to read specific environment variables.")
+         }
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index c6743d1ec..d962ffdd3 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -43,6 +43,7 @@ pub mod events;
+ pub mod gametest;
+ mod registry;
+ pub mod scheduler;
++pub mod programs;
+ pub mod sockets;
+ pub mod worldgen;
+ 
+diff --git a/crates/pumpkin-plugin-api/src/permissions.rs b/crates/pumpkin-plugin-api/src/permissions.rs
+index 3b1f9aeb8..7a4e747f4 100644
+--- a/crates/pumpkin-plugin-api/src/permissions.rs
++++ b/crates/pumpkin-plugin-api/src/permissions.rs
+@@ -73,3 +73,6 @@ pub const SERVER_RESET_FILES: &str = "server.reset-files";
+ 
+ /// Delete the files of worlds that are not loaded
+ pub const SERVER_DELETE_WORLDS: &str = "server.delete-worlds";
++
++/// Start the programs the owner of the server named for this plugin in `blueberry.yml`
++pub const SERVER_RUN_PROGRAMS: &str = "server.run-programs";
+diff --git a/crates/pumpkin-plugin-api/src/programs.rs b/crates/pumpkin-plugin-api/src/programs.rs
+new file mode 100644
+index 000000000..babf6d10a
+--- /dev/null
++++ b/crates/pumpkin-plugin-api/src/programs.rs
+@@ -0,0 +1,35 @@
++//! Programs that run beside the server for the plugin, such as a tunnel.
++//!
++//! The owner of the server names each one in `blueberry.yml`, and the plugin needs
++//! `server.run-programs`:
++//!
++//! ```yaml
++//! plugins:
++//!   programs:
++//!     my-plugin:
++//!       tunnel: /usr/local/bin/cloudflared
++//! ```
++//!
++//! The handler takes what the program did with [`Server::program_events`], and
++//! [`Server::stop_program`] stops it. To keep it running, start it again when it exited.
++
++use std::future::Future;
++
++use crate::{Server, scheduler};
++
++/// Starts the program `name` and runs `handler` whenever it writes a line or ends. A secret goes
++/// in `environment`: everyone on the machine can read `arguments`.
++pub fn start<F, Fut>(
++    server: &Server,
++    name: &str,
++    arguments: &[String],
++    environment: &[(String, String)],
++    handler: F,
++) -> Result<u32, String>
++where
++    F: Fn(Server) -> Fut + Send + Sync + 'static,
++    Fut: Future<Output = ()> + 'static,
++{
++    let handler = scheduler::register_handler(handler);
++    server.start_program(name, arguments, environment, handler)
++}
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index 9b20a7b45..08b827d6a 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -317,6 +317,16 @@ interface server {
+         disconnected(u32),
+     }
+ 
++    /// Something a program of `start-program` did.
++    variant program-event {
++        /// A line of its standard output, without the end of the line.
++        output(string),
++        /// A line of its standard error.
++        error-output(string),
++        /// It ended, with its exit code unless a signal ended it. Nothing follows.
++        exited(option<s32>),
++    }
++
+     record moves-result {
+         moves: list<tuple<string, string>>,
+         /// Why all of them were undone; `none` if all were made.
+@@ -441,6 +451,26 @@ interface server {
+         /// Closes a socket with its connections, or one connection.
+         socket-close: func(socket: u32);
+ 
++        /// Starts a program that runs beside the server, such as a tunnel. `name` is the one the
++        /// owner of the server gave it for this plugin under `plugins: programs` in
++        /// `blueberry.yml`, with the file to run; nothing else can be started. Needs
++        /// `server.run-programs`.
++        ///
++        /// It runs in the data folder of this plugin, without input. Of the environment of the
++        /// server it gets only the basics, such as `PATH` and `HOME`, and `environment`, which is
++        /// the place for a secret: everyone on the machine can read `arguments`. The server logs
++        /// neither.
++        ///
++        /// Whenever it writes a line or ends, the task handler `handler-id` runs at once, off the
++        /// tick, and takes it with `program-events`. The server stops it when this plugin unloads.
++        start-program: func(name: string, arguments: list<string>, environment: list<tuple<string, string>>, handler-id: u32) -> result<u32, string>;
++        /// What a program did since the last call. At most 1024 events wait, further lines are
++        /// dropped; its end never is. A line over 8 KiB comes in pieces.
++        program-events: func(program: u32) -> list<program-event>;
++        /// Asks a program to end, and ends it after 5 seconds if it did not (on Windows, at once).
++        /// `exited` still comes.
++        stop-program: func(program: u32);
++
+         /// Hands these note block states to custom blocks: they no longer tune, play, change
+         /// instrument or power. The `sacrificed` instruments (`bass`, `flute`...) are never
+         /// produced by placing or updating a note block, which leaves their states free. The
+diff --git a/crates/pumpkin-wasm-host/Cargo.toml b/crates/pumpkin-wasm-host/Cargo.toml
+index e60f63539..2249e81ca 100644
+--- a/crates/pumpkin-wasm-host/Cargo.toml
++++ b/crates/pumpkin-wasm-host/Cargo.toml
+@@ -18,6 +18,7 @@ tokio = { workspace = true, features = [
+     "io-util",
+     "net",
+     "macros",
++    "process",
+     "rt-multi-thread",
+     "sync",
+     "time",
+@@ -56,6 +57,9 @@ tracing-serde-structured = { workspace = true }
+ wasm-encoder.workspace = true
+ zip.workspace = true
+ 
++[target.'cfg(unix)'.dependencies]
++libc = { workspace = true }
++
+ [dev-dependencies]
+ wasmtime = { workspace = true, features = ["wat"] }
+ tempfile.workspace = true
+diff --git a/crates/pumpkin-wasm-host/src/lib.rs b/crates/pumpkin-wasm-host/src/lib.rs
+index fbf8a6bcc..34ba03bec 100644
+--- a/crates/pumpkin-wasm-host/src/lib.rs
++++ b/crates/pumpkin-wasm-host/src/lib.rs
+@@ -64,6 +64,7 @@ pub mod mob;
+ pub mod permission;
+ pub mod player;
+ pub mod plugin;
++mod programs;
+ pub mod recipe;
+ mod runtime;
+ mod sockets;
+diff --git a/crates/pumpkin-wasm-host/src/plugin.rs b/crates/pumpkin-wasm-host/src/plugin.rs
+index 0a715fe63..581f3199f 100644
+--- a/crates/pumpkin-wasm-host/src/plugin.rs
++++ b/crates/pumpkin-wasm-host/src/plugin.rs
+@@ -218,6 +218,8 @@ pub struct WasmPlugin {
+     pub blueberry_version: Option<String>,
+     pub store: LegacyStore,
+     pub task_scheduler: Arc<TaskScheduler>,
++    /// Programs the host keeps running for the plugin.
++    pub(crate) programs: crate::programs::Programs,
+ }
+ 
+ impl WasmPlugin {
+diff --git a/crates/pumpkin-wasm-host/src/programs.rs b/crates/pumpkin-wasm-host/src/programs.rs
+new file mode 100644
+index 000000000..5f536fd53
+--- /dev/null
++++ b/crates/pumpkin-wasm-host/src/programs.rs
+@@ -0,0 +1,458 @@
++//! Programs the host keeps running for a plugin, such as a tunnel, out of those the owner of the
++//! server named for it in `blueberry.yml`.
++//!
++//! As with sockets, a plugin cannot wait between its calls: what a program writes is queued, and
++//! the plugin's handler runs at once, away from the tick, to take it.
++
++use std::collections::HashMap;
++use std::ffi::OsString;
++use std::io;
++use std::path::{Path, PathBuf};
++use std::process::Stdio;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
++use std::time::Duration;
++
++use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
++use tokio::process::{Child, Command};
++use tokio::sync::{Notify, mpsc, oneshot};
++use tokio::task::{JoinHandle, JoinSet};
++
++/// Programs one plugin may have at once, those whose end it did not take yet included.
++const MAX_PROGRAMS: usize = 8;
++/// Events a program queues for the plugin. Past it lines are dropped: a program must not stop
++/// because nobody reads what it says.
++const QUEUED_EVENTS: usize = 1024;
++/// A longer line arrives in pieces.
++const MAX_LINE: u64 = 8192;
++/// How long a program has to end by itself when it is told to stop.
++const STOP_LIMIT: Duration = Duration::from_secs(5);
++/// How long the last lines are waited for. What the program started may hold its output open.
++const LAST_LINES_LIMIT: Duration = Duration::from_secs(1);
++
++/// What a program gets from the environment of the server. The rest can hold secrets, so the
++/// plugin says what else it needs.
++const INHERITED: &[&str] = &[
++    "PATH",
++    "HOME",
++    "USER",
++    "LANG",
++    "TZ",
++    "TMPDIR",
++    "SYSTEMROOT",
++    "SYSTEMDRIVE",
++    "TEMP",
++    "TMP",
++    "USERPROFILE",
++    "APPDATA",
++    "LOCALAPPDATA",
++    "PROGRAMDATA",
++];
++
++#[derive(Debug, PartialEq, Eq)]
++pub enum Event {
++    Output(String),
++    ErrorOutput(String),
++    /// The exit code, unless a signal ended it. Nothing follows.
++    Exited(Option<i32>),
++}
++
++pub struct Launch {
++    pub path: PathBuf,
++    pub arguments: Vec<String>,
++    pub environment: Vec<(String, String)>,
++    /// Where it runs.
++    pub folder: PathBuf,
++}
++
++struct Program {
++    events: mpsc::Receiver<Event>,
++    /// Dropped to stop the program.
++    stop: Option<oneshot::Sender<()>>,
++    task: JoinHandle<()>,
++    watch: Arc<Watch>,
++}
++
++/// Wakes who runs the handler of the plugin.
++#[derive(Default)]
++pub struct Watch {
++    wake: Notify,
++    over: AtomicBool,
++}
++
++impl Watch {
++    /// Waits for events; false once there are no more to come.
++    pub async fn next(&self) -> bool {
++        // The wake of an end that was taken already is not worth a call.
++        if !self.over.load(Ordering::Acquire) {
++            self.wake.notified().await;
++        }
++        !self.over.load(Ordering::Acquire)
++    }
++
++    fn end(&self) {
++        self.over.store(true, Ordering::Release);
++        self.wake.notify_one();
++    }
++}
++
++impl Drop for Program {
++    fn drop(&mut self) {
++        self.watch.end();
++    }
++}
++
++#[derive(Default)]
++struct Kept {
++    running: HashMap<u32, Program>,
++    last_id: u32,
++    closed: bool,
++}
++
++/// The programs of one plugin. They stop with it.
++#[derive(Default)]
++pub struct Programs(Mutex<Kept>);
++
++impl Programs {
++    fn kept(&self) -> MutexGuard<'_, Kept> {
++        self.0.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// Starts a program. The watch tells when it has events.
++    pub fn start(
++        &self,
++        runtime: &tokio::runtime::Handle,
++        launch: Launch,
++    ) -> Result<(u32, Arc<Watch>), String> {
++        let mut kept = self.kept();
++        if kept.closed {
++            return Err("the plugin is unloading".into());
++        }
++        if kept.running.len() >= MAX_PROGRAMS {
++            return Err(format!("a plugin has at most {MAX_PROGRAMS} programs"));
++        }
++        let _inside = runtime.enter();
++        let child = command(launch)?
++            .spawn()
++            .map_err(|error| error.to_string())?;
++        let (send, events) = mpsc::channel(QUEUED_EVENTS);
++        let (stop, stopped) = oneshot::channel();
++        let watch = Arc::new(Watch::default());
++        let task = runtime.spawn(keep(child, stopped, send, watch.clone()));
++        kept.last_id += 1;
++        let id = kept.last_id;
++        kept.running.insert(
++            id,
++            Program {
++                events,
++                stop: Some(stop),
++                task,
++                watch: watch.clone(),
++            },
++        );
++        Ok((id, watch))
++    }
++
++    /// What happened since the last call. The program is forgotten with its end.
++    pub fn events(&self, id: u32) -> Vec<Event> {
++        let mut kept = self.kept();
++        let Some(program) = kept.running.get_mut(&id) else {
++            return Vec::new();
++        };
++        let events: Vec<_> = std::iter::from_fn(|| program.events.try_recv().ok())
++            .take(QUEUED_EVENTS)
++            .collect();
++        if matches!(events.last(), Some(Event::Exited(_))) {
++            kept.running.remove(&id);
++        }
++        events
++    }
++
++    /// Tells a program to stop. Its end still comes as an event.
++    pub fn stop(&self, id: u32) {
++        if let Some(program) = self.kept().running.get_mut(&id) {
++            program.stop = None;
++        }
++    }
++
++    /// Stops them all and waits for it. No other can start.
++    pub async fn close(&self) {
++        let programs: Vec<_> = {
++            let mut kept = self.kept();
++            kept.closed = true;
++            kept.running.drain().map(|(_, program)| program).collect()
++        };
++        for mut program in programs {
++            // The plugin is gone, so its handler is not to run.
++            program.watch.end();
++            program.stop = None;
++            // Nobody takes the end, which must not wait for room.
++            program.events.close();
++            let _ = (&mut program.task).await;
++        }
++    }
++}
++
++/// The file of a program the owner named, unless the plugin could change it: it would choose
++/// what runs then.
++pub fn checked_path(path: &Path, of_the_plugin: &[PathBuf]) -> Result<PathBuf, String> {
++    let told = |error: io::Error| format!("{}: {error}", path.display());
++    let real = path.canonicalize().map_err(told)?;
++    let changeable = of_the_plugin
++        .iter()
++        .filter_map(|folder| folder.canonicalize().ok())
++        .any(|folder| real.starts_with(folder));
++    if changeable {
++        return Err(format!(
++            "{} is in a folder of the plugin, which could change it: move it elsewhere",
++            path.display()
++        ));
++    }
++    // Not the real one: some programs go by the name they are called with.
++    std::path::absolute(path).map_err(told)
++}
++
++/// Variables that make another program than the one the owner named run.
++fn takes_over(variable: &str) -> bool {
++    let variable = variable.to_ascii_uppercase();
++    variable == "PATH" || variable.starts_with("LD_") || variable.starts_with("DYLD_")
++}
++
++fn command(launch: Launch) -> Result<Command, String> {
++    for (variable, value) in &launch.environment {
++        if variable.is_empty() || variable.contains(['=', '\0']) || value.contains('\0') {
++            return Err(format!("`{variable}` is not an environment variable"));
++        }
++        if takes_over(variable) {
++            return Err(format!("a plugin cannot set `{variable}`"));
++        }
++    }
++    let mut command = Command::new(launch.path);
++    command
++        .args(launch.arguments)
++        .env_clear()
++        .envs(
++            INHERITED
++                .iter()
++                .filter_map(|name| Some((*name, std::env::var_os(name)?)))
++                .collect::<Vec<(&str, OsString)>>(),
++        )
++        .envs(launch.environment)
++        .current_dir(launch.folder)
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .kill_on_drop(true);
++    // A group of its own, so that stopping it reaches what it started.
++    #[cfg(unix)]
++    command.process_group(0);
++    Ok(command)
++}
++
++/// Follows a program to its end.
++async fn keep(
++    mut child: Child,
++    stopped: oneshot::Receiver<()>,
++    send: mpsc::Sender<Event>,
++    watch: Arc<Watch>,
++) {
++    let mut lines = JoinSet::new();
++    if let Some(output) = child.stdout.take() {
++        lines.spawn(read_lines(
++            output,
++            Event::Output,
++            send.clone(),
++            watch.clone(),
++        ));
++    }
++    if let Some(output) = child.stderr.take() {
++        lines.spawn(read_lines(
++            output,
++            Event::ErrorOutput,
++            send.clone(),
++            watch.clone(),
++        ));
++    }
++    let status = tokio::select! {
++        status = child.wait() => status,
++        // Also when the sender is gone.
++        _ = stopped => end(&mut child).await,
++    };
++    let _ = tokio::time::timeout(LAST_LINES_LIMIT, async {
++        while lines.join_next().await.is_some() {}
++    })
++    .await;
++    lines.shutdown().await;
++    let code = status.ok().and_then(|status| status.code());
++    let _ = send.send(Event::Exited(code)).await;
++    watch.wake.notify_one();
++}
++
++async fn read_lines(
++    output: impl AsyncRead + Unpin,
++    event: fn(String) -> Event,
++    send: mpsc::Sender<Event>,
++    watch: Arc<Watch>,
++) {
++    let mut output = BufReader::new(output);
++    let mut line = Vec::new();
++    loop {
++        line.clear();
++        let mut piece = (&mut output).take(MAX_LINE);
++        if !matches!(piece.read_until(b'\n', &mut line).await, Ok(1..)) {
++            return;
++        }
++        if line.last() == Some(&b'\n') {
++            line.pop();
++            if line.last() == Some(&b'\r') {
++                line.pop();
++            }
++        }
++        let _ = send.try_send(event(String::from_utf8_lossy(&line).into_owned()));
++        watch.wake.notify_one();
++    }
++}
++
++/// Asks the program to end, and ends it if it does not.
++async fn end(child: &mut Child) -> io::Result<std::process::ExitStatus> {
++    #[cfg(unix)]
++    {
++        signal_group(child, libc::SIGTERM);
++        if let Ok(status) = tokio::time::timeout(STOP_LIMIT, child.wait()).await {
++            return status;
++        }
++        signal_group(child, libc::SIGKILL);
++    }
++    child.start_kill()?;
++    child.wait().await
++}
++
++#[cfg(unix)]
++fn signal_group(child: &Child, signal: libc::c_int) {
++    // None once it was waited for, after which the number could be of another program.
++    if let Some(group) = child.id().and_then(|id| libc::pid_t::try_from(id).ok()) {
++        // SAFETY: `kill` only takes numbers. The group is that of a child not waited for yet.
++        unsafe { libc::kill(-group, signal) };
++    }
++}
++
++#[cfg(all(test, unix))]
++mod tests {
++    use super::*;
++
++    fn shell(script: &str, environment: &[(&str, &str)]) -> Launch {
++        Launch {
++            path: "/bin/sh".into(),
++            arguments: vec!["-c".into(), script.into()],
++            environment: environment
++                .iter()
++                .map(|(name, value)| ((*name).into(), (*value).into()))
++                .collect(),
++            folder: std::env::temp_dir(),
++        }
++    }
++
++    /// Everything until the end of the program.
++    async fn all(programs: &Programs, id: u32, watch: &Watch) -> Vec<Event> {
++        let mut all = Vec::new();
++        while !matches!(all.last(), Some(Event::Exited(_))) {
++            tokio::time::timeout(Duration::from_secs(20), watch.next())
++                .await
++                .expect("the program wakes the plugin");
++            all.extend(programs.events(id));
++        }
++        all
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn lines_and_the_exit_code_reach_the_plugin() {
++        let programs = Programs::default();
++        let script =
++            "echo one; printf 'two\\r\\nthree'; echo \"$TOKEN $CARGO_PKG_NAME.\" >&2; exit 7";
++        let (id, watch) = programs
++            .start(
++                &tokio::runtime::Handle::current(),
++                shell(script, &[("TOKEN", "secret")]),
++            )
++            .unwrap();
++        let mut events = all(&programs, id, &watch).await;
++        assert_eq!(events.pop(), Some(Event::Exited(Some(7))));
++        let (errors, lines): (Vec<_>, Vec<_>) = events
++            .into_iter()
++            .partition(|event| matches!(event, Event::ErrorOutput(_)));
++        assert_eq!(
++            lines,
++            ["one", "two", "three"].map(|line| Event::Output(line.into()))
++        );
++        // `CARGO_PKG_NAME` is set for this test, and is not for the program to see.
++        assert_eq!(errors, [Event::ErrorOutput("secret .".into())]);
++        assert!(!watch.next().await, "nothing comes after the end");
++        assert!(programs.kept().running.is_empty());
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn stopping_reaches_what_the_program_started() {
++        let programs = Programs::default();
++        let (id, watch) = programs
++            .start(
++                &tokio::runtime::Handle::current(),
++                shell("sleep 300 & echo $!; wait", &[]),
++            )
++            .unwrap();
++        assert!(watch.next().await);
++        let Some(Event::Output(sleeper)) = programs.events(id).pop() else {
++            panic!("no line");
++        };
++        programs.stop(id);
++        assert_eq!(all(&programs, id, &watch).await, [Event::Exited(None)]);
++        let sleeper: libc::pid_t = sleeper.parse().unwrap();
++        let gone = async {
++            // A dead one without a parent to wait for it still has a number.
++            while std::fs::read_to_string(format!("/proc/{sleeper}/stat"))
++                .is_ok_and(|stat| !stat.contains(") Z"))
++            {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        };
++        tokio::time::timeout(Duration::from_secs(5), gone)
++            .await
++            .expect("the sleeper ends");
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn closing_ends_even_who_ignores_it_and_lets_none_start() {
++        let programs = Programs::default();
++        let runtime = tokio::runtime::Handle::current();
++        // More lines than are kept, and nobody takes them.
++        let script = "trap '' TERM; seq 3000; echo ready >&2; while :; do sleep 1; done";
++        let (_, watch) = programs.start(&runtime, shell(script, &[])).unwrap();
++        assert!(watch.next().await);
++        tokio::time::timeout(STOP_LIMIT * 3, programs.close())
++            .await
++            .expect("all end");
++        assert!(!watch.next().await);
++        assert!(programs.start(&runtime, shell("true", &[])).is_err());
++    }
++
++    #[test]
++    fn only_the_program_the_owner_named_runs() {
++        for variable in ["LD_PRELOAD", "ld_library_path", "PATH", "A=B", ""] {
++            assert!(command(shell("true", &[(variable, "x")])).is_err());
++        }
++        let folder = tempfile::tempdir().unwrap();
++        let (ours, theirs) = (folder.path().join("bin"), folder.path().join("data"));
++        for place in [&ours, &theirs] {
++            std::fs::create_dir(place).unwrap();
++            std::fs::write(place.join("tunnel"), "").unwrap();
++        }
++        let data = [theirs.clone()];
++        assert_eq!(
++            checked_path(&ours.join("tunnel"), &data),
++            Ok(ours.join("tunnel"))
++        );
++        assert!(checked_path(&theirs.join("tunnel"), &data).is_err());
++        assert!(checked_path(&ours.join("missing"), &data).is_err());
++        std::os::unix::fs::symlink(theirs.join("tunnel"), ours.join("link")).unwrap();
++        assert!(checked_path(&ours.join("link"), &data).is_err());
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/runtime.rs b/crates/pumpkin-wasm-host/src/runtime.rs
+index 3de9803d7..97cc2ad12 100644
+--- a/crates/pumpkin-wasm-host/src/runtime.rs
++++ b/crates/pumpkin-wasm-host/src/runtime.rs
+@@ -183,6 +183,7 @@ impl PluginRuntime {
+             blueberry_version,
+             store,
+             task_scheduler: Arc::clone(&self.task_scheduler),
++            programs: crate::programs::Programs::default(),
+         });
+         let weak_plugin = Arc::downgrade(&wasm_plugin);
+         wasm_plugin
+@@ -271,6 +272,7 @@ pub async fn init_native_plugin<P: AsRef<Path>>(
+             blueberry_version: None,
+             store,
+             task_scheduler,
++            programs: crate::programs::Programs::default(),
+         });
+         let weak_plugin = Arc::downgrade(&wasm_plugin);
+         wasm_plugin
+@@ -638,10 +640,20 @@ async fn unload_overdue(
+     )
+ }
+ 
+-/// Unloads the plugin, or drops what it still runs if it takes too long.
++/// Unloads the plugin, or drops what it still runs if it takes too long, and ends the programs it
++/// started.
+ pub async fn on_unload(
+     wasm_plugin: &WasmPlugin,
+     context: Arc<Context>,
++) -> Result<Result<(), String>, wasmtime::Error> {
++    let result = unload_in_time(wasm_plugin, context).await;
++    wasm_plugin.programs.close().await;
++    result
++}
++
++async fn unload_in_time(
++    wasm_plugin: &WasmPlugin,
++    context: Arc<Context>,
+ ) -> Result<Result<(), String>, wasmtime::Error> {
+     let (stage, reached) = watch::channel(UnloadStage::Waiting);
+     let mut unload = std::pin::pin!(run_on_unload(wasm_plugin, context, stage));
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index 31fa0efdc..87f595e93 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -1,8 +1,10 @@
+ use crate::pumpkin::plugin::server::{JoinBedrockPack, JoinResourcePack};
+-use crate::pumpkin::plugin::server::SocketEvent;
++use crate::pumpkin::plugin::server::{ProgramEvent, SocketEvent};
++use crate::programs::{self, Launch, checked_path};
+ use crate::sockets::{Event, Sockets};
+ use crate::pumpkin::plugin::{item_stack::ItemStack as WitItemStack, server::{MovesResult, OfflineInventory, OfflinePlayer}};
+ use pumpkin_data::item_stack::ItemStack;
++use std::path::Path;
+ use std::sync::Arc;
+ use super::{AccessorExt, in_active_context, run_blocking};
+ use crate::LockIgnorePoison;
+@@ -44,6 +46,7 @@ use crate::{
+ };
+ use pumpkin_core::data::SaveJSONConfiguration;
+ use pumpkin_core::data::datapack::dynamic_registry_manager::RegisterEntryError;
++use pumpkin_config::blueberry::{BlueberryConfig, CONFIG_FILE};
+ use pumpkin_core::plugin::permissions;
+ 
+ use crate::pumpkin::plugin::server::MobLimits as WitMobLimits;
+@@ -548,6 +551,87 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
+         Ok(())
+     }
+ 
++    fn start_program(
++        &mut self,
++        _rep: Resource<Server>,
++        name: String,
++        arguments: Vec<String>,
++        environment: Vec<(String, String)>,
++        handler_id: u32,
++    ) -> wasmtime::Result<Result<u32, String>> {
++        if let Err(error) = self.may(permissions::SERVER_RUN_PROGRAMS, "start a program") {
++            return Ok(Err(error));
++        }
++        let server = self.require_server()?.clone();
++        let plugin = self.own_plugin()?;
++        let context = self
++            .context
++            .upgrade()
++            .ok_or_else(|| wasmtime::Error::msg("the plugin is not loaded"))?;
++        let owner = self.name.as_deref().unwrap_or_default();
++        let Some(path) = BlueberryConfig::load_server(Path::new(CONFIG_FILE))
++            .plugins
++            .program(owner, &name)
++        else {
++            return Ok(Err(format!(
++                "the owner of the server did not allow it: {CONFIG_FILE} has no \
++                 `plugins: programs: {owner}: {name}`"
++            )));
++        };
++        let folder = context.get_data_folder();
++        let started = checked_path(&path, &[folder.clone(), context.get_config_folder()])
++            .and_then(|path| {
++                let launch = Launch {
++                    path,
++                    arguments,
++                    environment,
++                    folder,
++                };
++                plugin.programs.start(&server.runtime, launch)
++            });
++        let (id, watch) = match started {
++            Ok(started) => started,
++            Err(error) => return Ok(Err(error)),
++        };
++        tracing::info!("Plugin {owner} started the program {name} ({})", path.display());
++        let plugin = std::sync::Arc::downgrade(&plugin);
++        server.runtime.clone().spawn(async move {
++            while watch.next().await {
++                let Some(plugin) = plugin.upgrade() else {
++                    break;
++                };
++                if !crate::scheduler::call_handler(server.clone(), plugin, handler_id).await {
++                    // Not to spin on a handler that keeps failing.
++                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
++                }
++            }
++        });
++        Ok(Ok(id))
++    }
++
++    fn program_events(
++        &mut self,
++        _rep: Resource<Server>,
++        program: u32,
++    ) -> wasmtime::Result<Vec<ProgramEvent>> {
++        Ok(self
++            .own_plugin()?
++            .programs
++            .events(program)
++            .into_iter()
++            .map(|event| match event {
++                programs::Event::Output(line) => ProgramEvent::Output(line),
++                programs::Event::ErrorOutput(line) => ProgramEvent::ErrorOutput(line),
++                programs::Event::Exited(code) => ProgramEvent::Exited(code),
++            })
++            .collect())
++    }
++
++    fn stop_program(&mut self, _rep: Resource<Server>, program: u32) -> wasmtime::Result<()> {
++        self.own_plugin()?.programs.stop(program);
++        Ok(())
++    }
++
+     fn reserve_note_block_states(
+         &mut self,
+         _rep: Resource<Server>,
+@@ -2142,6 +2226,13 @@ impl PluginHostState {
+         }
+     }
+ 
++    fn own_plugin(&self) -> wasmtime::Result<std::sync::Arc<crate::plugin::WasmPlugin>> {
++        self.plugin
++            .as_ref()
++            .and_then(std::sync::Weak::upgrade)
++            .ok_or_else(|| wasmtime::Error::msg("Plugin not found"))
++    }
++
+     fn may_reset_files(&self) -> Result<(), String> {
+         self.may(
+             permissions::SERVER_RESET_FILES,
