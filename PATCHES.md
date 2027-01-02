@@ -371,6 +371,13 @@ Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
 Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
+### ganchos: parar o servidor salva os mundos mesmo com um plugin preso
+
+- fix(wasm): on-unload has 30 seconds and the work it leaves 5 more, then the plugin's Store is dropped and its name logged
+- fix(wasm): a stop saves everything before it waits on plugins, and bounds its waits for players and tasks
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
 ## desempenho
 
 ### desempenho: chunks e mundo
