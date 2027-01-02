@@ -340,6 +340,24 @@ Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
 Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
 
+### ganchos: a revisao dos itens de um jogador offline nao muda sozinha
+
+- fix(wasm): set-offline-inventory recusava quase toda gravacao, porque a revisao mudava a cada leitura do mesmo arquivo.
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: janela sobre os itens de outro jogador
+
+- feat(wasm): player.open-inventory-of e os eventos inventory-window-change e inventory-window-close.
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
+### ganchos: pose, pele e equipamento de entidades virtuais
+
+- feat(wasm): client-view.dress-entities.
+
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+
 ## desempenho
 
 ### desempenho: chunks e mundo

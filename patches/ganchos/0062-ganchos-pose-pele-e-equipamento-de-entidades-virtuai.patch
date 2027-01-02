@@ -1,0 +1,414 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 23:12:19 +0000
+Subject: [PATCH 62/62] ganchos: pose, pele e equipamento de entidades virtuais
+
+- feat(wasm): client-view.dress-entities.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  10 ++
+ crates/pumpkin-plugin-api/src/lib.rs          |   1 +
+ .../pumpkin-plugin-wit/v0.2/client-view.wit   |  51 +++++-
+ crates/pumpkin-wasm-host/src/client_view.rs   | 170 ++++++++++++++++--
+ crates/pumpkin-wasm-host/src/entity.rs        |   2 +-
+ 5 files changed, 213 insertions(+), 21 deletions(-)
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 75865d92c..cf14d4762 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -15,6 +15,7 @@ use pumpkin_plugin_api::{
+     java_packets::ClientboundPacket,
+     player::InventoryPart,
+     text::TextComponent,
++    world,
+ };
+ 
+ struct Fixture;
+@@ -49,6 +50,15 @@ impl Plugin for Fixture {
+             false,
+         )?;
+         offline_inventory(&server).await;
++        let _ = client_view::dress_entities(
++            &[],
++            &[client_view::EntityDress {
++                id: 0,
++                entity_type: "minecraft:player".into(),
++                looks: vec![client_view::EntityLook::Silent(true)],
++                equipment: vec![(world::EquipmentSlot::Head, None)],
++            }],
++        );
+         CommandNode::literal("admin").require_permission("blueberry-fixture:admin");
+         Ok(())
+     }
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index ef14ea8f0..75423260a 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -68,6 +68,7 @@ pub mod wit {
+         // async, because a plugin blocked in a synchronous call cannot be re-entered.
+         sync: [
+             "pumpkin:plugin/client-view@0.2.1#change-entities",
++            "pumpkin:plugin/client-view@0.2.1#dress-entities",
+             "pumpkin:plugin/client-view@0.2.1#override-state",
+             "pumpkin:plugin/client-view@0.2.1#show-advancements",
+             "pumpkin:plugin/block-entity@0.2.1#[method]container-block-entity.set-stack",
+diff --git a/crates/pumpkin-plugin-wit/v0.2/client-view.wit b/crates/pumpkin-plugin-wit/v0.2/client-view.wit
+index e1e0a46f9..5b755caa7 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/client-view.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/client-view.wit
+@@ -6,11 +6,11 @@ package pumpkin:plugin@0.2.1;
+ /// a player who joins, changes world or walks back into view is not sent anything again.
+ @since(version = 0.1.0)
+ interface client-view {
+-    use common.{block-pos, position, game-mode};
++    use common.{block-pos, position, game-mode, entity-pose};
+     use text.{text-component};
+     use item-stack.{item-stack};
+     use player.{player};
+-    use %world.{%world, entity};
++    use %world.{%world, entity, equipment-slot};
+     use advancement.{frame-type};
+     use display.{billboard-mode, item-display-mode, text-alignment, display-transformation};
+ 
+@@ -245,6 +245,53 @@ interface client-view {
+     /// any change is invalid.
+     change-entities: async func(viewers: list<borrow<player>>, changes: list<entity-change>) -> result<_, string>;
+ 
++    /// All the base flags of an entity, always written together: they replace the `base-flags`
++    /// given before.
++    record entity-flags {
++        on-fire: bool,
++        crouching: bool,
++        sprinting: bool,
++        swimming: bool,
++        invisible: bool,
++        glowing: bool,
++        gliding: bool,
++    }
++
++    /// The outer layers of a skin that are shown.
++    record skin-parts {
++        cape: bool,
++        jacket: bool,
++        left-sleeve: bool,
++        right-sleeve: bool,
++        left-pants-leg: bool,
++        right-pants-leg: bool,
++        hat: bool,
++    }
++
++    /// How a virtual entity holds itself. Only the values listed change.
++    variant entity-look {
++        entity-flags(entity-flags),
++        pose(entity-pose),
++        silent(bool),
++        /// Players and mannequins. Without it a player is shown with no outer layer.
++        skin-parts(skin-parts),
++        /// The bed a living entity lies in, which decides where its head points.
++        sleeping-at(option<block-pos>),
++    }
++
++    record entity-dress {
++        id: s32,
++        /// The type the entity was spawned with.
++        entity-type: string,
++        looks: list<entity-look>,
++        /// What a living entity wears and holds; `none` empties the slot.
++        equipment: list<tuple<equipment-slot, option<borrow<item-stack>>>>,
++    }
++
++    /// Changes the looks and equipment of virtual entities for every viewer, as one bundle,
++    /// after they were spawned. Nothing is sent when any of it is invalid.
++    dress-entities: async func(viewers: list<borrow<player>>, dresses: list<entity-dress>) -> result<_, string>;
++
+     /// Shows the overrides to every viewer. Nothing is sent when any of them is invalid.
+     override-state: async func(viewers: list<borrow<player>>, overrides: list<client-override>) -> result<_, string>;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/client_view.rs b/crates/pumpkin-wasm-host/src/client_view.rs
+index b6a70118a..641ac59f7 100644
+--- a/crates/pumpkin-wasm-host/src/client_view.rs
++++ b/crates/pumpkin-wasm-host/src/client_view.rs
+@@ -11,7 +11,7 @@ use pumpkin_data::{
+     sound::SoundCategory,
+     tracked_data::{
+         TrackedData, block_display, display, entity, interaction, item_display, item_frame,
+-        living_entity, text_display,
++        living_entity, player as player_data, text_display,
+     },
+ };
+ use pumpkin_data::{item_stack::ItemStack, packet::CURRENT_MC_VERSION};
+@@ -24,7 +24,7 @@ use pumpkin_protocol::{
+     java::client::play::{
+         CBundleDelimiter, CCloseContainer, CEntityPositionSync, CGameEvent, CHeadRot, CMapItemData,
+         CPlayerAbilities, CPlayerRotation, CRemoveEntities, CRemoveMobEffect, CSetCursorItem,
+-        CSetEntityMetadata, CSetExperience, CSetPassengers, CSetPlayerInventory, CSetSelectedSlot,
++        CSetEntityMetadata, CSetEquipment, CSetExperience, CSetPassengers, CSetPlayerInventory, CSetSelectedSlot,
+         CSpawnEntity, CStopSound, CUpdateAttributes, CUpdateMobEffect, GameEvent, MapPatch,
+         Metadata, MetadataSerializer, Property,
+     },
+@@ -38,7 +38,7 @@ use super::AccessorExt;
+ use crate::RequireServer;
+ use crate::pumpkin::plugin::{
+     client_view::{
+-        ClientOverride, EntityChange, EntityProperty, Host, HostWithStore, OverrideKind,
++        ClientOverride, EntityChange, EntityDress, EntityLook, EntityProperty, Host, HostWithStore, OverrideKind,
+         SectionMask,
+     },
+     common,
+@@ -82,10 +82,11 @@ fn chunk_mask(sections: Vec<SectionMask>) -> Result<crate::view::ChunkMask, Stri
+ 
+ /// An [`EntityProperty`] with its resources read out.
+ enum Value {
+-    Flags {
+-        invisible: bool,
+-        glowing: bool,
+-    },
++    Flags(i8),
++    Pose(EntityPose),
++    Silent(bool),
++    SkinParts(i8),
++    SleepingAt(Option<BlockPos>),
+     CustomName(Option<TextComponent>),
+     CustomNameVisible(bool),
+     NoGravity(bool),
+@@ -130,6 +131,8 @@ enum Kind {
+     BlockDisplay,
+     Interaction,
+     ItemFrame,
++    /// A player or a mannequin.
++    Avatar,
+     Other,
+ }
+ 
+@@ -141,6 +144,7 @@ impl Kind {
+             "block_display" => Self::BlockDisplay,
+             "interaction" => Self::Interaction,
+             "item_frame" | "glow_item_frame" => Self::ItemFrame,
++            "player" | "mannequin" => Self::Avatar,
+             _ => Self::Other,
+         }
+     }
+@@ -186,9 +190,14 @@ fn encode(kind: Kind, values: &[Value]) -> Result<Vec<u8>, String> {
+         }
+         let o = &mut out;
+         match (value, kind) {
+-            (Value::Flags { invisible, glowing }, _) => {
+-                let bits = (i8::from(*invisible) << 5) | (i8::from(*glowing) << 6);
+-                put(o, entity::DATA_SHARED_FLAGS_ID, bits)?;
++            (Value::Flags(bits), _) => put(o, entity::DATA_SHARED_FLAGS_ID, *bits)?,
++            (Value::Pose(pose), _) => put(o, entity::DATA_POSE, VarInt(*pose as i32))?,
++            (Value::Silent(v), _) => put(o, entity::DATA_SILENT, *v)?,
++            (Value::SkinParts(bits), Kind::Avatar) => {
++                put(o, player_data::PLAYER_MODE_CUSTOMISATION, *bits)?;
++            }
++            (Value::SleepingAt(bed), Kind::Avatar | Kind::Other) => {
++                put(o, living_entity::SLEEPING_POS, *bed)?;
+             }
+             (Value::CustomName(name), _) => put(o, entity::CUSTOM_NAME, name.clone())?,
+             (Value::CustomNameVisible(v), _) => put(o, entity::CUSTOM_NAME_VISIBLE, *v)?,
+@@ -282,10 +291,9 @@ async fn read_property(
+ ) -> wasmtime::Result<Value> {
+     use EntityProperty as P;
+     Ok(match property {
+-        P::BaseFlags(f) => Value::Flags {
+-            invisible: f.invisible,
+-            glowing: f.glowing,
+-        },
++        P::BaseFlags(f) => Value::Flags(bits(&[
++            false, false, false, false, false, f.invisible, f.glowing,
++        ])),
+         P::CustomName(name) => {
+             Value::CustomName(name.map(|name| accessor.get_res(&name)).transpose()?)
+         }
+@@ -358,6 +366,85 @@ async fn read_property(
+     })
+ }
+ 
++/// A byte of flags, the lowest first.
++fn bits(flags: &[bool]) -> i8 {
++    flags
++        .iter()
++        .rev()
++        .fold(0u8, |bits, flag| (bits << 1) | u8::from(*flag))
++        .cast_signed()
++}
++
++fn read_look(look: EntityLook) -> Value {
++    match look {
++        EntityLook::EntityFlags(f) => Value::Flags(bits(&[
++            f.on_fire,
++            f.crouching,
++            false,
++            f.sprinting,
++            f.swimming,
++            f.invisible,
++            f.glowing,
++            f.gliding,
++        ])),
++        EntityLook::Pose(pose) => Value::Pose(crate::entity::from_wit_entity_pose(pose)),
++        EntityLook::Silent(v) => Value::Silent(v),
++        EntityLook::SkinParts(p) => Value::SkinParts(bits(&[
++            p.cape,
++            p.jacket,
++            p.left_sleeve,
++            p.right_sleeve,
++            p.left_pants_leg,
++            p.right_pants_leg,
++            p.hat,
++        ])),
++        EntityLook::SleepingAt(bed) => {
++            Value::SleepingAt(bed.map(|pos| BlockPos::new(pos.x, pos.y, pos.z)))
++        }
++    }
++}
++
++async fn read_dress(
++    accessor: &StateAccessor,
++    dress: EntityDress,
++    out: &mut Vec<Change>,
++) -> wasmtime::Result<Result<(), String>> {
++    let kind = match entity_type(&dress.entity_type) {
++        Ok(entity_type) => Kind::of(entity_type),
++        Err(error) => return Ok(Err(error)),
++    };
++    let values: Vec<Value> = dress.looks.into_iter().map(read_look).collect();
++    if !values.is_empty() {
++        if let Err(error) = encode(kind, &values) {
++            return Ok(Err(error));
++        }
++        out.push(Change::Metadata {
++            id: dress.id,
++            kind,
++            values,
++        });
++    }
++    let mut equipment = Vec::with_capacity(dress.equipment.len());
++    for (slot, stack) in dress.equipment {
++        let slot = crate::living_entity::from_wit_equipment_slot(slot).discriminant();
++        if equipment.iter().any(|(taken, _)| *taken == slot) {
++            return Ok(Err("an equipment slot is given twice".into()));
++        }
++        let stack = read_item(accessor, stack.as_ref()).await?;
++        equipment.push((slot, ItemStackSerializer::from(stack)));
++    }
++    if !equipment.is_empty() {
++        if !matches!(kind, Kind::Avatar | Kind::Other) {
++            return Ok(Err(format!("{kind:?} wears nothing")));
++        }
++        out.push(Change::Equipment(Box::new(CSetEquipment::new(
++            VarInt(dress.id),
++            equipment,
++        ))));
++    }
++    Ok(Ok(()))
++}
++
+ /// A change with everything read out and validated, ready to be sent to each viewer.
+ enum Change {
+     Spawn(Box<CSpawnEntity>),
+@@ -374,6 +461,7 @@ enum Change {
+         head_yaw: f32,
+     },
+     Remove(Vec<VarInt>),
++    Equipment(Box<CSetEquipment>),
+     Passengers {
+         vehicle: i32,
+         passengers: Vec<VarInt>,
+@@ -532,6 +620,7 @@ fn send_changes(viewers: &[Arc<Player>], changes: &[Change]) {
+                         pumpkin_util::math::pack_degrees(*head_yaw),
+                     ));
+                 }
++                Change::Equipment(packet) => player.try_send_client_packet(packet.as_ref()),
+                 Change::Remove(ids) => player.try_send_client_packet(&CRemoveEntities::new(ids)),
+                 Change::Passengers {
+                     vehicle,
+@@ -1107,6 +1196,21 @@ impl HostWithStore<PluginHostState> for HasSelf<PluginHostState> {
+         Ok(Ok(()))
+     }
+ 
++    async fn dress_entities(
++        accessor: &Accessor<PluginHostState, Self>,
++        viewers: Vec<Resource<WitPlayer>>,
++        dresses: Vec<EntityDress>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let mut prepared = Vec::with_capacity(dresses.len());
++        for dress in dresses {
++            if let Err(error) = read_dress(accessor, dress, &mut prepared).await? {
++                return Ok(Err(error));
++            }
++        }
++        send_changes(&java_viewers(accessor, &viewers)?, &prepared);
++        Ok(Ok(()))
++    }
++
+     async fn override_state(
+         accessor: &Accessor<PluginHostState, Self>,
+         viewers: Vec<Resource<WitPlayer>>,
+@@ -1154,10 +1258,9 @@ mod tests {
+ 
+         let bytes = encode(
+             Kind::Other,
+-            &[Value::Flags {
+-                invisible: true,
+-                glowing: true,
+-            }],
++            &[Value::Flags(bits(&[
++                false, false, false, false, false, true, true,
++            ]))],
+         )
+         .unwrap();
+         // Index, serializer type, value, terminator.
+@@ -1167,6 +1270,37 @@ mod tests {
+         assert_eq!(bytes[3], 0xff);
+     }
+ 
++    #[test]
++    fn looks_use_the_bits_and_types_of_the_game() {
++        use crate::pumpkin::plugin::client_view::{EntityFlags, SkinParts};
++        let flags = read_look(EntityLook::EntityFlags(EntityFlags {
++            on_fire: true,
++            crouching: true,
++            sprinting: true,
++            swimming: false,
++            invisible: false,
++            glowing: false,
++            gliding: true,
++        }));
++        assert_eq!(encode(Kind::Other, &[flags]).unwrap()[2], 0b1000_1011);
++
++        let parts = || {
++            read_look(EntityLook::SkinParts(SkinParts {
++                cape: false,
++                jacket: true,
++                left_sleeve: true,
++                right_sleeve: true,
++                left_pants_leg: true,
++                right_pants_leg: true,
++                hat: true,
++            }))
++        };
++        let player = Kind::of(entity_type("minecraft:player").unwrap());
++        assert_eq!(encode(player, &[parts()]).unwrap()[2], 0b0111_1110);
++        assert!(encode(Kind::Other, &[parts()]).is_err());
++        assert!(encode(Kind::TextDisplay, &[Value::SleepingAt(None)]).is_err());
++    }
++
+     #[test]
+     fn map_patches_must_fit_the_map() {
+         assert!(check_map_patch(0, 0, 128, 128, 128 * 128).is_ok());
+diff --git a/crates/pumpkin-wasm-host/src/entity.rs b/crates/pumpkin-wasm-host/src/entity.rs
+index 77025b15b..98bb81e2d 100644
+--- a/crates/pumpkin-wasm-host/src/entity.rs
++++ b/crates/pumpkin-wasm-host/src/entity.rs
+@@ -56,7 +56,7 @@ const fn map_entity_pose(pose: InternalEntityPose) -> EntityPose {
+     }
+ }
+ 
+-const fn from_wit_entity_pose(pose: EntityPose) -> InternalEntityPose {
++pub(crate) const fn from_wit_entity_pose(pose: EntityPose) -> InternalEntityPose {
+     match pose {
+         EntityPose::Standing => InternalEntityPose::Standing,
+         EntityPose::FallFlying => InternalEntityPose::FallFlying,

@@ -1,0 +1,1925 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 22:58:43 +0000
+Subject: [PATCH 61/62] ganchos: janela sobre os itens de outro jogador
+
+- feat(wasm): player.open-inventory-of e os eventos inventory-window-change e inventory-window-close.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |   5 +
+ .../src/data/offline_inventory.rs             | 102 ++
+ crates/pumpkin-core/src/data/player_server.rs |  49 +-
+ crates/pumpkin-core/src/entity/player.rs      |  40 +-
+ .../net/bedrock/play/item_stack_request.rs    |   9 +
+ .../api/events/inventory/inventory_window.rs  |  25 +
+ .../src/plugin/api/events/inventory/mod.rs    |   2 +
+ crates/pumpkin-core/src/plugin/api/gui.rs     |   4 +-
+ .../src/plugin/api/inventory_window.rs        | 911 ++++++++++++++++++
+ crates/pumpkin-core/src/plugin/api/mod.rs     |   1 +
+ crates/pumpkin-core/src/server/mod.rs         | 107 ++
+ crates/pumpkin-plugin-api/src/events/kinds.rs |   2 +
+ crates/pumpkin-plugin-wit/v0.2/event.wit      |  41 +-
+ crates/pumpkin-plugin-wit/v0.2/player.wit     |  15 +
+ crates/pumpkin-plugin-wit/v0.2/server.wit     |   4 +-
+ crates/pumpkin-wasm-host/src/context.rs       |   3 +
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |  17 +
+ .../pumpkin-wasm-host/src/events/inventory.rs | 105 ++
+ crates/pumpkin-wasm-host/src/events/mod.rs    |  10 +
+ crates/pumpkin-wasm-host/src/player.rs        |  19 +
+ 20 files changed, 1460 insertions(+), 11 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/inventory/inventory_window.rs
+ create mode 100644 crates/pumpkin-core/src/plugin/api/inventory_window.rs
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 1e010d946..75865d92c 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -13,6 +13,7 @@ use pumpkin_plugin_api::{
+     command::CommandNode,
+     events::{EventHandler, EventPriority, EventRef, PacketReceivedEvent},
+     java_packets::ClientboundPacket,
++    player::InventoryPart,
+     text::TextComponent,
+ };
+ 
+@@ -63,6 +64,10 @@ async fn offline_inventory(server: &Server) {
+     for player in server.get_all_players() {
+         if player.can_see_entity(&player.as_entity()) {
+             let _ = player.save_data().await;
++            let title = TextComponent::text("items");
++            let _ = player
++                .open_inventory_of(player.get_id(), InventoryPart::EnderChest, false, title)
++                .await;
+         }
+     }
+     let id = Uuid { high: 0, low: 0 };
+diff --git a/crates/pumpkin-core/src/data/offline_inventory.rs b/crates/pumpkin-core/src/data/offline_inventory.rs
+index 3c00cf312..734ee4bcc 100644
+--- a/crates/pumpkin-core/src/data/offline_inventory.rs
++++ b/crates/pumpkin-core/src/data/offline_inventory.rs
+@@ -1,11 +1,21 @@
+ //! The items in the saved file of a player who is not in the server.
+ 
+ use std::hash::{DefaultHasher, Hash, Hasher};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
+ 
+ use pumpkin_data::item_stack::ItemStack;
++use pumpkin_inventory::{
++    Inventory, build_equipment_slots,
++    entity_equipment::EntityEquipment,
++    player::{ender_chest_inventory::EnderChestInventory, player_inventory::PlayerInventory},
++};
+ use pumpkin_nbt::compound::NbtCompound;
+ use pumpkin_nbt::tag::NbtTag;
+ use pumpkin_util::math::experience;
++use uuid::Uuid;
++
++use super::player_server::PlayerFiles;
+ 
+ /// The names the worn slots have in `equipment`, with their inventory slot.
+ const WORN: [(&str, u8); 5] = [
+@@ -29,6 +39,98 @@ pub struct OfflineInventory {
+     pub ender_chest: Slots,
+ }
+ 
++/// The items of a player who is away, as the windows open over them show them. The file is what
++/// counts: every change reads it first and writes it back before anything else can use it.
++pub struct OfflineItems {
++    uuid: Uuid,
++    files: Arc<PlayerFiles>,
++    pub inventory: Arc<PlayerInventory>,
++    pub ender_chest: Arc<EnderChestInventory>,
++    shut: AtomicBool,
++}
++
++impl OfflineItems {
++    pub(super) fn new(uuid: Uuid, files: Arc<PlayerFiles>) -> Self {
++        Self {
++            uuid,
++            files,
++            inventory: Arc::new(PlayerInventory::new(
++                Arc::new(Mutex::new(EntityEquipment::new())),
++                Arc::new(build_equipment_slots()),
++            )),
++            ender_chest: Arc::new(EnderChestInventory::new()),
++            shut: AtomicBool::new(false),
++        }
++    }
++
++    /// Whether the player came in: the items are theirs again.
++    #[must_use]
++    pub fn is_shut(&self) -> bool {
++        self.shut.load(Ordering::Acquire)
++    }
++
++    pub(super) fn shut(&self) {
++        self.shut.store(true, Ordering::Release);
++    }
++
++    /// Shows what the file holds.
++    pub(super) fn show(&self, slots: &[(u8, ItemStack)], ender_chest: &[(u8, ItemStack)]) {
++        let stack_in = |list: &[(u8, ItemStack)], slot: usize| {
++            list.iter()
++                .find(|(taken, _)| usize::from(*taken) == slot)
++                .map_or_else(|| ItemStack::EMPTY.clone(), |(_, stack)| stack.clone())
++        };
++        for slot in 0..=PlayerInventory::OFF_HAND_SLOT {
++            self.inventory.set_stack(slot, stack_in(slots, slot));
++        }
++        for slot in 0..EnderChestInventory::INVENTORY_SIZE {
++            self.ender_chest.set_stack(slot, stack_in(ender_chest, slot));
++        }
++        // How many rows the player may use is not in the file. The rows they fill are theirs.
++        self.ender_chest.set_rows(self.ender_chest.view_rows());
++    }
++
++    fn held(&self) -> (Slots, Slots) {
++        let list = |size: usize, stack: &dyn Fn(usize) -> ItemStack| {
++            (0..size)
++                .map(|slot| (slot as u8, stack(slot)))
++                .filter(|(_, stack)| !stack.is_empty())
++                .collect()
++        };
++        (
++            list(PlayerInventory::OFF_HAND_SLOT + 1, &|slot| {
++                self.inventory.get_slot(slot)
++            }),
++            list(EnderChestInventory::INVENTORY_SIZE, &|slot| {
++                self.ender_chest.get_stack(slot)
++            }),
++        )
++    }
++
++    /// Runs `change` on the items as the file has them, and writes them if it returns `true`.
++    /// On an error nothing was written, and `change` may not have run.
++    pub fn change(&self, change: &mut dyn FnMut() -> bool) -> Result<(), String> {
++        let mut before = None;
++        let result = self.files.edit(self.uuid, |nbt| {
++            let saved = read(nbt);
++            self.show(&saved.slots, &saved.ender_chest);
++            let save = change();
++            before = Some(saved);
++            if save {
++                let (slots, ender_chest) = self.held();
++                write(nbt, &slots, &ender_chest)?;
++            }
++            Ok(((), save))
++        });
++        if result.is_err()
++            && let Some(before) = before
++        {
++            self.show(&before.slots, &before.ender_chest);
++        }
++        result
++    }
++}
++
+ /// When the server last saved the player while they were in, in unix milliseconds.
+ pub const LAST_SEEN: &str = "BlueberryLastSeen";
+ 
+diff --git a/crates/pumpkin-core/src/data/player_server.rs b/crates/pumpkin-core/src/data/player_server.rs
+index 08b716c7c..1502c1b7f 100644
+--- a/crates/pumpkin-core/src/data/player_server.rs
++++ b/crates/pumpkin-core/src/data/player_server.rs
+@@ -6,7 +6,7 @@ use crossbeam::atomic::AtomicCell;
+ use pumpkin_inventory::screen_handler::ScreenHandler;
+ use pumpkin_nbt::compound::NbtCompound;
+ use pumpkin_world::data::player_data::{PlayerDataError, PlayerDataStorage};
+-use std::sync::{Arc, Mutex, PoisonError};
++use std::sync::{Arc, Mutex, PoisonError, Weak};
+ use std::{
+     collections::HashMap,
+     path::PathBuf,
+@@ -15,7 +15,7 @@ use std::{
+ use tracing::{debug, error};
+ use uuid::Uuid;
+ 
+-use crate::data::offline_inventory::{self, OfflineInventory, OfflinePlayer};
++use crate::data::offline_inventory::{self, OfflineInventory, OfflineItems, OfflinePlayer};
+ use pumpkin_data::item_stack::ItemStack;
+ 
+ /// Puts the snapshots of one player's file in order.
+@@ -29,12 +29,14 @@ struct SaveOrder {
+ }
+ 
+ /// The player files, safe against saves of the same player that overlap.
+-struct PlayerFiles {
++pub(super) struct PlayerFiles {
+     storage: PlayerDataStorage,
+     /// Only the players with a snapshot, a write or a read under way.
+     orders: Mutex<HashMap<Uuid, Arc<SaveOrder>>>,
+     /// How many players in the server, or on their way in, hold each file.
+     claims: Mutex<HashMap<Uuid, u32>>,
++    /// The items of players who are away that a window shows.
++    shown: Mutex<HashMap<Uuid, Weak<OfflineItems>>>,
+ }
+ 
+ /// A player's hold on their own file.
+@@ -152,6 +154,9 @@ impl PlayerFiles {
+                 .unwrap_or_else(PoisonError::into_inner)
+                 .entry(uuid)
+                 .or_default() += 1;
++            if let Some(items) = self.shown(uuid) {
++                items.shut();
++            }
+         }
+         self.release(uuid, order);
+         PlayerClaim {
+@@ -160,9 +165,18 @@ impl PlayerFiles {
+         }
+     }
+ 
++    fn shown(&self, uuid: Uuid) -> Option<Arc<OfflineItems>> {
++        self.shown
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .get(&uuid)
++            .and_then(Weak::upgrade)
++            .filter(|items| !items.is_shut())
++    }
++
+     /// Runs `edit` on the saved data of a player nobody holds, writing what it leaves if it asks
+     /// for that. No login reads the file meanwhile.
+-    fn edit<T>(
++    pub(super) fn edit<T>(
+         &self,
+         uuid: Uuid,
+         edit: impl FnOnce(&mut NbtCompound) -> Result<(T, bool), String>,
+@@ -249,6 +263,7 @@ impl ServerPlayerData {
+                 storage: PlayerDataStorage::new(data_path, enabled),
+                 orders: Mutex::default(),
+                 claims: Mutex::default(),
++                shown: Mutex::default(),
+             }),
+             save_interval,
+             started: Instant::now(),
+@@ -281,10 +296,34 @@ impl ServerPlayerData {
+                 return Err("the items changed since they were read".into());
+             }
+             offline_inventory::write(nbt, slots, ender_chest)?;
++            if let Some(items) = self.files.shown(uuid) {
++                items.show(slots, ender_chest);
++            }
+             Ok(((), true))
+         })
+     }
+ 
++    /// The items of a player who is not in the server, for a window to show. Everyone looking
++    /// shares them, until the player comes in.
++    pub fn show_offline_items(&self, uuid: Uuid) -> Result<Arc<OfflineItems>, String> {
++        self.files.edit(uuid, |nbt| {
++            let items = self.files.shown(uuid).unwrap_or_else(|| {
++                let items = Arc::new(OfflineItems::new(uuid, self.files.clone()));
++                let mut shown = self
++                    .files
++                    .shown
++                    .lock()
++                    .unwrap_or_else(PoisonError::into_inner);
++                shown.retain(|_, items| items.strong_count() > 0);
++                shown.insert(uuid, Arc::downgrade(&items));
++                items
++            });
++            let saved = offline_inventory::read(nbt);
++            items.show(&saved.slots, &saved.ender_chest);
++            Ok((items, false))
++        })
++    }
++
+     /// The experience, place and health saved for a player who is not in the server.
+     pub fn offline_player(&self, uuid: Uuid) -> Result<OfflinePlayer, String> {
+         self.files
+@@ -320,6 +359,7 @@ impl ServerPlayerData {
+     ///
+     /// A Result indicating success or the error that occurred.
+     pub fn handle_player_leave(&self, player: &Arc<Player>) -> Result<(), PlayerDataError> {
++        player.leave_items();
+         player
+             .player_screen_handler
+             .lock()
+@@ -657,6 +697,7 @@ mod test {
+             storage: PlayerDataStorage::new(temp_dir.path().to_path_buf(), true),
+             orders: Mutex::default(),
+             claims: Mutex::default(),
++            shown: Mutex::default(),
+         };
+         let uuid = Uuid::new_v4();
+ 
+diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
+index 2c43d7121..3c6c283e0 100644
+--- a/crates/pumpkin-core/src/entity/player.rs
++++ b/crates/pumpkin-core/src/entity/player.rs
+@@ -885,6 +885,11 @@ pub struct Player {
+     pub spawn_phantoms: std::sync::atomic::AtomicBool,
+     /// Keeps this player's saved file theirs while they are in.
+     pub data_claim: Mutex<crate::data::player_server::DataHold>,
++    /// Whether the player is leaving: windows over their items may not change them any more.
++    /// Held while one does.
++    pub items_left: Mutex<bool>,
++    /// Looks at the items of another player: the packets wait for [`Server::take_window_turns`].
++    pub waits_for_window_turn: AtomicBool,
+     /// Inventory and ender chest as plugins last heard of them; `None` while none listens.
+     inventory_seen: Mutex<Option<(Vec<ItemStack>, Vec<ItemStack>)>>,
+     pub per_player_weather: AtomicCell<Option<PlayerWeather>>,
+@@ -1267,6 +1272,8 @@ impl Player {
+             spawn_monster_percent: std::sync::atomic::AtomicU8::new(100),
+             spawn_phantoms: std::sync::atomic::AtomicBool::new(true),
+             data_claim: Mutex::new(crate::data::player_server::DataHold::Untaken),
++            items_left: Mutex::new(false),
++            waits_for_window_turn: AtomicBool::new(false),
+             inventory_seen: Mutex::new(None),
+             per_player_weather: AtomicCell::new(None),
+             custom_scoreboard: std::sync::Mutex::new(None),
+@@ -1978,6 +1985,7 @@ impl Player {
+ 
+     /// Removes the [`Player`] out of the current [`World`].
+     pub async fn remove(self: &Arc<Self>) {
++        self.leave_items();
+         if !self
+             .current_screen_handler
+             .lock()
+@@ -3868,9 +3876,29 @@ impl Player {
+         }
+     }
+ 
+-    pub fn process_inbound_packets(&self) {
+-        const MAX_PACKETS_PER_TICK: usize = 64;
++    /// From here on no window over this player's items changes them; waits for one that does.
++    pub fn leave_items(&self) {
++        *self
++            .items_left
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
++    }
++
++    /// Whether the player looks at the items of another one.
++    pub fn has_inventory_window(&self) -> bool {
++        let screen_handler = self
++            .current_screen_handler
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .clone();
++        screen_handler
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .as_any()
++            .is::<crate::plugin::api::inventory_window::InventoryWindow>()
++    }
+ 
++    pub fn process_inbound_packets(&self) {
+         // Both callers run this after the world's block-update flush. Acknowledge the previous
+         // tick's predictions here so Java clients receive the authoritative block states before
+         // resolving those predictions. Sending the ACK from the packet loop would make doors and
+@@ -3880,6 +3908,14 @@ impl Player {
+             self.send_block_change_ack(client);
+         }
+ 
++        if !self.waits_for_window_turn.load(Ordering::Acquire) {
++            self.process_queued_packets();
++        }
++    }
++
++    pub(crate) fn process_queued_packets(&self) {
++        const MAX_PACKETS_PER_TICK: usize = 64;
++
+         if self.inbound_packets.is_empty() {
+             return;
+         }
+diff --git a/crates/pumpkin-core/src/net/bedrock/play/item_stack_request.rs b/crates/pumpkin-core/src/net/bedrock/play/item_stack_request.rs
+index d102331dc..9aacb7871 100644
+--- a/crates/pumpkin-core/src/net/bedrock/play/item_stack_request.rs
++++ b/crates/pumpkin-core/src/net/bedrock/play/item_stack_request.rs
+@@ -89,6 +89,15 @@ impl BedrockClient {
+                 let mut updates = Vec::new();
+                 let mut result = 0u8; // 0 = Success, 1 = Error
+ 
++                // These move items slot by slot, not by clicks, so they cannot be made safe here.
++                let looks_at_other = screen_handler
++                    .as_any()
++                    .is::<crate::plugin::api::inventory_window::InventoryWindow>();
++                if looks_at_other {
++                    result = 1;
++                    request.actions.clear();
++                }
++
+                 if request
+                     .actions
+                     .iter()
+diff --git a/crates/pumpkin-core/src/plugin/api/events/inventory/inventory_window.rs b/crates/pumpkin-core/src/plugin/api/events/inventory/inventory_window.rs
+new file mode 100644
+index 000000000..ca4470aec
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/inventory/inventory_window.rs
+@@ -0,0 +1,25 @@
++use std::sync::Arc;
++
++use pumpkin_macros::Event;
++use uuid::Uuid;
++
++use crate::entity::player::Player;
++use crate::plugin::api::inventory_window::{WindowChange, WindowCloseReason, WindowPart};
++
++/// A click in a window over the items of another player changed them. Only a notice.
++#[derive(Event, Clone)]
++pub struct InventoryWindowChangeEvent {
++    pub viewer: Arc<Player>,
++    pub owner: Uuid,
++    pub part: WindowPart,
++    pub changes: Vec<WindowChange>,
++}
++
++/// A window over the items of another player closed. Only a notice.
++#[derive(Event, Clone)]
++pub struct InventoryWindowCloseEvent {
++    pub viewer: Arc<Player>,
++    pub owner: Uuid,
++    pub part: WindowPart,
++    pub reason: WindowCloseReason,
++}
+diff --git a/crates/pumpkin-core/src/plugin/api/events/inventory/mod.rs b/crates/pumpkin-core/src/plugin/api/events/inventory/mod.rs
+index 2b8774e01..90a68452f 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/inventory/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/inventory/mod.rs
+@@ -13,6 +13,7 @@ pub mod inventory_interact;
+ pub mod inventory_move_item;
+ pub mod inventory_open;
+ pub mod inventory_pickup_item;
++pub mod inventory_window;
+ pub mod prepare_anvil;
+ pub mod prepare_grindstone;
+ pub mod prepare_inventory_result;
+@@ -35,6 +36,7 @@ pub use inventory_interact::*;
+ pub use inventory_move_item::*;
+ pub use inventory_open::*;
+ pub use inventory_pickup_item::*;
++pub use inventory_window::*;
+ pub use prepare_anvil::*;
+ pub use prepare_grindstone::*;
+ pub use prepare_inventory_result::*;
+diff --git a/crates/pumpkin-core/src/plugin/api/gui.rs b/crates/pumpkin-core/src/plugin/api/gui.rs
+index 49a58a727..ad25bc454 100644
+--- a/crates/pumpkin-core/src/plugin/api/gui.rs
++++ b/crates/pumpkin-core/src/plugin/api/gui.rs
+@@ -279,7 +279,7 @@ impl ScreenHandler for PluginScreenHandler {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++pub(super) mod tests {
+     use std::sync::Mutex;
+ 
+     use pumpkin_data::{
+@@ -299,7 +299,7 @@ mod tests {
+ 
+     use super::*;
+ 
+-    struct TestPlayer(Arc<PlayerInventory>);
++    pub(in crate::plugin::api) struct TestPlayer(pub Arc<PlayerInventory>);
+ 
+     impl InventoryPlayer for TestPlayer {
+         fn as_any(&self) -> &dyn Any {
+diff --git a/crates/pumpkin-core/src/plugin/api/inventory_window.rs b/crates/pumpkin-core/src/plugin/api/inventory_window.rs
+new file mode 100644
+index 000000000..5835bc696
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/inventory_window.rs
+@@ -0,0 +1,911 @@
++//! A window over the items of another player, in the server or not.
++//!
++//! The slots are the owner's own, not copies. Players tick side by side, so a click on them waits
++//! for the start of the next tick, when nobody else uses items ([`WindowTurns`]). Each click on
++//! the items of a player who is away is written to their file before anything else can read it.
++
++use std::any::Any;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex, PoisonError, Weak};
++
++use pumpkin_data::{
++    Enchantment,
++    data_component_impl::EquipmentSlot,
++    item_stack::ItemStack,
++    screen::WindowType,
++    sound::Sound,
++    statistic::StatisticCategory,
++};
++use pumpkin_inventory::{
++    Inventory,
++    inventory::SimpleInventory,
++    player::{
++        ender_chest_inventory::{EnderChestInventory, EnderChestSlot},
++        player_inventory::PlayerInventory,
++    },
++    screen_handler::{InventoryPlayer, ScreenHandler, ScreenHandlerBehaviour},
++    slot::{ArmorSlot, NormalSlot, Slot},
++};
++use pumpkin_protocol::java::{
++    client::play::{
++        CSetContainerContent, CSetContainerProperty, CSetContainerSlot, CSetCursorItem,
++        CSetPlayerInventory, CSetSelectedSlot,
++    },
++    server::play::SlotActionType,
++};
++use tracing::error;
++use uuid::Uuid;
++
++use crate::data::offline_inventory::OfflineItems;
++use crate::entity::player::Player;
++
++/// Which items of the owner a window shows.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum WindowPart {
++    /// Three rows of storage, the hotbar, then head, chest, legs, feet and off hand.
++    Inventory,
++    EnderChest,
++}
++
++/// Why a window closed.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum WindowCloseReason {
++    /// The viewer closed it, left, or got another screen.
++    Viewer,
++    OwnerJoined,
++    OwnerLeft,
++}
++
++/// A slot of the owner a click changed, numbered as in the owner's inventory or ender chest.
++#[derive(Clone)]
++pub struct WindowChange {
++    pub slot: u8,
++    pub before: ItemStack,
++    pub after: ItemStack,
++}
++
++/// Something to tell the plugins, once no window is locked.
++pub enum WindowNotice {
++    Changed {
++        viewer: Arc<Player>,
++        owner: Uuid,
++        part: WindowPart,
++        changes: Vec<WindowChange>,
++    },
++    Closed {
++        viewer: Arc<Player>,
++        owner: Uuid,
++        part: WindowPart,
++        reason: WindowCloseReason,
++    },
++}
++
++/// The moment of the tick when windows take clicks, and what they did in it.
++#[derive(Default)]
++pub struct WindowTurns {
++    open: AtomicBool,
++    notices: Mutex<Vec<WindowNotice>>,
++}
++
++impl WindowTurns {
++    /// Runs `work` as the turn. Nothing else may be using the items of players meanwhile.
++    pub fn run(&self, work: impl FnOnce()) {
++        self.open.store(true, Ordering::Release);
++        work();
++        self.open.store(false, Ordering::Release);
++    }
++
++    fn is_open(&self) -> bool {
++        self.open.load(Ordering::Acquire)
++    }
++
++    fn tell(&self, notice: WindowNotice) {
++        self.notices
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .push(notice);
++    }
++
++    pub fn take_notices(&self) -> Vec<WindowNotice> {
++        std::mem::take(&mut *self.notices.lock().unwrap_or_else(PoisonError::into_inner))
++    }
++}
++
++/// Whose items a window shows.
++#[derive(Clone)]
++pub enum WindowOwner {
++    Online(Weak<Player>),
++    Offline(Arc<OfflineItems>),
++}
++
++impl WindowOwner {
++    /// Whether the items are no longer where the window reads them.
++    fn is_gone(&self) -> bool {
++        match self {
++            Self::Online(owner) => owner.upgrade().is_none_or(|owner| {
++                *owner
++                    .items_left
++                    .lock()
++                    .unwrap_or_else(PoisonError::into_inner)
++            }),
++            Self::Offline(items) => items.is_shut(),
++        }
++    }
++}
++
++pub struct InventoryWindow {
++    viewer: Weak<Player>,
++    owner_id: Uuid,
++    owner: WindowOwner,
++    part: WindowPart,
++    can_edit: bool,
++    inventory: Arc<PlayerInventory>,
++    ender_chest: Arc<EnderChestInventory>,
++    turns: Arc<WindowTurns>,
++    behaviour: ScreenHandlerBehaviour,
++}
++
++impl InventoryWindow {
++    #[expect(clippy::too_many_arguments)]
++    pub fn new(
++        sync_id: u8,
++        viewer: Weak<Player>,
++        viewer_inventory: &Arc<PlayerInventory>,
++        owner_id: Uuid,
++        owner: WindowOwner,
++        (inventory, ender_chest): (Arc<PlayerInventory>, Arc<EnderChestInventory>),
++        part: WindowPart,
++        can_edit: bool,
++        turns: Arc<WindowTurns>,
++    ) -> Self {
++        let rows = match part {
++            WindowPart::Inventory => 5,
++            WindowPart::EnderChest => ender_chest.view_rows(),
++        };
++        let window_type = match rows {
++            1 => WindowType::Generic9x1,
++            2 => WindowType::Generic9x2,
++            3 => WindowType::Generic9x3,
++            4 => WindowType::Generic9x4,
++            5 => WindowType::Generic9x5,
++            _ => WindowType::Generic9x6,
++        };
++        let mut behaviour = ScreenHandlerBehaviour::new(sync_id, Some(window_type));
++        behaviour.allow_grab_items = can_edit;
++        behaviour.allow_put_items = can_edit;
++        behaviour.container_slots = usize::from(rows) * 9;
++        let mut window = Self {
++            viewer,
++            owner_id,
++            owner,
++            part,
++            can_edit,
++            inventory,
++            ender_chest,
++            turns,
++            behaviour,
++        };
++        match part {
++            WindowPart::Inventory => window.add_inventory_slots(),
++            WindowPart::EnderChest => {
++                for index in 0..usize::from(rows) * 9 {
++                    let slot = EnderChestSlot::new(window.ender_chest.clone(), index);
++                    window.add_slot(Arc::new(slot));
++                }
++            }
++        }
++        let viewer_inventory: Arc<dyn Inventory> = viewer_inventory.clone();
++        window.add_player_slots(&viewer_inventory);
++        window
++    }
++
++    fn add_inventory_slots(&mut self) {
++        let inventory: Arc<dyn Inventory> = self.inventory.clone();
++        for index in (9..36).chain(0..9) {
++            self.add_slot(Arc::new(NormalSlot::new(inventory.clone(), index)));
++        }
++        for (index, worn) in [
++            (39, EquipmentSlot::HEAD),
++            (38, EquipmentSlot::CHEST),
++            (37, EquipmentSlot::LEGS),
++            (36, EquipmentSlot::FEET),
++        ] {
++            self.add_slot(Arc::new(WornSlot(ArmorSlot::new(
++                inventory.clone(),
++                index,
++                worn,
++            ))));
++        }
++        self.add_slot(Arc::new(NormalSlot::new(
++            inventory,
++            PlayerInventory::OFF_HAND_SLOT,
++        )));
++        let nothing: Arc<dyn Inventory> = Arc::new(SimpleInventory::new(4));
++        for index in 0..4 {
++            self.add_slot(Arc::new(NoSlot(NormalSlot::new(nothing.clone(), index))));
++        }
++    }
++
++    fn contents(&self) -> Vec<ItemStack> {
++        match self.part {
++            WindowPart::Inventory => (0..=PlayerInventory::OFF_HAND_SLOT)
++                .map(|slot| self.inventory.get_slot(slot))
++                .collect(),
++            WindowPart::EnderChest => self
++                .ender_chest
++                .items
++                .read()
++                .unwrap_or_else(PoisonError::into_inner)
++                .to_vec(),
++        }
++    }
++
++    /// The click itself, and the slots of the owner it changed.
++    fn click(
++        &mut self,
++        slot_index: i32,
++        button: i32,
++        action_type: SlotActionType,
++        player: &dyn InventoryPlayer,
++    ) -> Vec<WindowChange> {
++        let before = self.contents();
++        self.internal_on_slot_click(slot_index, button, action_type, player);
++        if self.part == WindowPart::EnderChest {
++            self.ender_chest.compact_overflow();
++        }
++        (0..)
++            .zip(before.into_iter().zip(self.contents()))
++            .filter(|(_, (before, after))| !before.are_equal(after))
++            .map(|(slot, (before, after))| WindowChange {
++                slot,
++                before,
++                after,
++            })
++            .collect()
++    }
++
++    /// Clicks on the items of a player who is away. If they cannot be written, for instance
++    /// because the player is coming in, the viewer gets back what they had.
++    fn click_offline(
++        &mut self,
++        items: &OfflineItems,
++        slot_index: i32,
++        button: i32,
++        action_type: &SlotActionType,
++        player: &dyn InventoryPlayer,
++    ) -> Option<Vec<WindowChange>> {
++        let viewer_items = player.get_inventory();
++        let held: Vec<ItemStack> = (0..=PlayerInventory::OFF_HAND_SLOT)
++            .map(|slot| viewer_items.get_slot(slot))
++            .collect();
++        let cursor = self.behaviour.cursor_stack.clone();
++        let held_cursor = cursor
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .clone();
++
++        let mut changes = None;
++        let written = items.change(&mut || {
++            let changed = self.click(slot_index, button, action_type.clone(), player);
++            let save = !changed.is_empty();
++            changes = Some(changed);
++            save
++        });
++        if let Err(reason) = written {
++            if changes.is_some() {
++                for (slot, stack) in held.into_iter().enumerate() {
++                    viewer_items.set_stack(slot, stack);
++                }
++                *cursor.lock().unwrap_or_else(PoisonError::into_inner) = held_cursor;
++                error!("A click on the items of {} was undone: {reason}", self.owner_id);
++            }
++            return None;
++        }
++        changes
++    }
++}
++
++impl ScreenHandler for InventoryWindow {
++    fn as_any(&self) -> &dyn Any {
++        self
++    }
++
++    fn as_any_mut(&mut self) -> &mut dyn Any {
++        self
++    }
++
++    fn get_behaviour(&self) -> &ScreenHandlerBehaviour {
++        &self.behaviour
++    }
++
++    fn get_behaviour_mut(&mut self) -> &mut ScreenHandlerBehaviour {
++        &mut self.behaviour
++    }
++
++    fn can_use(&self, _player: &dyn InventoryPlayer) -> bool {
++        !self.owner.is_gone()
++    }
++
++    fn on_closed(&mut self, player: &dyn InventoryPlayer) {
++        self.default_on_closed(player);
++        let reason = match &self.owner {
++            owner if !owner.is_gone() => WindowCloseReason::Viewer,
++            WindowOwner::Online(_) => WindowCloseReason::OwnerLeft,
++            WindowOwner::Offline(_) => WindowCloseReason::OwnerJoined,
++        };
++        if let Some(viewer) = self.viewer.upgrade() {
++            self.turns.tell(WindowNotice::Closed {
++                viewer,
++                owner: self.owner_id,
++                part: self.part,
++                reason,
++            });
++        }
++    }
++
++    /// Nothing: it would change the item of the owner without a click.
++    fn set_selected_bundle_item_index(&mut self, _slot_index: i32, _selected_item_index: i32) {}
++
++    fn on_slot_click(
++        &mut self,
++        slot_index: i32,
++        button: i32,
++        action_type: SlotActionType,
++        player: &dyn InventoryPlayer,
++    ) {
++        if !self.can_edit {
++            self.internal_on_slot_click(slot_index, button, action_type, player);
++            return;
++        }
++        // The caller then shows the client that nothing moved.
++        if !self.turns.is_open() {
++            return;
++        }
++        // Dropping an item calls plugins, which must not find the owner's items locked.
++        let player = HeldDrops::new(player);
++        let changes = match self.owner.clone() {
++            WindowOwner::Online(owner) => {
++                let Some(owner) = owner.upgrade() else {
++                    return;
++                };
++                // The owner is saved only after this, or had left before it.
++                let left = owner
++                    .items_left
++                    .lock()
++                    .unwrap_or_else(PoisonError::into_inner);
++                if *left {
++                    return;
++                }
++                self.click(slot_index, button, action_type, &player)
++            }
++            WindowOwner::Offline(items) => {
++                let Some(changes) =
++                    self.click_offline(&items, slot_index, button, &action_type, &player)
++                else {
++                    return;
++                };
++                changes
++            }
++        };
++        player.release();
++        if !changes.is_empty()
++            && let Some(viewer) = self.viewer.upgrade()
++        {
++            self.turns.tell(WindowNotice::Changed {
++                viewer,
++                owner: self.owner_id,
++                part: self.part,
++                changes,
++            });
++        }
++    }
++
++    fn quick_move(&mut self, player: &dyn InventoryPlayer, slot_index: i32) -> ItemStack {
++        let slot = self.behaviour.slots[slot_index as usize].clone();
++        let container = self.behaviour.container_slots as i32;
++        let end = self.behaviour.slots.len() as i32;
++        // The marker of a locked ender chest slot is drawn, not an item.
++        if !self.can_edit || !slot.has_stack() || !slot.can_take_items(player) {
++            return ItemStack::EMPTY.clone();
++        }
++        let mut stack = slot.get_stack();
++        let moved = stack.clone();
++        let inserted = if slot_index < container {
++            self.insert_item(&mut stack, container, end, true)
++        } else {
++            let usable = match self.part {
++                WindowPart::Inventory => container,
++                WindowPart::EnderChest => {
++                    container.min(self.ender_chest.usable_slots() as i32)
++                }
++            };
++            self.insert_item(&mut stack, 0, usable, false)
++        };
++        if !inserted {
++            return ItemStack::EMPTY.clone();
++        }
++        slot.set_stack(stack);
++        moved
++    }
++}
++
++/// An armor slot that gives up a cursed item: the viewer is not the one wearing it.
++struct WornSlot(ArmorSlot);
++
++impl Slot for WornSlot {
++    fn get_inventory(&self) -> Arc<dyn Inventory> {
++        self.0.get_inventory()
++    }
++
++    fn get_index(&self) -> usize {
++        self.0.get_index()
++    }
++
++    fn set_id(&self, index: usize) {
++        self.0.set_id(index);
++    }
++
++    fn peek_stack(&self, visit: &mut dyn FnMut(&ItemStack)) {
++        self.0.peek_stack(visit);
++    }
++
++    fn can_insert(&self, stack: &ItemStack) -> bool {
++        self.0.can_insert(stack)
++    }
++
++    fn get_max_item_count(&self) -> u8 {
++        self.0.get_max_item_count()
++    }
++
++    fn mark_dirty(&self) {
++        self.0.mark_dirty();
++    }
++}
++
++/// Fills the row of the armor.
++struct NoSlot(NormalSlot);
++
++impl Slot for NoSlot {
++    fn get_inventory(&self) -> Arc<dyn Inventory> {
++        self.0.get_inventory()
++    }
++
++    fn get_index(&self) -> usize {
++        self.0.get_index()
++    }
++
++    fn set_id(&self, index: usize) {
++        self.0.set_id(index);
++    }
++
++    fn mark_dirty(&self) {
++        self.0.mark_dirty();
++    }
++
++    fn can_insert(&self, _stack: &ItemStack) -> bool {
++        false
++    }
++
++    fn can_take_items(&self, _player: &dyn InventoryPlayer) -> bool {
++        false
++    }
++}
++
++/// The viewer, with the items they drop kept until [`Self::release`].
++struct HeldDrops<'a> {
++    player: &'a dyn InventoryPlayer,
++    drops: Mutex<Vec<(ItemStack, bool)>>,
++}
++
++impl<'a> HeldDrops<'a> {
++    fn new(player: &'a dyn InventoryPlayer) -> Self {
++        Self {
++            player,
++            drops: Mutex::default(),
++        }
++    }
++
++    fn release(self) {
++        for (stack, retain_ownership) in self
++            .drops
++            .into_inner()
++            .unwrap_or_else(PoisonError::into_inner)
++        {
++            self.player.drop_item(stack, retain_ownership);
++        }
++    }
++}
++
++impl InventoryPlayer for HeldDrops<'_> {
++    fn as_any(&self) -> &dyn Any {
++        self.player.as_any()
++    }
++
++    fn drop_item(&self, item: ItemStack, retain_ownership: bool) {
++        self.drops
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .push((item, retain_ownership));
++    }
++
++    fn get_inventory(&self) -> Arc<PlayerInventory> {
++        self.player.get_inventory()
++    }
++
++    fn has_infinite_materials(&self) -> bool {
++        self.player.has_infinite_materials()
++    }
++
++    fn is_creative(&self) -> bool {
++        self.player.is_creative()
++    }
++
++    fn is_spectator(&self) -> bool {
++        self.player.is_spectator()
++    }
++
++    fn experience_level(&self) -> i32 {
++        self.player.experience_level()
++    }
++
++    fn add_experience_levels(&self, levels: i32) {
++        self.player.add_experience_levels(levels);
++    }
++
++    fn enchantment_seed(&self) -> i32 {
++        self.player.enchantment_seed()
++    }
++
++    fn set_enchantment_seed(&self, seed: i32) {
++        self.player.set_enchantment_seed(seed);
++    }
++
++    fn enqueue_inventory_packet(
++        &self,
++        packet: &CSetContainerContent,
++        window_type: Option<WindowType>,
++    ) {
++        self.player.enqueue_inventory_packet(packet, window_type);
++    }
++
++    fn enqueue_slot_packet(
++        &self,
++        packet: &CSetContainerSlot,
++        window_type: Option<WindowType>,
++        total_slots: usize,
++    ) {
++        self.player
++            .enqueue_slot_packet(packet, window_type, total_slots);
++    }
++
++    fn enqueue_cursor_packet(&self, packet: &CSetCursorItem) {
++        self.player.enqueue_cursor_packet(packet);
++    }
++
++    fn enqueue_property_packet(
++        &self,
++        packet: &CSetContainerProperty,
++        window_type: Option<WindowType>,
++    ) {
++        self.player.enqueue_property_packet(packet, window_type);
++    }
++
++    fn enqueue_slot_set_packet(&self, packet: &CSetPlayerInventory) {
++        self.player.enqueue_slot_set_packet(packet);
++    }
++
++    fn enqueue_set_held_item_packet(&self, packet: &CSetSelectedSlot) {
++        self.player.enqueue_set_held_item_packet(packet);
++    }
++
++    fn enqueue_equipment_change(&self, slot: &EquipmentSlot, stack: &ItemStack) {
++        self.player.enqueue_equipment_change(slot, stack);
++    }
++
++    fn award_experience(&self, amount: i32) {
++        self.player.award_experience(amount);
++    }
++
++    fn increment_stat(&self, category: StatisticCategory, stat_id: i32, amount: i32) {
++        self.player.increment_stat(category, stat_id, amount);
++    }
++
++    fn play_block_sound(&self, sound: Sound, pitch: f32) {
++        self.player.play_block_sound(sound, pitch);
++    }
++
++    fn fire_enchant_item_event(
++        &self,
++        item: &ItemStack,
++        option: i32,
++        exp_level_cost: i32,
++        enchantments_to_add: &mut Vec<(&'static Enchantment, i32)>,
++    ) -> bool {
++        self.player
++            .fire_enchant_item_event(item, option, exp_level_cost, enchantments_to_add)
++    }
++
++    fn game_time(&self) -> i64 {
++        self.player.game_time()
++    }
++
++    fn map_state(&self, map_id: i32) -> Option<(bool, i8)> {
++        self.player.map_state(map_id)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::time::Duration;
++
++    use pumpkin_data::item::Item;
++    use pumpkin_inventory::{build_equipment_slots, entity_equipment::EntityEquipment};
++    use pumpkin_nbt::compound::NbtCompound;
++    use pumpkin_world::data::player_data::PlayerDataStorage;
++    use tempfile::{TempDir, tempdir};
++
++    use super::*;
++    use crate::data::player_server::ServerPlayerData;
++    use crate::plugin::api::gui::tests::TestPlayer;
++
++    struct Away {
++        _folder: TempDir,
++        data: ServerPlayerData,
++        owner: Uuid,
++        turns: Arc<WindowTurns>,
++        viewer: TestPlayer,
++    }
++
++    impl Away {
++        /// A player who left with two diamonds in the first slot.
++        fn new() -> Self {
++            let folder = tempdir().unwrap();
++            let owner = Uuid::new_v4();
++            PlayerDataStorage::new(folder.path(), true)
++                .save_player_data(&owner, NbtCompound::new())
++                .unwrap();
++            let data = ServerPlayerData::new(folder.path(), Duration::from_secs(60), true);
++            let revision = data.offline_inventory(owner).unwrap().revision;
++            data.set_offline_inventory(
++                owner,
++                revision,
++                &[(0, ItemStack::new(2, &Item::DIAMOND))],
++                &[],
++            )
++            .unwrap();
++            let viewer = TestPlayer(Arc::new(PlayerInventory::new(
++                Arc::new(Mutex::new(EntityEquipment::new())),
++                Arc::new(build_equipment_slots()),
++            )));
++            Self {
++                _folder: folder,
++                data,
++                owner,
++                turns: Arc::default(),
++                viewer,
++            }
++        }
++
++        fn window(&self, part: WindowPart, can_edit: bool) -> InventoryWindow {
++            let items = self.data.show_offline_items(self.owner).unwrap();
++            InventoryWindow::new(
++                1,
++                Weak::new(),
++                &self.viewer.0,
++                self.owner,
++                WindowOwner::Offline(items.clone()),
++                (items.inventory.clone(), items.ender_chest.clone()),
++                part,
++                can_edit,
++                self.turns.clone(),
++            )
++        }
++
++        fn click(&self, window: &mut InventoryWindow, slot: i32, action: SlotActionType) {
++            self.turns
++                .run(|| window.on_slot_click(slot, 0, action, &self.viewer));
++        }
++
++        fn saved(&self) -> Vec<(u8, u8)> {
++            let saved = self.data.offline_inventory(self.owner).unwrap();
++            let count = |(slot, stack): &(u8, ItemStack)| (*slot, stack.item_count);
++            saved.slots.iter().map(count).collect()
++        }
++
++        fn viewer_has(&self, item: &'static Item) -> u32 {
++            self.viewer.0.count_item(item)
++        }
++    }
++
++    /// The first hotbar slot, after three rows of storage.
++    const FIRST: i32 = 27;
++    const HEAD: i32 = 36;
++    /// The viewer's first hotbar slot, after five rows and their own storage.
++    const VIEWER_FIRST: i32 = 45 + 27;
++
++    #[test]
++    fn clicks_move_the_items_of_the_file() {
++        let away = Away::new();
++        let mut window = away.window(WindowPart::Inventory, true);
++
++        window.on_slot_click(FIRST, 0, SlotActionType::QuickMove, &away.viewer);
++        assert_eq!(away.saved(), [(0, 2)], "not the turn of the windows");
++        assert_eq!(away.viewer_has(&Item::DIAMOND), 0);
++
++        away.click(&mut window, FIRST, SlotActionType::QuickMove);
++        assert!(away.saved().is_empty());
++        assert_eq!(away.viewer_has(&Item::DIAMOND), 2);
++
++        let viewer_slot = (0..36)
++            .find(|slot| !away.viewer.0.get_slot(*slot).is_empty())
++            .unwrap() as i32;
++        let screen_slot = if viewer_slot < 9 {
++            VIEWER_FIRST + viewer_slot
++        } else {
++            45 + viewer_slot - 9
++        };
++        away.click(&mut window, screen_slot, SlotActionType::QuickMove);
++        assert_eq!(away.saved(), [(9, 2)], "the first slot of the storage");
++        assert_eq!(away.viewer_has(&Item::DIAMOND), 0);
++    }
++
++    #[test]
++    fn a_click_sees_what_changed_in_the_file() {
++        let away = Away::new();
++        let mut first = away.window(WindowPart::Inventory, true);
++        let mut second = away.window(WindowPart::Inventory, true);
++        away.click(&mut first, FIRST, SlotActionType::QuickMove);
++        away.click(&mut second, FIRST, SlotActionType::QuickMove);
++        assert_eq!(away.viewer_has(&Item::DIAMOND), 2, "taken once");
++    }
++
++    #[test]
++    fn the_window_ends_when_the_owner_comes_in() {
++        let away = Away::new();
++        let mut window = away.window(WindowPart::Inventory, true);
++        assert!(window.can_use(&away.viewer));
++        let claim = away.data.claim(away.owner);
++        assert!(!window.can_use(&away.viewer));
++        away.click(&mut window, FIRST, SlotActionType::QuickMove);
++        assert_eq!(away.viewer_has(&Item::DIAMOND), 0);
++        assert!(away.data.show_offline_items(away.owner).is_err());
++        drop(claim);
++        assert_eq!(away.saved(), [(0, 2)]);
++        assert!(!window.can_use(&away.viewer), "another window is needed");
++        assert!(away.window(WindowPart::Inventory, true).can_use(&away.viewer));
++    }
++
++    #[test]
++    fn looking_changes_nothing() {
++        let away = Away::new();
++        away.viewer.0.set_stack(0, ItemStack::new(1, &Item::DIRT));
++        let mut window = away.window(WindowPart::Inventory, false);
++        for action in [
++            SlotActionType::Pickup,
++            SlotActionType::QuickMove,
++            SlotActionType::Swap,
++            SlotActionType::Throw,
++        ] {
++            away.click(&mut window, FIRST, action);
++        }
++        away.click(&mut window, VIEWER_FIRST, SlotActionType::QuickMove);
++        assert_eq!(away.saved(), [(0, 2)]);
++        assert_eq!(away.viewer_has(&Item::DIAMOND), 0);
++        assert_eq!(away.viewer_has(&Item::DIRT), 1);
++    }
++
++    #[test]
++    fn armor_goes_where_it_is_worn() {
++        let away = Away::new();
++        let mut window = away.window(WindowPart::Inventory, true);
++        let hold = |window: &InventoryWindow, item| {
++            *window.behaviour.cursor_stack.lock().unwrap() = ItemStack::new(1, item);
++        };
++        hold(&window, &Item::DIRT);
++        for slot in [HEAD, HEAD + 5] {
++            away.click(&mut window, slot, SlotActionType::Pickup);
++        }
++        assert_eq!(away.saved(), [(0, 2)], "no dirt on the head or past the off hand");
++        hold(&window, &Item::IRON_HELMET);
++        away.click(&mut window, HEAD, SlotActionType::Pickup);
++        hold(&window, &Item::SHIELD);
++        away.click(&mut window, HEAD + 4, SlotActionType::Pickup);
++        assert_eq!(away.saved(), [(0, 2), (39, 1), (40, 1)]);
++    }
++
++    #[test]
++    fn an_ender_chest_keeps_the_rows_it_fills() {
++        let away = Away::new();
++        let revision = away.data.offline_inventory(away.owner).unwrap().revision;
++        let gold = ItemStack::new(3, &Item::GOLD_INGOT);
++        away.data
++            .set_offline_inventory(away.owner, revision, &[], &[(40, gold)])
++            .unwrap();
++        let mut window = away.window(WindowPart::EnderChest, true);
++        assert_eq!(window.window_type(), Some(WindowType::Generic9x5));
++        away.viewer.0.set_stack(0, ItemStack::new(1, &Item::DIRT));
++        away.click(&mut window, VIEWER_FIRST, SlotActionType::QuickMove);
++        let saved = away.data.offline_inventory(away.owner).unwrap();
++        let slots: Vec<u8> = saved.ender_chest.iter().map(|(slot, _)| *slot).collect();
++        assert_eq!(slots, [0, 40], "nothing else moved");
++    }
++
++    /// Clicks with the packet a client sends, in the window the player has open.
++    fn send_click(player: &Player, slot: i16) -> Result<(), Box<dyn std::error::Error>> {
++        use pumpkin_protocol::{
++            ClientPacket, MultiVersionJavaPacket, RawPacket,
++            codec::{item_stack_seralizer::OptionalItemStackHash, var_int::VarInt},
++            java::server::play::SClickSlot,
++        };
++        let client = player.client.java().ok_or("not a Java player")?;
++        let version = client.version.load();
++        let screen = player.current_screen_handler.lock().unwrap().clone();
++        let sync_id = screen.lock().unwrap().sync_id();
++        let click = SClickSlot {
++            sync_id: VarInt(i32::from(sync_id)),
++            revision: VarInt(0),
++            slot,
++            button: 0,
++            mode: SlotActionType::QuickMove,
++            length_of_array: VarInt(0),
++            array_of_changed_slots: Vec::new(),
++            carried_item: OptionalItemStackHash(None),
++        };
++        let mut payload = Vec::new();
++        click.write_packet_data(&mut payload, &version)?;
++        player.inbound_packets.push(RawPacket {
++            id: SClickSlot::to_id(version),
++            payload: payload.into(),
++        });
++        Ok(())
++    }
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn packets_over_a_player_in_the_server_wait_for_the_turn()
++    -> Result<(), Box<dyn std::error::Error>> {
++        use crate::entity::ai::test_support;
++
++        let folder = tempdir()?;
++        let server = test_support::server(&folder).await?;
++        let world = server.worlds.load().first().cloned().ok_or("no world")?;
++        let (viewer, _viewer_peer) =
++            test_support::java_sound_recipient(&server, &world, "viewer")?;
++        let (owner, _owner_peer) = test_support::java_sound_recipient(&server, &world, "owner")?;
++        let owner_id = owner.gameprofile.id;
++        let title = pumpkin_util::text::TextComponent::text("items");
++        let open = |who: Uuid| {
++            server.open_inventory_window(&viewer, who, WindowPart::Inventory, true, &title)
++        };
++        assert!(open(viewer.gameprofile.id).is_err(), "their own");
++        assert!(open(Uuid::new_v4()).is_err(), "nobody");
++
++        owner
++            .inventory
++            .set_stack(0, ItemStack::new(2, &Item::DIAMOND));
++        open(owner_id)?;
++        send_click(&viewer, FIRST as i16)?;
++        viewer.process_inbound_packets();
++        assert_eq!(owner.inventory.count_item(&Item::DIAMOND), 2, "not yet");
++
++        server.take_window_turns();
++        assert_eq!(owner.inventory.count_item(&Item::DIAMOND), 0);
++        assert_eq!(viewer.inventory.count_item(&Item::DIAMOND), 2);
++
++        // Nothing moves once the owner is leaving, though the window is still there.
++        owner.inventory.set_stack(0, ItemStack::new(1, &Item::DIRT));
++        owner.leave_items();
++        send_click(&viewer, FIRST as i16)?;
++        server.take_window_turns();
++        assert_eq!(owner.inventory.count_item(&Item::DIRT), 1);
++
++        let screen = viewer.current_screen_handler.lock().unwrap().clone();
++        assert!(!screen.lock().unwrap().can_use(viewer.as_ref()));
++        drop(screen);
++        viewer.close_handled_screen();
++        assert!(!viewer.has_inventory_window());
++        server.take_window_turns();
++        assert!(!viewer.waits_for_window_turn.load(Ordering::Acquire));
++        server.shutdown().await;
++        Ok(())
++    }
++}
+diff --git a/crates/pumpkin-core/src/plugin/api/mod.rs b/crates/pumpkin-core/src/plugin/api/mod.rs
+index 71e834133..5353a4069 100644
+--- a/crates/pumpkin-core/src/plugin/api/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/mod.rs
+@@ -1,6 +1,7 @@
+ pub mod context;
+ pub mod events;
+ pub mod gui;
++pub mod inventory_window;
+ pub mod tab_list;
+ pub mod title;
+ 
+diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
+index de1ade553..248f533c0 100644
+--- a/crates/pumpkin-core/src/server/mod.rs
++++ b/crates/pumpkin-core/src/server/mod.rs
+@@ -191,6 +191,8 @@ pub struct Server {
+     pub defaultgamemode: std::sync::Mutex<DefaultGamemode>,
+     /// Manages player data storage
+     pub player_data_storage: ServerPlayerData,
++    /// See [`Server::take_window_turns`].
++    window_turns: Arc<crate::plugin::api::inventory_window::WindowTurns>,
+     /// See [`Server::set_custom_payload_limit`].
+     custom_payload_limits: arc_swap::ArcSwap<std::collections::HashMap<String, usize>>,
+     /// Command storage for `/data` command
+@@ -474,6 +476,7 @@ impl Server {
+             )),
+             defaultgamemode,
+             player_data_storage,
++            window_turns: Arc::default(),
+             custom_payload_limits: arc_swap::ArcSwap::default(),
+             command_storage: std::sync::Mutex::new(std::collections::HashMap::new()),
+             stopwatches: std::sync::Mutex::new(crate::world::stopwatches::Stopwatches::new()),
+@@ -2216,6 +2219,7 @@ impl Server {
+             let mut laps = Laps::start();
+             let suspended = self.suspend_player_flushes();
+             laps.end(FLUSH);
++            self.take_window_turns();
+             if self.tick_rate_manager.runs_game_elements() {
+                 self.tick_worlds(&mut laps);
+                 // Always run player and network ticking, even when game is frozen
+@@ -2246,6 +2250,109 @@ impl Server {
+         });
+     }
+ 
++    /// Opens for `viewer` a window over the items of the player `owner`, in the server or not.
++    pub fn open_inventory_window(
++        &self,
++        viewer: &Arc<Player>,
++        owner: uuid::Uuid,
++        part: crate::plugin::api::inventory_window::WindowPart,
++        can_edit: bool,
++        title: &TextComponent,
++    ) -> Result<(), String> {
++        use crate::plugin::api::inventory_window::{InventoryWindow, WindowOwner};
++
++        if viewer.gameprofile.id == owner {
++            return Err("players cannot look at their own items this way".into());
++        }
++        let (source, items) = if let Some(owner) = self.get_player_by_uuid(owner) {
++            let items = (owner.inventory.clone(), owner.ender_chest_inventory.clone());
++            (WindowOwner::Online(Arc::downgrade(&owner)), items)
++        } else {
++            let away = self.player_data_storage.show_offline_items(owner)?;
++            let items = (away.inventory.clone(), away.ender_chest.clone());
++            (WindowOwner::Offline(away), items)
++        };
++        viewer.increment_screen_handler_sync_id();
++        let window = InventoryWindow::new(
++            viewer.screen_handler_sync_id.load(Ordering::Relaxed),
++            Arc::downgrade(viewer),
++            &viewer.inventory,
++            owner,
++            source,
++            items,
++            part,
++            can_edit,
++            self.window_turns.clone(),
++        );
++        viewer.open_handled_screen_direct(Arc::new(std::sync::Mutex::new(window)), title);
++        // After the window is there: a turn that ran before it found none.
++        viewer.waits_for_window_turn.store(true, Ordering::Release);
++        Ok(())
++    }
++
++    /// Handles, one after another, the packets of the players who look at the items of someone
++    /// else. Players tick side by side, and a click taken while the owner uses an item could
++    /// leave it in two places; here, before the worlds tick, nobody uses any.
++    pub(crate) fn take_window_turns(self: &Arc<Self>) {
++        use crate::plugin::api::events::inventory::{
++            InventoryWindowChangeEvent, InventoryWindowCloseEvent,
++        };
++        use crate::plugin::api::inventory_window::WindowNotice;
++
++        let mut waiting = Vec::new();
++        self.for_each_player(|player| {
++            if player.waits_for_window_turn.swap(false, Ordering::AcqRel) {
++                waiting.push(player.clone());
++            }
++        });
++        if !waiting.is_empty() {
++            self.window_turns.run(|| {
++                for player in &waiting {
++                    player.process_queued_packets();
++                    if player.has_inventory_window() {
++                        player.waits_for_window_turn.store(true, Ordering::Release);
++                    }
++                }
++            });
++        }
++        for notice in self.window_turns.take_notices() {
++            match notice {
++                WindowNotice::Changed {
++                    viewer,
++                    owner,
++                    part,
++                    changes,
++                } => {
++                    self.plugin_manager.fire_blocking(
++                        self,
++                        InventoryWindowChangeEvent {
++                            viewer,
++                            owner,
++                            part,
++                            changes,
++                        },
++                    );
++                }
++                WindowNotice::Closed {
++                    viewer,
++                    owner,
++                    part,
++                    reason,
++                } => {
++                    self.plugin_manager.fire_blocking(
++                        self,
++                        InventoryWindowCloseEvent {
++                            viewer,
++                            owner,
++                            part,
++                            reason,
++                        },
++                    );
++                }
++            }
++        }
++    }
++
+     fn flush_pending_block_updates(&self) {
+         for world in self.worlds.load().iter() {
+             world.flush_block_updates();
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index b78c1a601..1182f6ac6 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -115,6 +115,8 @@ event_kinds! {
+         TimeSkipEvent => TimeSkip, get_time_skip, set_time_skip;
+         PlayerBuildCheckEvent => PlayerBuildCheck, get_player_build_check, set_player_build_check;
+         PlayerInventoryChangeEvent => PlayerInventoryChange, get_player_inventory_change, set_player_inventory_change;
++        InventoryWindowChangeEvent => InventoryWindowChange, get_inventory_window_change, set_inventory_window_change;
++        InventoryWindowCloseEvent => InventoryWindowClose, get_inventory_window_close, set_inventory_window_close;
+         PlayerUseCheckEvent => PlayerUseCheck, get_player_use_check, set_player_use_check;
+         NaturalMonsterSpawnEvent => NaturalMonsterSpawn, get_natural_monster_spawn, set_natural_monster_spawn;
+         PlayerReadyEvent => PlayerReady, get_player_ready, set_player_ready;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index 07c1125b0..ffde2cd83 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -5,7 +5,7 @@ interface event {
+     use enchantments.{enchantment};
+     use damage-types.{damage-type};
+     use screens.{screen};
+-    use player.{player, java-minecraft-version, bedrock-minecraft-version};
++    use player.{player, inventory-part, java-minecraft-version, bedrock-minecraft-version};
+     use text.{text-component};
+     use %world.{%world, block-direction, entity, equipment-slot};
+     use java-packets.{serverbound-packet as java-serverbound-packet, clientbound-packet as java-clientbound-packet};
+@@ -2020,6 +2020,37 @@ interface event {
+         ender-slots: list<u8>,
+     }
+ 
++    /// A slot of the owner that a click in a window changed. Slots as in `offline-inventory`.
++    record inventory-window-change {
++        slot: u8,
++        before: option<item-stack>,
++        after: option<item-stack>,
++    }
++
++    /// A click in a window of `player.open-inventory-of` changed the owner's items. Only a notice.
++    record inventory-window-change-event {
++        viewer: player,
++        owner: uuid,
++        part: inventory-part,
++        changes: list<inventory-window-change>,
++    }
++
++    enum inventory-window-close-reason {
++        /// The viewer closed it, left, or got another screen.
++        viewer,
++        owner-joined,
++        owner-left,
++    }
++
++    /// A window of `player.open-inventory-of` closed. Only a notice. After `owner-left`,
++    /// opening another one fails until the owner is saved.
++    record inventory-window-close-event {
++        viewer: player,
++        owner: uuid,
++        part: inventory-part,
++        reason: inventory-window-close-reason,
++    }
++
+     record player-ready-event {
+         player: player
+     }
+@@ -2451,6 +2482,8 @@ interface event {
+         player-ready,
+         player-build-check,
+         player-inventory-change,
++        inventory-window-change,
++        inventory-window-close,
+         player-use-check,
+         natural-monster-spawn,
+         player-profile-change,
+@@ -3012,6 +3045,12 @@ interface event {
+         get-player-inventory-change: func() -> result<player-inventory-change-event>;
+         set-player-inventory-change: func(data: player-inventory-change-event) -> result;
+ 
++        get-inventory-window-change: func() -> result<inventory-window-change-event>;
++        set-inventory-window-change: func(data: inventory-window-change-event) -> result;
++
++        get-inventory-window-close: func() -> result<inventory-window-close-event>;
++        set-inventory-window-close: func(data: inventory-window-close-event) -> result;
++
+         get-player-ready: func() -> result<player-ready-event>;
+         set-player-ready: func(data: player-ready-event) -> result;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/player.wit b/crates/pumpkin-plugin-wit/v0.2/player.wit
+index 9e056e8d7..e5bf597d1 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/player.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/player.wit
+@@ -28,6 +28,13 @@ interface player {
+         downfall,
+     }
+ 
++    /// Which items of a player a window shows.
++    enum inventory-part {
++        /// Three rows of storage, the hotbar, then head, chest, legs, feet and off hand.
++        inventory,
++        ender-chest,
++    }
++
+     /// Types of projectiles that can be launched by a player.
+     enum projectile-type {
+         arrow,
+@@ -1065,6 +1072,14 @@ interface player {
+ 
+         /// Opens a GUI for the player.
+         open-gui: async func (gui-ref: gui);
++        /// Opens a window over the items of another player, by UUID, in the server or not. They
++        /// are the items themselves, not copies: clicks are applied between ticks, when nobody
++        /// uses an item, and for a player who is away each one is written to their file. The
++        /// window closes when its owner leaves or comes in. Clicks fire `inventory-click-event`
++        /// as in any screen, `inventory-window-change-event` tells what they changed and
++        /// `inventory-window-close-event` the end. Bedrock viewers can only look. Fails for the
++        /// player's own items and for a player with no saved data.
++        open-inventory-of: async func (owner: uuid, part: inventory-part, can-edit: bool, title: text-component) -> result<_, string>;
+         /// Closes the player's currently open container or GUI screen.
+         close-inventory: async func ();
+         /// Returns whether the player currently has an external container or GUI screen open.
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index 7ed6e3b0d..da3f2969c 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -266,8 +266,6 @@ interface server {
+         /// Sets whether the server's difficulty is locked.
+         set-difficulty-locked: async func(locked: bool);
+ 
+-        /// Asks whether `player` may build at `position` of `target-world`. Plugins that protect
+-        /// land answer by handling `player-build-check-event`; with none, the answer is yes.
+         /// The items saved for a player who is not in the server. Fails for one who is in, or
+         /// on their way in, and for one with no saved data.
+         get-offline-inventory: async func(id: uuid) -> result<offline-inventory, string>;
+@@ -335,6 +333,8 @@ interface server {
+         /// `hash` is its SHA-1 in hex.
+         set-join-resource-pack: func(pack: option<join-resource-pack>);
+ 
++        /// Asks whether `player` may build at `position` of `target-world`. Plugins that protect
++        /// land answer by handling `player-build-check-event`; with none, the answer is yes.
+         may-build: async func(player: borrow<player>, target-world: borrow<%world>, position: block-pos) -> bool;
+ 
+         /// Like `may-build`, for using what is there (opening, clicking, interacting). Plugins
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index f477134cf..4903533bf 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -179,6 +179,7 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         inventory::{
+             brew::BrewEvent, brewing_stand_fuel::BrewingStandFuelEvent, craft_item::CraftItemEvent,
+             grid_craft::GridCraftEvent,
++            inventory_window::{InventoryWindowChangeEvent, InventoryWindowCloseEvent},
+             furnace_burn::FurnaceBurnEvent, furnace_extract::FurnaceExtractEvent,
+             furnace_smelt::FurnaceSmeltEvent, furnace_start_smelt::FurnaceStartSmeltEvent,
+             hopper_inventory_search::HopperInventorySearchEvent,
+@@ -670,6 +671,8 @@ fn event_type_to_name(event_type: EventType) -> &'static str {
+         EventType::PlayerProfileChange => PlayerProfileChangeEvent::get_name_static(),
+         EventType::GameRulesChange => GameRulesChangeEvent::get_name_static(),
+         EventType::GridCraft => GridCraftEvent::get_name_static(),
++        EventType::InventoryWindowChange => InventoryWindowChangeEvent::get_name_static(),
++        EventType::InventoryWindowClose => InventoryWindowCloseEvent::get_name_static(),
+         EventType::WorldInit => WorldInitEvent::get_name_static(),
+         EventType::WorldLoad => WorldLoadEvent::get_name_static(),
+         EventType::WorldUnload => WorldUnloadEvent::get_name_static(),
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index 1a7926163..973ec4c13 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -757,6 +757,23 @@ impl CleanupEvent for wit_event::PlayerInventoryChangeEvent {
+     }
+ }
+ 
++impl CleanupEvent for wit_event::InventoryWindowChangeEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_player(state, &self.viewer);
++        for change in &self.changes {
++            for item in [&change.before, &change.after].into_iter().flatten() {
++                cleanup_item_stack(state, item);
++            }
++        }
++    }
++}
++
++impl CleanupEvent for wit_event::InventoryWindowCloseEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_player(state, &self.viewer);
++    }
++}
++
+ impl CleanupEvent for wit_event::PlayerBuildCheckEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_player(state, &self.player);
+diff --git a/crates/pumpkin-wasm-host/src/events/inventory.rs b/crates/pumpkin-wasm-host/src/events/inventory.rs
+index f3963b9e8..16ba47c63 100644
+--- a/crates/pumpkin-wasm-host/src/events/inventory.rs
++++ b/crates/pumpkin-wasm-host/src/events/inventory.rs
+@@ -16,6 +16,10 @@ use crate::{
+         InventoryMoveItemEvent as InventoryMoveItemEventData,
+         InventoryOpenEvent as InventoryOpenEventData,
+         InventoryPickupItemEvent as InventoryPickupItemEventData,
++        InventoryWindowChange as WitWindowChange,
++        InventoryWindowChangeEvent as InventoryWindowChangeEventData,
++        InventoryWindowCloseEvent as InventoryWindowCloseEventData,
++        InventoryWindowCloseReason as WitWindowCloseReason,
+         PrepareAnvilEvent as PrepareAnvilEventData,
+         PrepareGrindstoneEvent as PrepareGrindstoneEventData,
+         PrepareInventoryResultEvent as PrepareInventoryResultEventData,
+@@ -26,6 +30,7 @@ use crate::{
+ };
+ use pumpkin_core::plugin::inventory::{
+     grid_craft::GridCraftEvent,
++    inventory_window::{InventoryWindowChangeEvent, InventoryWindowCloseEvent},
+     brew::BrewEvent, brewing_stand_fuel::BrewingStandFuelEvent, craft_item::CraftItemEvent,
+     furnace_burn::FurnaceBurnEvent, furnace_extract::FurnaceExtractEvent,
+     furnace_smelt::FurnaceSmeltEvent, furnace_start_smelt::FurnaceStartSmeltEvent,
+@@ -38,6 +43,9 @@ use pumpkin_core::plugin::inventory::{
+     prepare_item_craft::PrepareItemCraftEvent, prepare_smithing::PrepareSmithingEvent,
+     smith_item::SmithItemEvent, trade_select::TradeSelectEvent,
+ };
++use crate::pumpkin::plugin::{player::InventoryPart, uuid::Uuid as WitUuid};
++use crate::uuid::UuidExt;
++use pumpkin_core::plugin::api::inventory_window::{WindowChange, WindowCloseReason, WindowPart};
+ use pumpkin_data::item_stack::ItemStack;
+ use pumpkin_inventory::crafting::grid_hook::GridOutcome;
+ use std::sync::Arc;
+@@ -630,3 +638,100 @@ impl ToFromWasmEvent for GridCraftEvent {
+         }
+     }
+ }
++
++#[must_use]
++pub(crate) const fn window_part(part: InventoryPart) -> WindowPart {
++    match part {
++        InventoryPart::Inventory => WindowPart::Inventory,
++        InventoryPart::EnderChest => WindowPart::EnderChest,
++    }
++}
++
++const fn wit_part(part: WindowPart) -> InventoryPart {
++    match part {
++        WindowPart::Inventory => InventoryPart::Inventory,
++        WindowPart::EnderChest => InventoryPart::EnderChest,
++    }
++}
++
++impl ToFromWasmEvent for InventoryWindowChangeEvent {
++    type Wit = InventoryWindowChangeEventData;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let viewer = state
++            .add(self.viewer.clone())
++            .expect("failed to add player resource");
++        let changes = self
++            .changes
++            .iter()
++            .map(|change| WitWindowChange {
++                slot: change.slot,
++                before: add_grid_stack(state, &change.before),
++                after: add_grid_stack(state, &change.after),
++            })
++            .collect();
++        Self::Wit {
++            viewer,
++            owner: WitUuid::to_wit(&self.owner),
++            part: wit_part(self.part),
++            changes,
++        }
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        let mut stack = |stack: Option<Resource<WitItemStack>>| {
++            stack.map_or_else(
++                || ItemStack::EMPTY.clone(),
++                |stack| take_grid_stack(state, stack),
++            )
++        };
++        let changes = data
++            .changes
++            .into_iter()
++            .map(|change| WindowChange {
++                slot: change.slot,
++                before: stack(change.before),
++                after: stack(change.after),
++            })
++            .collect();
++        Self {
++            viewer: consume_player(state, &data.viewer),
++            owner: WitUuid::from_wit(&data.owner),
++            part: window_part(data.part),
++            changes,
++        }
++    }
++}
++
++impl ToFromWasmEvent for InventoryWindowCloseEvent {
++    type Wit = InventoryWindowCloseEventData;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let viewer = state
++            .add(self.viewer.clone())
++            .expect("failed to add player resource");
++        Self::Wit {
++            viewer,
++            owner: WitUuid::to_wit(&self.owner),
++            part: wit_part(self.part),
++            reason: match self.reason {
++                WindowCloseReason::Viewer => WitWindowCloseReason::Viewer,
++                WindowCloseReason::OwnerJoined => WitWindowCloseReason::OwnerJoined,
++                WindowCloseReason::OwnerLeft => WitWindowCloseReason::OwnerLeft,
++            },
++        }
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            viewer: consume_player(state, &data.viewer),
++            owner: WitUuid::from_wit(&data.owner),
++            part: window_part(data.part),
++            reason: match data.reason {
++                WitWindowCloseReason::Viewer => WindowCloseReason::Viewer,
++                WitWindowCloseReason::OwnerJoined => WindowCloseReason::OwnerJoined,
++                WitWindowCloseReason::OwnerLeft => WindowCloseReason::OwnerLeft,
++            },
++        }
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index 431256915..42623e654 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -800,6 +800,16 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_player_inventory_change,
+         set_player_inventory_change
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::inventory::InventoryWindowChangeEvent,
++        get_inventory_window_change,
++        set_inventory_window_change
++    );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::inventory::InventoryWindowCloseEvent,
++        get_inventory_window_close,
++        set_inventory_window_close
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::player::PlayerBuildCheckEvent,
+         get_player_build_check,
+diff --git a/crates/pumpkin-wasm-host/src/player.rs b/crates/pumpkin-wasm-host/src/player.rs
+index 7ba121225..5a1aa6f14 100644
+--- a/crates/pumpkin-wasm-host/src/player.rs
++++ b/crates/pumpkin-wasm-host/src/player.rs
+@@ -3961,6 +3961,25 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
+         .await
+     }
+ 
++    async fn open_inventory_of(
++        accessor: &Accessor<PluginHostState, Self>,
++        player: Resource<Player>,
++        owner: crate::pumpkin::plugin::uuid::Uuid,
++        part: crate::pumpkin::plugin::player::InventoryPart,
++        can_edit: bool,
++        title: Resource<pumpkin::plugin::text::TextComponent>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let server = accessor.server()?;
++        let player = accessor.get_res(&player)?;
++        let title = accessor.take_res(title)?;
++        let owner = Uuid::from_wit(&owner);
++        let part = crate::events::inventory::window_part(part);
++        run_blocking(accessor, move || {
++            server.open_inventory_window(&player, owner, part, can_edit, &title)
++        })
++        .await
++    }
++
+     async fn close_inventory(
+         accessor: &Accessor<PluginHostState, Self>,
+         player: Resource<Player>,

@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 22:58:43 +0000
+Subject: [PATCH 60/62] ganchos: a revisao dos itens de um jogador offline nao
+ muda sozinha
+
+- fix(wasm): set-offline-inventory recusava quase toda gravacao, porque a revisao mudava a cada leitura do mesmo arquivo.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../src/data/offline_inventory.rs             | 59 +++++++++++++++----
+ 1 file changed, 46 insertions(+), 13 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/data/offline_inventory.rs b/crates/pumpkin-core/src/data/offline_inventory.rs
+index c87dfa80c..3c00cf312 100644
+--- a/crates/pumpkin-core/src/data/offline_inventory.rs
++++ b/crates/pumpkin-core/src/data/offline_inventory.rs
+@@ -48,10 +48,37 @@ pub struct OfflinePlayer {
+     pub last_seen: Option<u64>,
+ }
+ 
+-fn experience_revision(nbt: &NbtCompound) -> u64 {
++/// A hash of these entries that is the same each time the file is read: a compound keeps its
++/// entries in no order, and a different one each time.
++fn revision_of(nbt: &NbtCompound, names: &[&str]) -> u64 {
++    fn hash_tag(tag: &NbtTag, hasher: &mut DefaultHasher) {
++        std::mem::discriminant(tag).hash(hasher);
++        match tag {
++            NbtTag::Compound(compound) => {
++                let mut entries: Vec<_> = compound.child_tags.iter().collect();
++                entries.sort_by_key(|(name, _)| *name);
++                entries.len().hash(hasher);
++                for (name, tag) in entries {
++                    name.hash(hasher);
++                    hash_tag(tag, hasher);
++                }
++            }
++            NbtTag::List(list) => {
++                list.len().hash(hasher);
++                for tag in list {
++                    hash_tag(tag, hasher);
++                }
++            }
++            plain => format!("{plain:?}").hash(hasher),
++        }
++    }
+     let mut hasher = DefaultHasher::new();
+-    for name in ["XpLevel", "XpP", "XpTotal"] {
+-        format!("{:?}", nbt.get(name)).hash(&mut hasher);
++    for name in names {
++        let tag = nbt.get(name);
++        tag.is_some().hash(&mut hasher);
++        if let Some(tag) = tag {
++            hash_tag(tag, &mut hasher);
++        }
+     }
+     hasher.finish()
+ }
+@@ -62,7 +89,7 @@ pub fn read_player(nbt: &NbtCompound) -> OfflinePlayer {
+     let position: Vec<f64> = list("Pos").iter().filter_map(NbtTag::extract_double).collect();
+     let rotation: Vec<f32> = list("Rotation").iter().filter_map(NbtTag::extract_float).collect();
+     OfflinePlayer {
+-        revision: experience_revision(nbt),
++        revision: revision_of(nbt, &["XpLevel", "XpP", "XpTotal"]),
+         experience_level: nbt.get_int("XpLevel").unwrap_or(0),
+         experience_progress: nbt.get_float("XpP").unwrap_or(0.0),
+         dimension: nbt.get_string("Dimension").map(ToString::to_string),
+@@ -112,14 +139,6 @@ fn entries<'a>(nbt: &'a NbtCompound, name: &str) -> impl Iterator<Item = &'a Nbt
+         .filter_map(NbtTag::extract_compound)
+ }
+ 
+-fn revision(nbt: &NbtCompound) -> u64 {
+-    let mut hasher = DefaultHasher::new();
+-    for name in ["Inventory", "equipment", "EnderItems"] {
+-        format!("{:?}", nbt.get(name)).hash(&mut hasher);
+-    }
+-    hasher.finish()
+-}
+-
+ #[must_use]
+ pub fn read(nbt: &NbtCompound) -> OfflineInventory {
+     let mut slots = Slots::new();
+@@ -150,7 +169,7 @@ pub fn read(nbt: &NbtCompound) -> OfflineInventory {
+         .filter_map(|entry| Some((ender_slot(entry)?, ItemStack::read_item_stack(entry)?)))
+         .collect();
+     OfflineInventory {
+-        revision: revision(nbt),
++        revision: revision_of(nbt, &["Inventory", "equipment", "EnderItems"]),
+         slots,
+         ender_chest,
+     }
+@@ -245,6 +264,20 @@ mod tests {
+         assert_ne!(after.revision, before.revision);
+     }
+ 
++    #[test]
++    fn the_same_items_have_the_same_revision() {
++        let file = |count| {
++            let mut nbt = NbtCompound::new();
++            let helmet = ItemStack::new(1, &Item::IRON_HELMET);
++            let stone = ItemStack::new(count, &Item::STONE);
++            write(&mut nbt, &[(0, stone.clone()), (39, helmet)], &[(3, stone)]).unwrap();
++            read(&nbt).revision
++        };
++        let first = file(5);
++        assert!((0..50).all(|_| file(5) == first));
++        assert_ne!(file(6), first);
++    }
++
+     #[test]
+     fn items_come_back_and_the_rest_of_the_file_stays() {
+         let mut nbt = NbtCompound::new();
