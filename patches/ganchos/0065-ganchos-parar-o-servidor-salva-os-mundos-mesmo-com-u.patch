@@ -1,0 +1,536 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 00:57:31 +0000
+Subject: [PATCH 65/65] ganchos: parar o servidor salva os mundos mesmo com um
+ plugin preso
+
+- fix(wasm): on-unload has 30 seconds and the work it leaves 5 more, then the plugin's Store is dropped and its name logged
+- fix(wasm): a stop saves everything before it waits on plugins, and bounds its waits for players and tasks
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ crates/pumpkin-core/src/lib.rs                | 39 ++++----
+ crates/pumpkin-core/src/server/mod.rs         |  5 +-
+ crates/pumpkin-plugin-api/src/lib.rs          |  3 +
+ crates/pumpkin-plugin-runtime/src/chain.rs    | 15 ++-
+ .../src/executor/driver.rs                    | 18 +++-
+ .../src/executor/mod.rs                       | 19 +++-
+ crates/pumpkin-plugin-runtime/src/policy.rs   |  4 +
+ crates/pumpkin-plugin-runtime/src/tests.rs    | 91 +++++++++++++++++++
+ crates/pumpkin-plugin-wit/v0.2/plugin.wit     |  3 +
+ crates/pumpkin-wasm-host/src/runtime.rs       | 78 +++++++++++++++-
+ 10 files changed, 245 insertions(+), 30 deletions(-)
+
+diff --git a/crates/pumpkin-core/src/lib.rs b/crates/pumpkin-core/src/lib.rs
+index a2bc65d1b..661fce95c 100644
+--- a/crates/pumpkin-core/src/lib.rs
++++ b/crates/pumpkin-core/src/lib.rs
+@@ -42,7 +42,7 @@ use std::{net::SocketAddr, sync::LazyLock};
+ use tokio::net::TcpListener;
+ use tokio::select;
+ use tokio::sync::Mutex;
+-use tokio::time::sleep;
++use tokio::time::{sleep, timeout};
+ use tokio_util::sync::CancellationToken;
+ use tokio_util::task::TaskTracker;
+ use tracing::{debug, error, info, warn};
+@@ -318,6 +318,11 @@ pub struct PumpkinServer {
+     standalone: bool,
+ }
+ 
++/// How long a stop waits for the first save, and for work that a plugin may hold, before it
++/// goes on without them.
++const SAVE_LIMIT: Duration = Duration::from_secs(60);
++pub(crate) const TASKS_LIMIT: Duration = Duration::from_secs(15);
++
+ impl PumpkinServer {
+     pub fn log_info(&self, message: &str) {
+         tracing::info!(target: "plugin", "{}", message);
+@@ -591,26 +596,17 @@ impl PumpkinServer {
+         }
+     }
+ 
+-    /// Saves every player, kicks them, waits for their connection `tasks` to end, then unloads
+-    /// plugins and saves the worlds.
++    /// Saves everything, kicks the players, waits for their connection `tasks` to end, then
++    /// unloads plugins and saves the worlds again, with what these still changed.
+     pub async fn shutdown(&self, tasks: &TaskTracker) {
+         self.server.close_admission();
+ 
+-        if let Err(e) = self
+-            .server
+-            .player_data_storage
+-            .save_all_players(&self.server)
+-        {
+-            error!("Error saving all players during shutdown: {e}");
+-        }
+-
+-        if let Err(e) = self
+-            .server
+-            .advancement_manager
+-            .save_all_players(&self.server.get_all_players())
+-            .await
+-        {
+-            error!("Error saving all players advancements during shutdown: {e}");
++        // Everything after this can wait on a plugin. It logs what it cannot save.
++        info!("Saving before the plugins are unloaded");
++        let server = Arc::clone(&self.server);
++        let saving = tokio::spawn(async move { server.save_all().await });
++        if timeout(SAVE_LIMIT, saving).await.is_err() {
++            warn!("Saving takes long, probably held by a plugin: unloading the plugins");
+         }
+ 
+         let kick_message = TextComponent::text("Server stopped");
+@@ -621,9 +617,14 @@ impl PumpkinServer {
+         info!("Ending player tasks");
+ 
+         tasks.close();
+-        tasks.wait().await;
++        if timeout(TASKS_LIMIT, tasks.wait()).await.is_err() {
++            warn!("Players are still leaving, probably held by a plugin: unloading the plugins");
++        }
+ 
+         self.unload_plugins().await;
++        if timeout(TASKS_LIMIT, tasks.wait()).await.is_err() {
++            warn!("Players are still leaving, going on without them");
++        }
+ 
+         info!("Starting save.");
+ 
+diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
+index 248f533c0..75b654ef7 100644
+--- a/crates/pumpkin-core/src/server/mod.rs
++++ b/crates/pumpkin-core/src/server/mod.rs
+@@ -1736,7 +1736,10 @@ impl Server {
+ 
+         self.tasks.close();
+         debug!("Awaiting tasks for server");
+-        self.tasks.wait().await;
++        let tasks = tokio::time::timeout(crate::TASKS_LIMIT, self.tasks.wait());
++        if tasks.await.is_err() {
++            warn!("The server still has work running, probably in a plugin: going on without it");
++        }
+         debug!("Done awaiting tasks for server");
+ 
+         info!("Starting worlds");
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index 75423260a..c6743d1ec 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -404,6 +404,9 @@ pub trait Plugin: Send + Sync + 'static {
+     /// The host also calls this after a failed [`on_load`](Self::on_load), so it has to cope with
+     /// registrations that are only partly done
+     ///
++    /// It has 30 seconds, and spawned work that it did not wait for has 5 more. After that the
++    /// server drops what is still running
++    ///
+     /// # Errors
+     ///
+     /// The host ignores the result at every call site, so an error here is dropped
+diff --git a/crates/pumpkin-plugin-runtime/src/chain.rs b/crates/pumpkin-plugin-runtime/src/chain.rs
+index 2c1f8527b..0536094c9 100644
+--- a/crates/pumpkin-plugin-runtime/src/chain.rs
++++ b/crates/pumpkin-plugin-runtime/src/chain.rs
+@@ -102,6 +102,19 @@ impl RootAdmission {
+             .then_some(RootAdmissionGuard { hold, root: false })
+     }
+ 
++    /// Takes the admission from the chain holding it, as if its grace had run out.
++    pub fn revoke_holder(&self) {
++        let hold = self
++            .state
++            .holder
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .upgrade();
++        if let Some(hold) = hold {
++            hold.revoke();
++        }
++    }
++
+     pub async fn acquire_root(&self) -> wasmtime::Result<RootAdmissionGuard> {
+         let context = self.root_context();
+         let waiting_since = Instant::now();
+@@ -260,7 +273,7 @@ impl ChainHold {
+                 wasm_plugin_admission_id = self.context.admission_id,
+                 wasm_plugin_chain_id = self.context.chain_id,
+                 wasm_plugin_admission_held_micros = self.acquired_at.elapsed().as_micros(),
+-                "Revoking legacy Wasm plugin root admission from work that outlived its root"
++                "Revoking legacy Wasm plugin root admission from work that kept it too long"
+             );
+             drop(permit);
+         }
+diff --git a/crates/pumpkin-plugin-runtime/src/executor/driver.rs b/crates/pumpkin-plugin-runtime/src/executor/driver.rs
+index fe50e901a..34bac9f94 100644
+--- a/crates/pumpkin-plugin-runtime/src/executor/driver.rs
++++ b/crates/pumpkin-plugin-runtime/src/executor/driver.rs
+@@ -7,7 +7,7 @@ use std::{
+ };
+ 
+ use futures::{StreamExt, stream::FuturesUnordered};
+-use tokio::sync::{mpsc, oneshot};
++use tokio::sync::{Notify, mpsc, oneshot};
+ use wasmtime::{Store, component::Accessor};
+ 
+ use super::jobs::{AccessorJob, GuestStoreJob, StoreJob};
+@@ -82,7 +82,7 @@ async fn run_shutdown_with_accessor<T: Send + 'static>(
+ 
+ // TODO: the `StoreMessage` match exists twice (accepting and draining); move it into one helper
+ // and drop the `too_many_lines` allow.
+-#[allow(clippy::too_many_lines)]
++#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+ pub(super) async fn run_concurrent_driver<T>(
+     mut store: Store<T>,
+     mut receiver: mpsc::Receiver<StoreMessage<T>>,
+@@ -90,12 +90,13 @@ pub(super) async fn run_concurrent_driver<T>(
+     mut control: mpsc::UnboundedReceiver<ControlMessage>,
+     lifecycle: Arc<Lifecycle>,
+     ready: oneshot::Sender<()>,
++    abandoned: Arc<Notify>,
+     policy_name: &'static str,
+ ) where
+     T: Send + 'static,
+ {
+     let loop_lifecycle = Arc::clone(&lifecycle);
+-    let result = store
++    let run = store
+         .run_concurrent(async move |accessor| -> wasmtime::Result<()> {
+             loop_lifecycle.transition(DriverState::Accepting);
+             let _ = ready.send(());
+@@ -182,8 +183,14 @@ pub(super) async fn run_concurrent_driver<T>(
+                     }
+                 }
+             }
+-        })
+-        .await;
++        });
++    let result = tokio::select! {
++        biased;
++        result = run => result,
++        () = abandoned.notified() => {
++            Ok(Err(wasmtime::Error::msg("Wasm plugin store was abandoned")))
++        }
++    };
+     drop(store);
+ 
+     match result {
+@@ -271,6 +278,7 @@ mod tests {
+             control_receiver,
+             Arc::clone(&lifecycle),
+             ready_sender,
++            Arc::default(),
+             "test",
+         ));
+ 
+diff --git a/crates/pumpkin-plugin-runtime/src/executor/mod.rs b/crates/pumpkin-plugin-runtime/src/executor/mod.rs
+index 0d31e517b..ada3bc2c9 100644
+--- a/crates/pumpkin-plugin-runtime/src/executor/mod.rs
++++ b/crates/pumpkin-plugin-runtime/src/executor/mod.rs
+@@ -12,7 +12,7 @@ use std::{
+     },
+ };
+ 
+-use tokio::sync::{Mutex, mpsc, oneshot};
++use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+ use wasmtime::{Store, component::Accessor};
+ 
+ use self::{
+@@ -46,6 +46,7 @@ struct StoreShared<T, P> {
+     accepting: Arc<AtomicBool>,
+     guest_call_failure: Arc<GuestCallFailure>,
+     send_gate: Mutex<()>,
++    abandoned: Arc<Notify>,
+     lifecycle: Arc<Lifecycle>,
+     reentry: Arc<ReentryState>,
+     policy: P,
+@@ -371,12 +372,14 @@ where
+         let lifecycle = Lifecycle::new();
+         let accepting = Arc::new(AtomicBool::new(true));
+         let guest_call_failure = Arc::new(GuestCallFailure::default());
++        let abandoned = Arc::new(Notify::new());
+         let shared = Arc::new(StoreShared {
+             sender,
+             accessor_sender,
+             accepting: Arc::clone(&accepting),
+             guest_call_failure,
+             send_gate: Mutex::new(()),
++            abandoned: Arc::clone(&abandoned),
+             lifecycle: Arc::clone(&lifecycle),
+             reentry: Arc::new(ReentryState::new()),
+             policy,
+@@ -402,6 +405,7 @@ where
+                     control_receiver,
+                     Arc::clone(&task_guard.lifecycle),
+                     ready_sender,
++                    abandoned,
+                     policy_name,
+                 )
+                 .await;
+@@ -471,6 +475,19 @@ impl<T> StoreExecutor<T, LegacySyncReentry>
+ where
+     T: Send + 'static,
+ {
++    /// Drops the Store with everything it still runs, for a [`Self::shutdown`] that takes too
++    /// long. That shutdown then fails. A guest that computes without end keeps its thread, and
++    /// its Store, all the same.
++    pub fn abandon(&self) {
++        self.handle.shared.abandoned.notify_one();
++    }
++
++    /// Takes the admission from the call that has it, in any Store that shares the policy, so
++    /// that a shutdown waiting for it can go on. The call keeps running.
++    pub fn revoke_admission(&self) {
++        self.handle.shared.policy.revoke_admission();
++    }
++
+     /// Stops admission, drains accepted work, runs one final Store operation,
+     /// drains Wasmtime tasks, and drops the Store.
+     pub async fn shutdown<R, F>(&self, call: F) -> wasmtime::Result<R>
+diff --git a/crates/pumpkin-plugin-runtime/src/policy.rs b/crates/pumpkin-plugin-runtime/src/policy.rs
+index 8f1c00f87..aced74f8a 100644
+--- a/crates/pumpkin-plugin-runtime/src/policy.rs
++++ b/crates/pumpkin-plugin-runtime/src/policy.rs
+@@ -61,6 +61,10 @@ impl LegacySyncReentry {
+         self.root_admission.acquire_root().await
+     }
+ 
++    pub(crate) fn revoke_admission(&self) {
++        self.root_admission.revoke_holder();
++    }
++
+     /// Runs Store bootstrap work under the same admission authority used by
+     /// subsequent guest calls.
+     pub async fn scope_bootstrap<T>(
+diff --git a/crates/pumpkin-plugin-runtime/src/tests.rs b/crates/pumpkin-plugin-runtime/src/tests.rs
+index db04ecc24..9f7b385d6 100644
+--- a/crates/pumpkin-plugin-runtime/src/tests.rs
++++ b/crates/pumpkin-plugin-runtime/src/tests.rs
+@@ -615,6 +615,97 @@ async fn shutdown_waits_for_background_component_call() {
+     );
+ }
+ 
++/// A guest task that never ends, as an endless loop in `spawn_local` leaves one.
++#[tokio::test]
++async fn an_abandoned_store_drops_work_that_never_ends() {
++    let engine = test_engine();
++    let component = Component::new(&engine, host_call_component(true)).expect("test component");
++    let started = Arc::new(Notify::new());
++    let held = Arc::new(());
++    let (host_started, host_held) = (Arc::clone(&started), Arc::clone(&held));
++    let mut linker = Linker::<TestHostState>::new(&engine);
++    linker
++        .root()
++        .func_wrap_concurrent("host", move |_, ()| {
++            let (started, held) = (Arc::clone(&host_started), Arc::clone(&host_held));
++            Box::pin(async move {
++                started.notify_one();
++                std::future::pending::<()>().await;
++                drop(held);
++                Ok(())
++            })
++        })
++        .expect("link guest gate");
++    let mut wasm_store = Store::new(&engine, TestHostState);
++    let instance = linker
++        .instantiate_async(&mut wasm_store, &component)
++        .await
++        .expect("instantiate test component");
++    let run = instance
++        .get_typed_func::<(), ()>(&mut wasm_store, "run")
++        .expect("run export");
++    drop(linker);
++    let store = TestStore::new(wasm_store).await;
++    store
++        .call_guest(move |scope| {
++            let accessor = scope.accessor();
++            let task =
++                accessor.spawn(async move |accessor| run.call_concurrent(accessor, ()).await);
++            Box::pin(async move { task.map(drop) })
++        })
++        .await
++        .expect("spawn background component call");
++    started.notified().await;
++
++    let mut shutdown = Box::pin(store.shutdown(|_| Box::pin(async { Ok(()) })));
++    timeout(Duration::from_millis(100), &mut shutdown)
++        .await
++        .expect_err("shutdown waits for the guest task");
++    store.abandon();
++    timeout(Duration::from_secs(5), shutdown)
++        .await
++        .expect("an abandoned store still waited for the guest task")
++        .expect_err("an abandoned store did not finish its work");
++    assert!(matches!(store.state(), DriverState::Failed(_)));
++    assert_eq!(Arc::strong_count(&held), 1, "the guest task was not dropped");
++}
++
++/// A call stuck in one Store must not keep another from shutting down.
++#[tokio::test]
++async fn a_revoked_admission_lets_another_store_shut_down() {
++    let policy = LegacySyncReentry::new();
++    let stuck = TestStore::with_policy(test_store(), policy.clone()).await;
++    let other = TestStore::with_policy(test_store(), policy).await;
++    let started = Arc::new(Notify::new());
++    let call_started = Arc::clone(&started);
++    let stuck_call = stuck.clone();
++    let call = tokio::spawn(async move {
++        stuck_call
++            .call_guest(move |_| {
++                Box::pin(async move {
++                    call_started.notify_one();
++                    std::future::pending::<wasmtime::Result<()>>().await
++                })
++            })
++            .await
++    });
++    started.notified().await;
++
++    let mut shutdown = Box::pin(other.shutdown(|_| Box::pin(async { Ok(()) })));
++    timeout(Duration::from_millis(100), &mut shutdown)
++        .await
++        .expect_err("the stuck call has the admission");
++    other.revoke_admission();
++    timeout(Duration::from_secs(5), shutdown)
++        .await
++        .expect("shutdown still waits for the stuck call")
++        .expect("shutdown");
++    stuck.abandon();
++    call.await
++        .expect("stuck call task")
++        .expect_err("the stuck call ends with its store");
++}
++
+ async fn explicit_discard_drains_accepted_work() {
+     let spawner = Arc::new(TestSpawner {
+         runtime: tokio::runtime::Handle::current(),
+diff --git a/crates/pumpkin-plugin-wit/v0.2/plugin.wit b/crates/pumpkin-plugin-wit/v0.2/plugin.wit
+index 0c6c48218..4a6e827c2 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/plugin.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/plugin.wit
+@@ -97,6 +97,9 @@ world plugin {
+ 
+     /// Called when the plugin is being unloaded.
+     /// Use this to save data and clean up resources.
++    ///
++    /// It has 30 seconds, and work the plugin started and did not wait for here has 5 more.
++    /// After that the server drops what is still running.
+     export on-unload: async func(context: context) -> result<_, string>;
+ 
+     /// Provides plugin metadata (name, version, etc.) to the host.
+diff --git a/crates/pumpkin-wasm-host/src/runtime.rs b/crates/pumpkin-wasm-host/src/runtime.rs
+index 06ad2bcf4..fe5952c7d 100644
+--- a/crates/pumpkin-wasm-host/src/runtime.rs
++++ b/crates/pumpkin-wasm-host/src/runtime.rs
+@@ -1,6 +1,7 @@
+ #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+ 
+-use std::{any::Any, fs, net::SocketAddr, path::Path, sync::Arc};
++use std::{any::Any, fs, net::SocketAddr, path::Path, sync::Arc, time::Duration};
++use tokio::sync::watch;
+ use wasmtime::{Cache, CacheConfig, Engine, component::Component, component::Linker};
+ use wasmtime_wasi::{FsPerms, WasiCtxBuilder, sockets::SocketAddrUse};
+ 
+@@ -321,7 +322,6 @@ pub async fn init_native_plugin<P: AsRef<Path>>(
+ }
+ 
+ /// Returns the shared native library handle if `plugin` was loaded through the native WIT host.
+-#[cfg(target_os = "windows")]
+ #[must_use]
+ pub fn native_library(plugin: &WasmPlugin) -> Option<Arc<pumpkin_native_wit::libloading::Library>> {
+     plugin.instance::<crate::Plugin>().native_library()
+@@ -591,9 +591,77 @@ pub async fn on_load(
+         .await
+ }
+ 
++/// How long an unload waits for callbacks of the plugin, and for those of others that have the
++/// turn to run.
++const CALLBACKS_LIMIT: Duration = Duration::from_secs(5);
++/// How long a plugin has to save its data in `on-unload`.
++const ON_UNLOAD_LIMIT: Duration = Duration::from_secs(30);
++/// How long work that a plugin started may outlive its `on-unload`.
++const LEFTOVERS_LIMIT: Duration = Duration::from_secs(5);
++/// How long a Store that was told to stop has for it. Only a guest that computes without end
++/// needs more.
++const ABANDON_LIMIT: Duration = Duration::from_secs(1);
++
++#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
++enum UnloadStage {
++    Waiting,
++    Running,
++    Returned,
++}
++
++/// Returns once an unload took too long, with the reason.
++async fn unload_overdue(
++    wasm_plugin: &WasmPlugin,
++    mut stage: watch::Receiver<UnloadStage>,
++) -> String {
++    let mut reaches = async |wanted, limit| {
++        tokio::time::timeout(limit, stage.wait_for(|stage| *stage >= wanted))
++            .await
++            .is_ok()
++    };
++    if !reaches(UnloadStage::Running, CALLBACKS_LIMIT).await {
++        // The callback it waits for may be another plugin's, which must not cost this one its
++        // `on-unload`.
++        wasm_plugin.store.revoke_admission();
++        if !reaches(UnloadStage::Running, CALLBACKS_LIMIT).await {
++            return "a callback of it never ended, so its on-unload did not run".into();
++        }
++    }
++    if !reaches(UnloadStage::Returned, ON_UNLOAD_LIMIT).await {
++        return format!("its on-unload took over {} seconds", ON_UNLOAD_LIMIT.as_secs());
++    }
++    tokio::time::sleep(LEFTOVERS_LIMIT).await;
++    format!(
++        "work it started went on for over {} seconds after its on-unload",
++        LEFTOVERS_LIMIT.as_secs()
++    )
++}
++
++/// Unloads the plugin, or drops what it still runs if it takes too long.
+ pub async fn on_unload(
+     wasm_plugin: &WasmPlugin,
+     context: Arc<Context>,
++) -> Result<Result<(), String>, wasmtime::Error> {
++    let (stage, reached) = watch::channel(UnloadStage::Waiting);
++    let mut unload = std::pin::pin!(run_on_unload(wasm_plugin, context, stage));
++    let reason = tokio::select! {
++        biased;
++        result = &mut unload => return result,
++        reason = unload_overdue(wasm_plugin, reached) => reason,
++    };
++    if let Some(library) = native_library(wasm_plugin) {
++        // Its code may still run on a thread of its own.
++        std::mem::forget(library);
++    }
++    wasm_plugin.store.abandon();
++    let _ = tokio::time::timeout(ABANDON_LIMIT, unload).await;
++    Ok(Err(reason))
++}
++
++async fn run_on_unload(
++    wasm_plugin: &WasmPlugin,
++    context: Arc<Context>,
++    stage: watch::Sender<UnloadStage>,
+ ) -> Result<Result<(), String>, wasmtime::Error> {
+     let loaded_plugin = wasm_plugin
+         .store
+@@ -609,11 +677,15 @@ pub async fn on_unload(
+         .store
+         .shutdown(move |mut guest| {
+             Box::pin(async move {
++                stage.send_replace(UnloadStage::Running);
+                 let plugin = guest_exports::<crate::Plugin>(&plugin_instance)?;
+                 // Passed as owned, so dropping it is up to the plugin.
+                 let context_res = guest.with(|mut store| store.data_mut().add(context))?;
+ 
+-                plugin.call_on_unload(&mut guest, context_res).await
++                let result = plugin.call_on_unload(&mut guest, context_res).await;
++                stage.send_replace(UnloadStage::Returned);
++                drop(guest);
++                result
+             })
+         })
+         .await
