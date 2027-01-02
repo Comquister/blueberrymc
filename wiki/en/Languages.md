@@ -2,12 +2,12 @@
 
 **English** · [Português](../pt-BR/Languages.md)
 
-Rust is the only language with an SDK. The [agent guide](../../AGENTS.md) has the Rust example. This page has the smallest plugin that loads in JavaScript and in Python, both tested on the `build-73` release with a command from the console. Events and a real player were not tested.
+Rust is the only language with an SDK. The [agent guide](../../AGENTS.md) has the Rust example. This page has the smallest plugin that loads in JavaScript and in Python, both tested on the `build-80` release with a command from the console. Events and a real player were not tested.
 
 | Language | Tool | Result |
 |---|---|---|
 | JavaScript | componentize-qjs 0.7.0 | works, 4.2 MB, 4 s on the first start and 0.1 s after |
-| Python | componentize-py 0.26.0 | works, 43.6 MB, 11 s on the first start and 0.4 s after |
+| Python | componentize-py 0.26.0 | works, 43.7 MB, more than 10 s on the first start and 0.4 s after |
 | Go | componentize-go 0.5.4 | does not work, see below |
 | C, C++, C#, others | | not tested |
 
@@ -171,4 +171,4 @@ Two things stop it today:
 1. `componentize-go` 0.5.4 generates code that does not compile for this interface (a type with more than 127 cases, and a repeated name).
 2. With that fixed by hand, the server refuses the plugin: `component imports instance wasi:cli/environment@0.2.12, but a matching implementation was not found in the linker`. Go's tools still import WASI 0.2, and the plugin host only offers WASI 0.3.
 
-Any tool that still produces WASI 0.2 meets the second one.
+Any tool that still produces WASI 0.2 meets the second one. It is [issue #78](https://github.com/Comquister/blueberrymc/issues/78).

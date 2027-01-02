@@ -16,7 +16,7 @@ The short version:
 - While a callback of one plugin works or waits, all the other plugins wait (section 4).
 - **The API is meant to grow.** When something belongs in the server and is missing, open an issue here yourself. If the change is small, open the pull request too (section 6).
 
-Statements marked *tested* were run on the `build-73` release. The rest was read in the code.
+Statements marked *tested* were run on the `build-80` release. The rest was read in the code. Limits with an issue number may be gone in a newer release: look at the issue (section 7).
 
 ## 1. Start a plugin
 
@@ -28,7 +28,7 @@ The Blueberry SDK is not on crates.io. It is in the `Pumpkin/` folder that `scri
 rustup target add wasm32-wasip3
 git clone https://github.com/Comquister/blueberrymc
 cd blueberrymc
-git checkout build-73        # the tag of the server you run
+git checkout build-80        # the tag of the server you run
 bash scripts/apply.sh        # creates Pumpkin/ with the patches
 cd .. && mkdir my-plugin     # next to blueberrymc/, not inside it
 ```
@@ -154,7 +154,7 @@ Rules the server enforces:
 This plugin runs on Blueberry. Before writing code, read and follow
 https://raw.githubusercontent.com/Comquister/blueberrymc/main/AGENTS.md
 
-- Server and SDK: build-73
+- Server and SDK: build-80
 - When the server API is missing something, open an issue there (section 6 of the guide).
 - Waiting on Blueberry: none yet
 ```
@@ -164,7 +164,7 @@ https://raw.githubusercontent.com/Comquister/blueberrymc/main/AGENTS.md
 **Build against the tag of the release your server runs**, and write it down in the plugin's repository.
 
 - An SDK newer than the server: the plugin may not load.
-- An SDK older than the server: it loads only if the types it uses did not change. Each new event changes one (`event-type`), and every plugin that registers an event uses it. *Tested* on `build-73`: a plugin built at `build-65` loaded, one built at `build-62` did not, because events were added in between.
+- An SDK older than the server: it loads only if the types it uses did not change. Each new event changes one (`event-type`), and every plugin that registers an event uses it. *Tested* on `build-80`: a plugin built at `build-75` loaded, one built at `build-73` did not, because events were added in between.
 - So when the server is updated, rebuild the plugins.
 
 The error is `Plugin was built against a different iteration of the API`. To fix it, run `git fetch --tags` in `blueberrymc/`, check out the server's tag, run `apply.sh` again and rebuild.
@@ -192,12 +192,12 @@ Search these before you decide something does not exist. Paths are inside `Pumpk
 
 A plugin is a WebAssembly component that imports WASI 0.3, so the language's tool has to produce that.
 
-| Language | Status on `build-73` |
+| Language | Status on `build-80` |
 |---|---|
 | Rust | Works, and is the only one with an SDK. 265 KB for the plugin above. |
 | JavaScript | Works with componentize-qjs 0.7.0: loaded and answered a command. 4.2 MB. |
-| Python | Works with componentize-py 0.26.0: loaded and answered a command. 43.6 MB, and 11 s on the first start. |
-| Go | Does not work with componentize-go 0.5.4. Its generated code does not compile, and after fixing that by hand the server refuses the plugin, because it imports WASI 0.2. |
+| Python | Works with componentize-py 0.26.0: loaded and answered a command. 43.7 MB, and more than 10 s on the first start. |
+| Go | Does not work with componentize-go 0.5.4. Its generated code does not compile, and after fixing that by hand the server refuses the plugin, because it imports WASI 0.2 ([#78](https://github.com/Comquister/blueberrymc/issues/78)). |
 | C, C++, C#, others | Not tested. |
 
 JavaScript and Python were tested with a command, not with events or a player. [wiki/en/Languages.md](wiki/en/Languages.md) has the code and the commands. Prefer Rust unless the person asks for another language.
@@ -220,7 +220,9 @@ permissions: vec![pumpkin_plugin_api::permissions::FS_WRITE_DATA.into()],
 | open a port | `network.tcp` or `network.udp` |
 | environment variables | `sys.env`, or `sys.env.NAME` for one |
 | machine information | `sys.info`, `sys.info.cpu`, `.ram`, `.os` |
-| stop the server, delete its files at the next start | `server.shutdown`, `server.reset-files` |
+| stop the server | `server.shutdown` |
+| delete or move its files at the next start | `server.reset-files` |
+| read the whole server folder, secrets included, in `server/` | `server.read-files` |
 
 Names are compared exactly, there are no wildcards. `permissions.rs` has the narrower ones.
 
@@ -242,7 +244,7 @@ allowed_permissions = ["fs.write.data"]
 
 ## 4. Performance
 
-**All WebAssembly plugins of a server take turns.** While a callback of one plugin runs, no other plugin's callback starts, and that includes the time it spends waiting at an `.await`. Nothing stops a callback that takes too long.
+**All WebAssembly plugins of a server take turns.** While a callback of one plugin runs, no other plugin's callback starts, and that includes the time it spends waiting at an `.await`. Nothing stops a callback that takes too long. [#79](https://github.com/Comquister/blueberrymc/issues/79) is about changing this.
 
 *Tested* with two plugins: a scheduled task that waited 3 seconds made the other plugin's command answer 3 seconds later. A task that computed for 3 seconds did the same.
 
@@ -256,8 +258,8 @@ allowed_permissions = ["fs.write.data"]
   });
   ```
 
-  `wasip3` has to use the same `wit-bindgen` version as the SDK (see `Pumpkin/Cargo.toml`), or `spawn_local` panics. 0.12 is right for `build-73`.
-- **Everything you spawn must end by itself.** When the server stops, it waits for spawned code with no time limit, and only then saves the worlds. *Tested*: a plugin with an endless loop inside `spawn_local` kept the server from stopping, and it never got to the save. For work that repeats use `schedule_repeating_task`, and give every request a timeout.
+  `wasip3` has to use the same `wit-bindgen` version as the SDK (see `Pumpkin/Cargo.toml`), or `spawn_local` panics. 0.12 is right for `build-80`.
+- **Everything you spawn must end by itself.** For work that repeats use `schedule_repeating_task`, and give every request a timeout. When the server stops, `on_unload` has 30 seconds and what it leaves running has 5 more. Then the server drops it and names the plugin in the log. *Tested* with an endless loop inside `spawn_local`. Up to `build-78` such a loop kept the server from stopping and from saving the worlds.
 - **Inside `spawn_local`, wait only with `.await`.** `std::thread::sleep`, `std::net` and large `std::fs` operations block your whole plugin even there, and everyone else as soon as the server calls it.
 - **Split long computation** over several runs of `scheduler::schedule_repeating_task`, a few milliseconds each. A tick lasts 50 ms.
 - **The server waits for the handlers of almost every event before it goes on**, blocking or not. Pass `true` for `blocking` only when the handler changes or cancels the event. Blocking handlers run one after another.
@@ -331,7 +333,7 @@ enabled = false
 [plugins.overrides."my-plugin"]
 allowed_permissions = []
 EOF
-curl -fLO https://github.com/Comquister/blueberrymc/releases/download/build-73/blueberrymc-linux-x64
+curl -fLO https://github.com/Comquister/blueberrymc/releases/download/build-80/blueberrymc-linux-x64
 chmod +x blueberrymc-linux-x64
 cp ../target/wasm32-wasip3/release/my_plugin.wasm plugins/my-plugin.bbmc
 ( sleep 15; printf 'plugins\nhello\n'; sleep 2; echo stop ) | ./blueberrymc-linux-x64 > out.log 2>&1
@@ -412,21 +414,21 @@ Anything else is an issue, so the owner can decide the design before code is wri
 
 Keep the list in the plugin's repository, where the next agent will look:
 
-- A comment at the workaround: `// blueberry#71: remove once bulk edits can skip neighbour updates`.
+- A comment at the workaround: `// blueberry#85: remove once a plugin can delete a world folder`.
 - A line under "Waiting on Blueberry" in the plugin's `AGENTS.md`, with the issue number and what it unblocks.
 
 When you start working on the plugin, check each one:
 
 ```sh
-gh issue view 71 --repo Comquister/blueberrymc --json state,stateReason,comments
+gh issue view 85 --repo Comquister/blueberrymc --json state,stateReason,comments
 ```
 
 - **Open, with a question for you**: answer it. Your case is what the design is based on.
 - **Closed as not planned**: read why, keep the workaround, and take it off the list.
-- **Closed as completed**: it reached `main`. A release follows once the tests pass and both systems build. Find the pull request (if there are several, the one that says `Closes #71`), its merge commit, and the first release that has it:
+- **Closed as completed**: it reached `main`. A release follows once the tests pass and both systems build. Find the pull request (if there are several, the one that says `Closes #85`), its merge commit, and the first release that has it:
 
   ```sh
-  gh api repos/Comquister/blueberrymc/issues/71/timeline --jq '.[].source.issue | select(.pull_request.merged_at) | .number'
+  gh api repos/Comquister/blueberrymc/issues/85/timeline --jq '.[].source.issue | select(.pull_request.merged_at) | .number'
   gh api repos/Comquister/blueberrymc/pulls/<number> --jq .merge_commit_sha
   git -C blueberrymc fetch --tags origin
   git -C blueberrymc tag --contains <merge-commit> --sort=v:refname | head -1
