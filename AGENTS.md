@@ -190,7 +190,7 @@ Search these before you decide something does not exist. Paths are inside `Pumpk
 
 ## 2. Other languages
 
-A plugin is a WebAssembly component that imports WASI 0.3 or, since `build-83`, WASI 0.2. While a WASI 0.2 plugin waits, its own other callbacks wait too.
+A plugin is a WebAssembly component that imports WASI 0.3 or, since `build-83`, WASI 0.2. **A WASI 0.2 plugin must not wait inside a callback.** *Tested* on `build-83`: a 3 second sleep froze every plugin until the server was restarted, because another call into the same plugin arrived during it ([#90](https://github.com/Comquister/blueberrymc/issues/90)). So build Rust for `wasm32-wasip3`.
 
 | Language | Status on `build-83` |
 |---|---|
@@ -244,7 +244,7 @@ allowed_permissions = ["fs.write.data"]
 
 ## 4. Performance
 
-**All WebAssembly plugins of a server take turns.** While a callback of one plugin computes, no other plugin's callback starts, and nothing stops a callback that takes too long. Waiting is different since `build-83`: while a callback only waits for a WASI timer or for the answer to an HTTP request, the callbacks of other plugins run. Reading the body of that answer, sockets, and calling another plugin that waits still hold them up. Other callbacks of your own plugin may run during the wait. The log names a plugin that kept the others waiting for a second or more.
+**All WebAssembly plugins of a server take turns.** While a callback of one plugin computes, no other plugin's callback starts, and nothing stops a callback that takes too long. Waiting is different since `build-83`: while a callback only waits for a WASI timer or for the answer to an HTTP request, the callbacks of other plugins run. Reading the body of that answer, sockets, and calling another plugin that waits still hold them up. Other callbacks of your own plugin may run during the wait. Only callbacks that the server starts let others run this way. One that runs because a plugin called the server, such as a command that a plugin executed, keeps everyone waiting (*tested*). All of this is about WASI 0.3; for WASI 0.2 see section 2 ([#90](https://github.com/Comquister/blueberrymc/issues/90)). The log names a plugin that kept the others waiting for a second or more.
 
 *Tested* with two plugins: one that waited 3 seconds inside a callback left the other's command answering at once. One that computed for 3 seconds delayed it by 3 seconds.
 
@@ -259,7 +259,7 @@ allowed_permissions = ["fs.write.data"]
   ```
 
   `wasip3` has to use the same `wit-bindgen` version as the SDK (see `Pumpkin/Cargo.toml`), or `spawn_local` panics. 0.12 is right for `build-83`.
-- **Everything you spawn must end by itself.** For work that repeats use `schedule_repeating_task`, and give every request a timeout. When the server stops, `on_unload` has 30 seconds and what it leaves running has 5 more. Then the server drops it and names the plugin in the log. *Tested* with an endless loop that waits, inside `spawn_local`. Up to `build-78` such a loop kept the server from stopping and from saving the worlds. A loop that computes and never waits is still worse: *tested*, the console did not take `stop`, and only a termination signal ended the server, which saved the worlds about 26 seconds later.
+- **Everything you spawn must end by itself.** For work that repeats use `schedule_repeating_task`, and give every request a timeout. When the server stops, `on_unload` has 30 seconds and what it leaves running has 5 more. Then the server drops it and names the plugin in the log. *Tested* with an endless loop that waits, inside `spawn_local`. Up to `build-78` such a loop kept the server from stopping and from saving the worlds. A loop that computes and never waits is still worse: *tested*, the console did not take `stop`, and only a termination signal ended the server, which saved the worlds about 26 seconds later. A callback that is still running when the server stops has about 10 seconds. After that `on_unload` does not run, so do not leave saving only to it.
 - **Inside `spawn_local`, wait only with `.await`.** `std::thread::sleep`, `std::net` and large `std::fs` operations block your whole plugin even there, and everyone else as soon as the server calls it.
 - **Split long computation** over several runs of `scheduler::schedule_repeating_task`, a few milliseconds each. A tick lasts 50 ms.
 - **The server waits for the handlers of almost every event before it goes on**, blocking or not. Pass `true` for `blocking` only when the handler changes or cancels the event. Blocking handlers run one after another.
@@ -337,7 +337,7 @@ curl -fLO https://github.com/Comquister/blueberrymc/releases/download/build-83/b
 chmod +x blueberrymc-linux-x64
 cp ../target/wasm32-wasip3/release/my_plugin.wasm plugins/my-plugin.bbmc
 ( sleep 15; printf 'plugins\nhello\n'; sleep 2; echo stop ) | ./blueberrymc-linux-x64 > out.log 2>&1
-grep -E 'my-plugin|Hello|ERROR|Slow plugin task' out.log
+grep -E 'my-plugin|Hello|ERROR|Slow plugin task|kept all other' out.log
 ```
 
 Telemetry is on by default and sends the name and version of every plugin to Pumpkin's service. If a plugin's name is private, tell the person, so that they turn it off on the real server too.
@@ -349,7 +349,7 @@ Before you say it is done:
 1. It builds, and `/plugins` lists it under Blueberry plugins.
 2. Every command works, also from the console, with wrong arguments and without permission.
 3. `stop` ends the server within seconds, and it starts again with the data the first run left behind.
-4. The log has no `ERROR` from the plugin and no `Slow plugin task`.
+4. The log has no `ERROR` from the plugin, no `Slow plugin task` and no `A plugin callback kept all other plugins waiting`.
 5. What needs a real player (screens, sounds, movement, joining) was either tried in a client, or you tell the person exactly what to do in the game and what they should see.
 
 Say plainly what you did not test.
@@ -475,7 +475,7 @@ A plugin API goes through these layers, in `Pumpkin/crates/`:
 Rules:
 
 - **Do not add fields, cases or flags to WIT types that exist.** Plugins that use them stop loading. Add a new function or type.
-- **A new event does not go into `event-type` either.** Give its record a `get-` and `set-` pair in `event.wit`, its name in `named_event` in `pumpkin-wasm-host/src/context.rs`, and a line under `named` in `kinds.rs`. Plugins register it by name, so the ones already built keep loading.
+- **A new event does not go into `event-type` either.** Give its record a `get-` and `set-` pair in `event.wit`, its name in `named_event` in `pumpkin-wasm-host/src/context.rs`, and a line under `named` in `kinds.rs`. Plugins register it by name, so the ones already built keep loading. The `named` lines pass the record by value. A record with strings or lists and no player, entity, world or item is passed by reference, so it also needs a `named` arm by reference in `event_kinds!` (`pumpkin-plugin-api/src/events.rs`). Use the same event name in `context.rs` and in `kinds.rs`.
 - A function that can run a plugin callback before it returns stays `async`. One that only reads or writes state goes in the `sync:` list in `pumpkin-plugin-api/src/lib.rs`.
 - Anything that reaches files, network or the machine needs a permission.
 - Do not run `cargo fmt --all` in `Pumpkin/`: it rewrites files that are not yours.
@@ -485,7 +485,10 @@ Checks, in `Pumpkin/`:
 ```sh
 cargo check --workspace --all-targets
 cargo test -p pumpkin-wasm-host          # needs the wasm32-wasip3 target
+cargo test -p pumpkin-plugin-api         # every event has its line in kinds.rs
 ```
+
+These tests load the fixture but do not run its code. Also try the new function or event with a plugin on a server built with `cargo build --release --bin pumpkin`.
 
 The first build downloads the Minecraft server jar from Mojang. If your network blocks it, set `PUMPKIN_MINECRAFT_SERVER_JAR` to the absolute path of a copy, in the version that `MC_VERSION` in `crates/pumpkin-data/build.rs` names. GitHub Actions runs every test and builds Linux and Windows, which takes more than 30 minutes.
 

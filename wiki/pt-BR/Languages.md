@@ -166,4 +166,4 @@ componentize-py -d wit -w my-plugin componentize app -o py-plugin.wasm
 
 ## Go
 
-Desde a `build-83` o servidor carrega plugins que importam a WASI 0.2, que é o que as ferramentas de Go geram. O que impede o Go é a ferramenta: o `componentize-go` 0.5.4 gera código que não compila para esta interface (um tipo com mais de 127 casos e um nome repetido). Com esse código corrigido à mão, um plugin carregou e respondeu a um comando na `build-83`. Enquanto um plugin em WASI 0.2 espera, os outros callbacks dele também esperam.
+Desde a `build-83` o servidor carrega plugins que importam a WASI 0.2, que é o que as ferramentas de Go geram. O que impede o Go é a ferramenta: o `componentize-go` 0.5.4 gera código que não compila para esta interface (um tipo com mais de 127 casos e um nome repetido). Com esse código corrigido à mão, um plugin carregou e respondeu a um comando na `build-83`. **Não espere dentro de um callback em um plugin WASI 0.2**: na `build-83` isso pode travar todos os plugins até o servidor ser reiniciado ([issue #90](https://github.com/Comquister/blueberrymc/issues/90)).
