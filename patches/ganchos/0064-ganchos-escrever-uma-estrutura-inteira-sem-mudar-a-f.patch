@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 23:52:17 +0000
+Subject: [PATCH 64/64] ganchos: escrever uma estrutura inteira sem mudar a
+ forma dos blocos
+
+- feat(wasm): world.set-block-states-known-shape
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  4 ++
+ crates/pumpkin-plugin-wit/v0.2/world.wit      |  7 +-
+ crates/pumpkin-wasm-host/src/world.rs         | 68 ++++++++++++-------
+ 3 files changed, 53 insertions(+), 26 deletions(-)
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 3aea2314c..c4bfb687e 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -50,6 +50,10 @@ impl Plugin for Fixture {
+             false,
+         )?;
+         offline_inventory(&server).await;
++        for world in server.get_all_worlds() {
++            let flags = world::BlockFlags::NOTIFY_LISTENERS;
++            let _ = world.set_block_states_known_shape(Vec::new(), flags).await;
++        }
+         let _ = client_view::dress_entities(
+             &[],
+             &[client_view::EntityDress {
+diff --git a/crates/pumpkin-plugin-wit/v0.2/world.wit b/crates/pumpkin-plugin-wit/v0.2/world.wit
+index 22ad8c735..071d7a72b 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/world.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/world.wit
+@@ -1318,7 +1318,6 @@ interface %world {
+         /// Spawns particles with Java `CParticle` extra data bytes and long-distance force flag (Java Edition only).
+         spawn-particle-raw: func(particle: particle, force: bool, pos: position, offset: position, max-speed: f32, count: s32, data: list<u8>);
+ 
+-        /// Spawns an entity of the specified type at the given position and rotation using an explicit UUID.
+         /// The 4096 block state ids of the 16x16x16 section at chunk `x`, `z` and section
+         /// height `y` (block height divided by 16), ordered by `x + 16*z + 256*y` inside it.
+         /// `none` if the chunk is not loaded or the world has no such section.
+@@ -1326,12 +1325,18 @@ interface %world {
+         /// Sets many blocks in one call, each as `set-block-state` would. Gives how many changed.
+         /// Load the chunks first (`load-chunk`; `set-chunk-force-loaded` keeps them).
+         set-block-states: async func(changes: list<tuple<block-pos, u16>>, update-flags: block-flags) -> u32;
++        /// As `set-block-states`, but the states are taken as already fitting together (vanilla
++        /// `UPDATE_KNOWN_SHAPE`): no block around a change updates its shape, so a torch, door
++        /// or bed stays while what it needs is not written yet. Leave `notify-neighbors` out
++        /// too: that update can still break a block that lacks its support.
++        set-block-states-known-shape: async func(changes: list<tuple<block-pos, u16>>, update-flags: block-flags) -> u32;
+         /// Sets the biome by its network id (`server.get-biome-raw-id`), custom ones included.
+         /// `false` if the chunk is not loaded or the position is outside the world.
+         set-biome-raw-id: func(pos: block-pos, id: u8) -> bool;
+         /// Spawns the entity saved by `entity.to-nbt`, with its passengers, at `pos`. It gets a
+         /// new UUID. `none` if the data names no entity or the spawn was cancelled.
+         spawn-entity-from-nbt: async func(data: nbt-tree, pos: position) -> option<entity>;
++        /// Spawns an entity of the specified type at the given position and rotation using an explicit UUID.
+         spawn-entity-with-uuid: async func(entity-type: entity-type, pos: position, id: uuid, yaw: f32, pitch: f32) -> option<entity>;
+ 
+         /// Spawns a dropped item entity with an explicit UUID, position, and rotation.
+diff --git a/crates/pumpkin-wasm-host/src/world.rs b/crates/pumpkin-wasm-host/src/world.rs
+index 7a5ecfefc..280747f59 100644
+--- a/crates/pumpkin-wasm-host/src/world.rs
++++ b/crates/pumpkin-wasm-host/src/world.rs
+@@ -174,6 +174,38 @@ async fn set_block_state_with_store(
+     .await
+ }
+ 
++async fn set_states(
++    accessor: &Accessor<PluginHostState, HasSelf<PluginHostState>>,
++    world: Resource<World>,
++    changes: Vec<(WitBlockPos, u16)>,
++    flags: BlockFlags,
++) -> wasmtime::Result<u32> {
++    let changes = changes
++        .into_iter()
++        .map(|(pos, state)| {
++            BlockStateId::new(state)
++                .map(|state| (BlockPos::new(pos.x, pos.y, pos.z), state))
++                .ok_or_else(|| wasmtime::Error::msg("Invalid BlockStateId"))
++        })
++        .collect::<wasmtime::Result<Vec<_>>>()?;
++    let world = accessor.with(|mut host| world_from_state(host.get(), &world))?;
++    run_blocking(accessor, move || {
++        world.batch_entity_changes(|| {
++            let mut changed = 0;
++            for (pos, state) in changes {
++                let chunk = pos.chunk_and_chunk_relative_position().0;
++                if world.level.loaded_chunks.contains_key(&chunk)
++                    && world.set_block_state(&pos, state, flags) != state
++                {
++                    changed += 1;
++                }
++            }
++            changed
++        })
++    })
++    .await
++}
++
+ pub(crate) const fn to_wasm_block_direction(dir: InternalBlockDirection) -> WitBlockDirection {
+     match dir {
+         InternalBlockDirection::Down => WitBlockDirection::Down,
+@@ -2555,31 +2587,17 @@ impl pumpkin::plugin::world::HostWorldWithStore<PluginHostState> for HasSelf<Plu
+         changes: Vec<(WitBlockPos, u16)>,
+         update_flags: WitBlockFlags,
+     ) -> wasmtime::Result<u32> {
+-        let changes = changes
+-            .into_iter()
+-            .map(|(pos, state)| {
+-                BlockStateId::new(state)
+-                    .map(|state| (BlockPos::new(pos.x, pos.y, pos.z), state))
+-                    .ok_or_else(|| wasmtime::Error::msg("Invalid BlockStateId"))
+-            })
+-            .collect::<wasmtime::Result<Vec<_>>>()?;
+-        let flags = from_wit_block_flags(update_flags);
+-        let world = accessor.with(|mut host| world_from_state(host.get(), &world))?;
+-        run_blocking(accessor, move || {
+-            world.batch_entity_changes(|| {
+-                let mut changed = 0;
+-                for (pos, state) in changes {
+-                    let chunk = pos.chunk_and_chunk_relative_position().0;
+-                    if world.level.loaded_chunks.contains_key(&chunk)
+-                        && world.set_block_state(&pos, state, flags) != state
+-                    {
+-                        changed += 1;
+-                    }
+-                }
+-                changed
+-            })
+-        })
+-        .await
++        set_states(accessor, world, changes, from_wit_block_flags(update_flags)).await
++    }
++
++    async fn set_block_states_known_shape(
++        accessor: &Accessor<PluginHostState, Self>,
++        world: Resource<World>,
++        changes: Vec<(WitBlockPos, u16)>,
++        update_flags: WitBlockFlags,
++    ) -> wasmtime::Result<u32> {
++        let flags = from_wit_block_flags(update_flags) | BlockFlags::UPDATE_KNOWN_SHAPE;
++        set_states(accessor, world, changes, flags).await
+     }
+ 
+     async fn spawn_entity_from_nbt(

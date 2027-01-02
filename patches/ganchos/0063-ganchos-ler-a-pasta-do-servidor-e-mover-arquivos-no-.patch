@@ -1,0 +1,748 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 23:52:17 +0000
+Subject: [PATCH 63/64] ganchos: ler a pasta do servidor e mover arquivos no
+ proximo inicio
+
+- feat(wasm): server.move-on-next-start and get-last-moves, all or nothing and resumable
+- feat(wasm): server.read-files permission, which shows the server's directory as server/
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |   2 +
+ crates/pumpkin-core/src/lib.rs                |   6 +-
+ crates/pumpkin-core/src/plugin/permissions.rs |  12 +-
+ crates/pumpkin-core/src/reset.rs              |  22 +-
+ crates/pumpkin-core/src/reset/moves.rs        | 456 ++++++++++++++++++
+ crates/pumpkin-plugin-api/src/permissions.rs  |   5 +-
+ crates/pumpkin-plugin-wit/v0.2/server.wit     |  26 +
+ crates/pumpkin-wasm-host/src/runtime.rs       |   3 +
+ crates/pumpkin-wasm-host/src/server.rs        |  46 +-
+ 9 files changed, 560 insertions(+), 18 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/reset/moves.rs
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index cf14d4762..3aea2314c 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -133,6 +133,8 @@ fn use_extensions(server: &Server) {
+         let _ = world.get_chunk_section(0, 0, 0);
+     }
+     let _ = server.clear_on_next_start(&[]);
++    let _ = server.move_on_next_start(&[]);
++    let _ = server.get_last_moves();
+     server.set_generation_limit(None);
+     server.set_idle_chunk_compression(true);
+     let _ = server.get_plugin_load_times();
+diff --git a/crates/pumpkin-core/src/lib.rs b/crates/pumpkin-core/src/lib.rs
+index 2dd0c3319..a2bc65d1b 100644
+--- a/crates/pumpkin-core/src/lib.rs
++++ b/crates/pumpkin-core/src/lib.rs
+@@ -303,6 +303,8 @@ pub enum ServerSetupError {
+         address: SocketAddr,
+         source: std::io::Error,
+     },
++    #[error("The server files are half moved, so it will not start: {0}")]
++    FileMoves(String),
+     #[error("Failed to spawn the Server-Ticker thread: {0}")]
+     TickerSpawn(std::io::Error),
+ }
+@@ -331,8 +333,8 @@ impl PumpkinServer {
+         // Before the worlds open: they size their cache of region files by this limit.
+         #[cfg(target_family = "unix")]
+         adjust_file_descriptor_limit();
+-        // Before anything reads the files a plugin asked to have cleared.
+-        reset::apply(std::path::Path::new("."));
++        // Before anything reads the files a plugin asked to have moved or cleared.
++        reset::apply(std::path::Path::new(".")).map_err(ServerSetupError::FileMoves)?;
+ 
+         let server = Server::new(
+             basic_config,
+diff --git a/crates/pumpkin-core/src/plugin/permissions.rs b/crates/pumpkin-core/src/plugin/permissions.rs
+index 8f2cef166..accee828c 100644
+--- a/crates/pumpkin-core/src/plugin/permissions.rs
++++ b/crates/pumpkin-core/src/plugin/permissions.rs
+@@ -65,7 +65,12 @@ pub const SYS_INFO_RAM: &str = "sys.info.ram";
+ /// Allows the plugin to read OS information.
+ pub const SYS_INFO_OS: &str = "sys.info.os";
+ 
+-/// Allows the plugin to have files of the server deleted at the next start.
++/// Allows the plugin to read every file in the server's directory, as `server/`.
++///
++/// **Warning:** that includes the secrets in the server's configuration.
++pub const SERVER_READ_FILES: &str = "server.read-files";
++
++/// Allows the plugin to have files of the server moved or deleted at the next start.
+ ///
+ /// **Warning:** it reaches worlds, player data and other plugins.
+ pub const SERVER_RESET_FILES: &str = "server.reset-files";
+@@ -111,8 +116,11 @@ pub fn get_permission_description(permission: &str) -> Option<&'static str> {
+         SYS_INFO_RAM => Some("Allows the plugin to read RAM information."),
+         SYS_INFO_OS => Some("Allows the plugin to read OS information."),
+         SERVER_SHUTDOWN => Some("Allows the plugin to initiate a server shutdown."),
++        SERVER_READ_FILES => Some(
++            "Allows the plugin to read every file of the server, secrets in its configuration included. (POWERFUL)",
++        ),
+         SERVER_RESET_FILES => Some(
+-            "Allows the plugin to delete server files, worlds included, at the next start. (POWERFUL)",
++            "Allows the plugin to move or delete server files, worlds included, at the next start. (POWERFUL)",
+         ),
+         p if p.starts_with(SYS_ENV_PREFIX) => {
+             Some("Allows the plugin to read specific environment variables.")
+diff --git a/crates/pumpkin-core/src/reset.rs b/crates/pumpkin-core/src/reset.rs
+index 4ef25ea68..a4ed64df6 100644
+--- a/crates/pumpkin-core/src/reset.rs
++++ b/crates/pumpkin-core/src/reset.rs
+@@ -1,4 +1,6 @@
+-//! Clearing server files on the next start, before anything reads them.
++//! Moving and clearing server files on the next start, before anything reads them.
++
++pub mod moves;
+ 
+ use std::path::{Component, Path, PathBuf};
+ 
+@@ -14,7 +16,9 @@ fn checked(path: &str) -> Result<PathBuf, String> {
+         && path
+             .components()
+             .all(|part| matches!(part, Component::Normal(_)))
+-        && path.as_os_str() != PENDING;
++        && [PENDING, moves::JOURNAL, moves::RESULT]
++            .iter()
++            .all(|own| path != Path::new(own));
+     if !inside {
+         return Err(format!(
+             "`{}` is not a relative path inside the server's directory",
+@@ -58,8 +62,16 @@ fn remove(root: &Path, path: &Path) -> std::io::Result<()> {
+     }
+ }
+ 
+-/// Deletes what was queued. Each path is tried once.
+-pub fn apply(root: &Path) {
++/// Makes the moves that were queued, then deletes what was. An error means the files are in
++/// between, and the server must not run on them.
++pub fn apply(root: &Path) -> Result<(), String> {
++    moves::apply(root)?;
++    clear(root);
++    Ok(())
++}
++
++/// Each path is tried once.
++fn clear(root: &Path) {
+     let file = root.join(PENDING);
+     let Ok(pending) = std::fs::read_to_string(&file) else {
+         return;
+@@ -97,7 +109,7 @@ mod tests {
+         }
+         queue(&root, &["world".to_string(), "missing".to_string()]).unwrap();
+         assert!(root.join("world").exists(), "only at the next start");
+-        apply(&root);
++        apply(&root).unwrap();
+         assert!(!root.join("world").exists());
+         assert!(root.join("keep").exists() && dir.path().join("outside").exists());
+         assert!(!root.join(PENDING).exists());
+diff --git a/crates/pumpkin-core/src/reset/moves.rs b/crates/pumpkin-core/src/reset/moves.rs
+new file mode 100644
+index 000000000..0b57abad4
+--- /dev/null
++++ b/crates/pumpkin-core/src/reset/moves.rs
+@@ -0,0 +1,456 @@
++//! Moving server files at the next start, all of them or none.
++//!
++//! The journal holds the moves and how many are made. It is written after each one, so a server
++//! that dies half way goes on from there: of the move it died in, either the source or the
++//! target exists, and that tells whether it was made.
++
++use std::fs::{self, File, OpenOptions};
++use std::io::{self, ErrorKind, Write};
++use std::path::Path;
++
++use serde::{Deserialize, Serialize};
++use tracing::{error, info};
++
++use super::{PENDING, checked};
++
++/// The moves waiting for a start, as JSON in the first line, then a [`MADE`], [`UNMADE`] or
++/// [`GIVEN_UP`] for each thing that happened.
++pub(super) const JOURNAL: &str = ".pending-moves";
++/// What became of the last moves.
++pub(super) const RESULT: &str = ".last-moves";
++
++const MADE: char = '+';
++const UNMADE: char = '-';
++/// From here on the moves are being undone.
++const GIVEN_UP: char = '!';
++
++/// What became of the moves a plugin asked for.
++#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
++pub struct MovesResult {
++    pub moves: Vec<(String, String)>,
++    /// Why all of them were undone; `None` if all were made.
++    pub undone: Option<String>,
++}
++
++fn exists(path: &Path) -> io::Result<bool> {
++    // Not `Path::exists`: a broken link is there too.
++    match fs::symlink_metadata(path) {
++        Ok(_) => Ok(true),
++        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
++            Ok(false)
++        }
++        Err(err) => Err(err),
++    }
++}
++
++/// Makes what was done in the folder of `path` survive a power cut, where the disk can.
++fn sync_parent(path: &Path) {
++    #[cfg(unix)]
++    if let Some(Ok(parent)) = path.parent().map(File::open) {
++        let _ = parent.sync_all();
++    }
++    #[cfg(not(unix))]
++    let _ = path;
++}
++
++/// Replaces `file` in one step.
++fn write_whole(file: &Path, text: &str) -> io::Result<()> {
++    let fresh = file.with_extension("new");
++    let mut out = File::create(&fresh)?;
++    out.write_all(text.as_bytes())?;
++    out.sync_all()?;
++    drop(out);
++    fs::rename(&fresh, file)?;
++    sync_parent(file);
++    Ok(())
++}
++
++/// Has the next start of the server in `root` make these moves. Fails while others wait; no
++/// moves at all takes back those that do.
++pub fn queue(root: &Path, moves: &[(String, String)]) -> Result<(), String> {
++    for path in moves.iter().flat_map(|(from, to)| [from, to]) {
++        checked(path)?;
++    }
++    let journal = root.join(JOURNAL);
++    if moves.is_empty() {
++        return match fs::remove_file(journal) {
++            Err(err) if err.kind() != ErrorKind::NotFound => Err(err.to_string()),
++            _ => Ok(()),
++        };
++    }
++    if exists(&journal).map_err(|err| err.to_string())? {
++        return Err("other moves are waiting for the next start".into());
++    }
++    let moves = serde_json::to_string(moves).map_err(|err| err.to_string())?;
++    write_whole(&journal, &format!("{moves}\n")).map_err(|err| err.to_string())
++}
++
++/// What became of the last moves made or undone in `root`.
++#[must_use]
++pub fn last(root: &Path) -> Option<MovesResult> {
++    serde_json::from_str(&fs::read_to_string(root.join(RESULT)).ok()?).ok()
++}
++
++struct Journal {
++    file: File,
++    moves: Vec<(String, String)>,
++    made: usize,
++    given_up: bool,
++}
++
++impl Journal {
++    fn open(path: &Path) -> Result<Option<Self>, String> {
++        let text = match fs::read_to_string(path) {
++            Ok(text) => text,
++            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
++            Err(err) => return Err(err.to_string()),
++        };
++        let (moves, marks) = text.split_once('\n').ok_or("it is cut short")?;
++        let moves: Vec<(String, String)> =
++            serde_json::from_str(moves).map_err(|err| err.to_string())?;
++        let count = |mark| marks.chars().filter(|found| *found == mark).count();
++        let made = count(MADE)
++            .checked_sub(count(UNMADE))
++            .filter(|made| *made <= moves.len())
++            .ok_or("its marks do not add up")?;
++        let given_up = count(GIVEN_UP) > 0;
++        let file = OpenOptions::new()
++            .append(true)
++            .open(path)
++            .map_err(|err| err.to_string())?;
++        Ok(Some(Self {
++            file,
++            moves,
++            made,
++            given_up,
++        }))
++    }
++
++    fn mark(&mut self, mark: char) -> Result<(), String> {
++        self.file
++            .write_all(&[mark as u8])
++            .and_then(|()| self.file.sync_data())
++            .map_err(|err| format!("{JOURNAL} cannot be written: {err}"))
++    }
++}
++
++/// Fails if a link among the folders above `path` leads out of the server's directory.
++fn stay_inside(root: &Path, path: &Path) -> io::Result<()> {
++    let root = root.canonicalize()?;
++    let mut above = path.parent();
++    while let Some(folder) = above {
++        if exists(folder)? {
++            if folder.canonicalize()?.starts_with(&root) {
++                return Ok(());
++            }
++            break;
++        }
++        above = folder.parent();
++    }
++    Err(io::Error::other("it leads out of the server's directory"))
++}
++
++/// Whether there is nothing at `path` but folders.
++fn only_folders(path: &Path) -> io::Result<bool> {
++    if !fs::symlink_metadata(path)?.is_dir() {
++        return Ok(false);
++    }
++    for entry in fs::read_dir(path)? {
++        if !only_folders(&entry?.path())? {
++            return Ok(false);
++        }
++    }
++    Ok(true)
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Way {
++    Make,
++    Undo,
++}
++
++/// Moves `from` to `to`. With `maybe_done`, it may have been moved already. On an error nothing
++/// was moved.
++fn rename(root: &Path, from: &str, to: &str, way: Way, maybe_done: bool) -> Result<(), String> {
++    let attempt = || -> io::Result<()> {
++        let from = root.join(checked(from).map_err(io::Error::other)?);
++        let to = root.join(checked(to).map_err(io::Error::other)?);
++        stay_inside(root, &from)?;
++        stay_inside(root, &to)?;
++        match (exists(&from)?, exists(&to)?) {
++            (true, false) => {}
++            (false, true) if maybe_done => return Ok(()),
++            // Nothing was there once this was moved away: a later move made these folders for
++            // its own target.
++            (true, true) if way == Way::Undo && only_folders(&to)? => fs::remove_dir_all(&to)?,
++            (true, true) => return Err(io::Error::other("the target exists")),
++            (false, _) => return Err(io::Error::other("there is nothing to move")),
++        }
++        if let Some(parent) = to.parent() {
++            fs::create_dir_all(parent)?;
++        }
++        fs::rename(&from, &to)?;
++        sync_parent(&to);
++        sync_parent(&from);
++        Ok(())
++    };
++    attempt().map_err(|err| format!("`{from}` to `{to}`: {err}"))
++}
++
++/// Makes the moves that wait, or undoes them all if one cannot be made. An error means the files
++/// are neither as before nor as asked: the server must not run on them, and the next start goes
++/// on from here.
++pub(super) fn apply(root: &Path) -> Result<(), String> {
++    let path = root.join(JOURNAL);
++    let Some(mut journal) =
++        Journal::open(&path).map_err(|err| format!("{JOURNAL} cannot be used: {err}"))?
++    else {
++        return Ok(());
++    };
++    let moves = journal.moves.clone();
++    let mut reason = None;
++
++    // Only the first step can be one the server died in before it noted it.
++    let mut maybe_done = true;
++    while !journal.given_up && journal.made < moves.len() {
++        let (from, to) = &moves[journal.made];
++        match rename(root, from, to, Way::Make, maybe_done) {
++            Ok(()) => {
++                journal.mark(MADE)?;
++                journal.made += 1;
++            }
++            Err(err) => {
++                error!("Undoing the moves a plugin asked for, as one cannot be made: {err}");
++                journal.mark(GIVEN_UP)?;
++                journal.given_up = true;
++                reason = Some(err);
++            }
++        }
++        maybe_done = false;
++    }
++
++    let undone = journal.given_up;
++    maybe_done = reason.is_none();
++    while undone && journal.made > 0 {
++        let (from, to) = &moves[journal.made - 1];
++        rename(root, to, from, Way::Undo, maybe_done)
++            .map_err(|err| format!("the moves a plugin asked for cannot be undone: {err}"))?;
++        journal.mark(UNMADE)?;
++        journal.made -= 1;
++        maybe_done = false;
++    }
++
++    if undone {
++        // What was to be deleted may be what these moves were to save first.
++        match fs::remove_file(root.join(PENDING)) {
++            Err(err) if err.kind() != ErrorKind::NotFound => {
++                return Err(format!("{PENDING} cannot be removed: {err}"));
++            }
++            _ => {}
++        }
++    } else {
++        info!("Made {} moves, as a plugin asked", moves.len());
++    }
++    let result = MovesResult {
++        moves,
++        undone: undone.then(|| {
++            reason.unwrap_or_else(|| "one could not be made before the server stopped".into())
++        }),
++    };
++    let text = serde_json::to_string(&result).map_err(|err| err.to_string())?;
++    write_whole(&root.join(RESULT), &text)
++        .and_then(|()| fs::remove_file(&path))
++        .map_err(|err| format!("the moves are over, but cannot be closed: {err}"))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::{apply, queue as clear};
++    use super::*;
++    use tempfile::{TempDir, tempdir};
++
++    fn server(files: &[&str]) -> TempDir {
++        let root = tempdir().unwrap();
++        for file in files {
++            let path = root.path().join(file);
++            fs::create_dir_all(path.parent().unwrap()).unwrap();
++            fs::write(&path, file).unwrap();
++        }
++        root
++    }
++
++    fn moves(list: &[(&str, &str)]) -> Vec<(String, String)> {
++        list.iter()
++            .map(|(from, to)| ((*from).to_string(), (*to).to_string()))
++            .collect()
++    }
++
++    /// Every file of the server and what it holds, without the files of this module.
++    fn files(root: &Path) -> Vec<(String, String)> {
++        fn walk(root: &Path, folder: &Path, out: &mut Vec<(String, String)>) {
++            for entry in fs::read_dir(folder).unwrap() {
++                let path = entry.unwrap().path();
++                if path.is_dir() {
++                    walk(root, &path, out);
++                } else {
++                    let name = path.strip_prefix(root).unwrap().to_str().unwrap();
++                    if !name.starts_with('.') {
++                        out.push((name.replace('\\', "/"), fs::read_to_string(&path).unwrap()));
++                    }
++                }
++            }
++        }
++        let mut out = Vec::new();
++        walk(root, root, &mut out);
++        out.sort();
++        out
++    }
++
++    fn undone(root: &Path) -> bool {
++        last(root).unwrap().undone.is_some()
++    }
++
++    fn write_marks(root: &Path, marks: impl IntoIterator<Item = char>) {
++        let mut journal = Journal::open(&root.join(JOURNAL)).unwrap().unwrap();
++        for mark in marks {
++            journal.mark(mark).unwrap();
++        }
++    }
++
++    const FILES: [&str; 3] = ["world/level.dat", "staged/level.dat", "a"];
++    /// Takes the world away and puts a rewritten file in its place.
++    const WIPE: [(&str, &str); 2] = [
++        ("world", "backups/1/world"),
++        ("staged/level.dat", "world/level.dat"),
++    ];
++
++    #[test]
++    fn files_are_moved_in_order_at_the_start() {
++        let root = server(&FILES);
++        let root = root.path();
++        let wipe = moves(&WIPE);
++        queue(root, &wipe).unwrap();
++        assert!(queue(root, &wipe).is_err(), "others wait");
++        assert!(root.join("staged/level.dat").exists(), "only at the start");
++        apply(root).unwrap();
++        let has = |name: &str, text: &str| (name.to_string(), text.to_string());
++        assert_eq!(
++            files(root),
++            [
++                has("a", "a"),
++                has("backups/1/world/level.dat", "world/level.dat"),
++                has("world/level.dat", "staged/level.dat"),
++            ]
++        );
++        assert!(!undone(root));
++        queue(root, &wipe).unwrap();
++        queue(root, &[]).unwrap();
++        assert!(!root.join(JOURNAL).exists(), "taken back");
++    }
++
++    #[test]
++    fn one_that_cannot_be_made_undoes_all_and_deletes_nothing() {
++        let root = server(&["world/level.dat", "a", "b"]);
++        let root = root.path();
++        let before = files(root);
++        for last_move in [("missing", "c"), ("a", "b")] {
++            let asked = moves(&[("world", "backups/world"), last_move]);
++            queue(root, &asked).unwrap();
++            clear(root, &["world".to_string()]).unwrap();
++            apply(root).unwrap();
++            apply(root).unwrap();
++            assert_eq!(files(root), before);
++            assert_eq!(last(root).unwrap().moves, asked);
++            assert!(undone(root));
++        }
++    }
++
++    /// Starts from every point where the server can have died.
++    #[test]
++    fn a_server_that_dies_half_way_goes_on() {
++        for (last_move, succeeds) in [(("a", "b"), true), (("missing", "b"), false)] {
++            let asked = moves(&[WIPE[0], WIPE[1], last_move]);
++            let fresh = server(&FILES);
++            let before = files(fresh.path());
++            queue(fresh.path(), &asked).unwrap();
++            apply(fresh.path()).unwrap();
++            let after = files(fresh.path());
++            assert_eq!(after == before, !succeeds);
++
++            let most = if succeeds { 3 } else { 2 };
++            // How many moves are in place, how many of them are noted, and whether it was undoing.
++            let mut deaths = Vec::new();
++            for made in 0..=most {
++                deaths.push((made, made, false));
++                if made > 0 {
++                    deaths.push((made, made - 1, false));
++                }
++                if !succeeds {
++                    deaths.push((made, made, true));
++                    if made < most {
++                        deaths.push((made, made + 1, true));
++                    }
++                }
++            }
++            for death in deaths {
++                let (made, noted, undoing) = death;
++                let root = server(&FILES);
++                let root = root.path();
++                queue(root, &asked).unwrap();
++                let in_place = if undoing { most } else { made };
++                for (from, to) in &asked[..in_place] {
++                    rename(root, from, to, Way::Make, false).unwrap();
++                }
++                for (from, to) in asked[made..in_place].iter().rev() {
++                    rename(root, to, from, Way::Undo, false).unwrap();
++                }
++                if undoing {
++                    let all = std::iter::repeat_n(MADE, most).chain([GIVEN_UP]);
++                    write_marks(root, all.chain(std::iter::repeat_n(UNMADE, most - noted)));
++                } else {
++                    write_marks(root, std::iter::repeat_n(MADE, noted));
++                }
++                apply(root).unwrap();
++                assert_eq!(files(root), after, "{death:?}");
++                assert_eq!(undone(root), !succeeds, "{death:?}");
++            }
++        }
++    }
++
++    #[test]
++    fn files_that_can_be_neither_moved_nor_put_back_stop_the_start() {
++        let root = server(&["a"]);
++        let root = root.path();
++        queue(root, &moves(&[("a", "b"), ("missing", "c")])).unwrap();
++        // Made, and then someone put another `a` there.
++        rename(root, "a", "b", Way::Make, false).unwrap();
++        write_marks(root, [MADE]);
++        fs::write(root.join("a"), "another").unwrap();
++        assert!(apply(root).is_err());
++        assert!(apply(root).is_err(), "still");
++        fs::remove_file(root.join("a")).unwrap();
++        apply(root).unwrap();
++        assert_eq!(files(root), [("a".to_string(), "a".to_string())]);
++        assert!(undone(root));
++    }
++
++    #[test]
++    fn nothing_is_moved_out_of_the_server() {
++        let root = server(&["a"]);
++        let root = root.path();
++        for bad in ["..", "../b", "/b", "", "./.pending-moves", ".pending-moves/", JOURNAL, RESULT, PENDING] {
++            assert!(queue(root, &moves(&[("a", bad)])).is_err(), "{bad}");
++            assert!(queue(root, &moves(&[(bad, "b")])).is_err(), "{bad}");
++        }
++        #[cfg(unix)]
++        {
++            let outside = tempdir().unwrap();
++            std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
++            queue(root, &moves(&[("a", "link/deep/a")])).unwrap();
++            apply(root).unwrap();
++            assert!(undone(root));
++            assert!(root.join("a").exists());
++            assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
++        }
++    }
++}
+diff --git a/crates/pumpkin-plugin-api/src/permissions.rs b/crates/pumpkin-plugin-api/src/permissions.rs
+index 2dac8bbae..8131adaa3 100644
+--- a/crates/pumpkin-plugin-api/src/permissions.rs
++++ b/crates/pumpkin-plugin-api/src/permissions.rs
+@@ -65,5 +65,8 @@ pub const SYS_INFO_OS: &str = "sys.info.os";
+ /// Initiate a server shutdown
+ pub const SERVER_SHUTDOWN: &str = "server.shutdown";
+ 
+-/// Allows the plugin to have files of the server deleted at the next start.
++/// Read every file in the server's directory, as `server/`, secrets in its configuration included
++pub const SERVER_READ_FILES: &str = "server.read-files";
++
++/// Allows the plugin to have files of the server moved or deleted at the next start.
+ pub const SERVER_RESET_FILES: &str = "server.reset-files";
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index da3f2969c..8bc68d22f 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -241,6 +241,12 @@ interface server {
+         disconnected(u32),
+     }
+ 
++    record moves-result {
++        moves: list<tuple<string, string>>,
++        /// Why all of them were undone; `none` if all were made.
++        undone: option<string>,
++    }
++
+     record join-resource-pack {
+         url: string,
+         hash: string,
+@@ -292,6 +298,26 @@ interface server {
+         /// `server.reset-files` permission.
+         clear-on-next-start: func(paths: list<string>) -> result<_, string>;
+ 
++        /// Moves these files or folders of the server, each from the first path to the second,
++        /// at its next start: in order, before worlds and plugin data are read and before
++        /// `clear-on-next-start` deletes anything. A target must not exist by then, so to
++        /// replace a file, move it away first. Both paths are relative to the server's directory
++        /// and on the same disk.
++        ///
++        /// Either all are made or none: if one cannot be, the others are undone (folders made
++        /// for a target may stay, empty) and nothing is deleted either. It goes on where it was
++        /// if the server dies half way, and if it can neither finish nor undo, the server does
++        /// not start. Fails while other moves wait; an empty list takes those back. Needs the
++        /// `server.reset-files` permission.
++        ///
++        /// To read the server's files, a plugin with the `server.read-files` permission finds
++        /// them in `server/`.
++        move-on-next-start: func(moves: list<tuple<string, string>>) -> result<_, string>;
++
++        /// What became of the last moves that a start made or undid. Needs the
++        /// `server.reset-files` permission.
++        get-last-moves: func() -> result<option<moves-result>, string>;
++
+         /// How many chunks each world generates at once, from 1 up to the server's own limit;
+         /// `none` goes back to it. Loading from disk is not limited.
+         set-generation-limit: func(chunks: option<u16>);
+diff --git a/crates/pumpkin-wasm-host/src/runtime.rs b/crates/pumpkin-wasm-host/src/runtime.rs
+index 5dfc415f3..06ad2bcf4 100644
+--- a/crates/pumpkin-wasm-host/src/runtime.rs
++++ b/crates/pumpkin-wasm-host/src/runtime.rs
+@@ -544,6 +544,9 @@ pub async fn on_load(
+             builder.preopened_dir(context.get_data_folder(), "data", perms)?;
+             builder.preopened_dir(context.get_config_folder(), "config", perms)?;
+         }
++        if has_permission(permissions::SERVER_READ_FILES) {
++            builder.preopened_dir(".", "server", FsPerms::ReadOnly)?;
++        }
+         None
+     };
+ 
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index de7be6302..8f3346fa0 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -1,7 +1,7 @@
+ use crate::pumpkin::plugin::server::JoinResourcePack;
+ use crate::pumpkin::plugin::server::SocketEvent;
+ use crate::sockets::{Event, Sockets};
+-use crate::pumpkin::plugin::{item_stack::ItemStack as WitItemStack, server::{OfflineInventory, OfflinePlayer}};
++use crate::pumpkin::plugin::{item_stack::ItemStack as WitItemStack, server::{MovesResult, OfflineInventory, OfflinePlayer}};
+ use pumpkin_data::item_stack::ItemStack;
+ use std::sync::Arc;
+ use super::{AccessorExt, in_active_context, run_blocking};
+@@ -355,13 +355,32 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
+         _rep: Resource<Server>,
+         paths: Vec<String>,
+     ) -> wasmtime::Result<Result<(), String>> {
+-        let permission = pumpkin_core::plugin::permissions::SERVER_RESET_FILES;
+-        if !self.permissions.iter().any(|p| p == permission) {
+-            return Ok(Err(format!(
+-                "Plugin lacks required `{permission}` permission to clear server files"
+-            )));
+-        }
+-        Ok(pumpkin_core::reset::queue(std::path::Path::new("."), &paths))
++        Ok(self
++            .may_reset_files()
++            .and_then(|()| pumpkin_core::reset::queue(std::path::Path::new("."), &paths)))
++    }
++
++    fn move_on_next_start(
++        &mut self,
++        _rep: Resource<Server>,
++        moves: Vec<(String, String)>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        Ok(self
++            .may_reset_files()
++            .and_then(|()| pumpkin_core::reset::moves::queue(std::path::Path::new("."), &moves)))
++    }
++
++    fn get_last_moves(
++        &mut self,
++        _rep: Resource<Server>,
++    ) -> wasmtime::Result<Result<Option<MovesResult>, String>> {
++        Ok(self.may_reset_files().map(|()| {
++            let last = pumpkin_core::reset::moves::last(std::path::Path::new("."))?;
++            Some(MovesResult {
++                moves: last.moves,
++                undone: last.undone,
++            })
++        }))
+     }
+ 
+     fn set_generation_limit(
+@@ -1953,6 +1972,17 @@ const fn to_internal_dimension(dimension: Dimension) -> pumpkin_data::dimension:
+ }
+ 
+ impl PluginHostState {
++    fn may_reset_files(&self) -> Result<(), String> {
++        let permission = pumpkin_core::plugin::permissions::SERVER_RESET_FILES;
++        if self.permissions.iter().any(|p| p == permission) {
++            Ok(())
++        } else {
++            Err(format!(
++                "Plugin lacks required `{permission}` permission to move or clear server files"
++            ))
++        }
++    }
++
+     /// Opens a socket if the plugin has one of `permissions`, and starts the task that runs its
+     /// handler whenever the socket has something.
+     fn listen(
