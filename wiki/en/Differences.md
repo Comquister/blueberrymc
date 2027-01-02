@@ -70,3 +70,18 @@ Every plugin gets everything it asks for, without a question or a warning, even 
 > **Warning:** with it on, every plugin has full access to Blueberry. A native plugin (`.dll`, `.so`, `.dylib`) has no sandbox at all: if the server does not run in a container, it can reach your whole machine. A WebAssembly plugin stays inside its sandbox, but can be given the network and the environment variables.
 
 A `blueberry.yml` written before this option does not gain the section by itself: add the two lines above.
+
+## Programs a plugin may start
+
+A plugin can keep a program running beside the server, such as the tunnel of its site, but only those you name. In `blueberry.yml`, under the name of the plugin, give the name it asks for and the file:
+
+```yaml
+plugins:
+  programs:
+    my-plugin:
+      tunnel: /usr/local/bin/cloudflared
+```
+
+The plugin also needs the permission `server.run-programs`. The file is read each time a program starts, so no restart is needed. The program runs with the rights of the server, in the data folder of the plugin, and gets only the basic environment variables and those the plugin gives it. It ends when the plugin unloads or the server stops. If the server is killed or crashes, the program may keep running.
+
+> **Warning:** the plugin chooses the arguments. A shell or an interpreter (`sh`, `cmd`, `python`) lets it do anything on the machine. A file in a folder of the plugin itself is refused, since the plugin could change it.

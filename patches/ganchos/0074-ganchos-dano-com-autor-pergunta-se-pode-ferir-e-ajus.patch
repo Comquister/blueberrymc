@@ -1,0 +1,893 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 07:08:03 +0000
+Subject: [PATCH 74/76] ganchos: dano com autor, pergunta se pode ferir e
+ ajustes de flechas
+
+- feat(wasm): `living-entity.damage-by` fere com um autor, que leva o credito da morte
+- feat(wasm): `server.may-damage` diz se o jogador pode ferir a entidade, pelas regras do jogo e pelos plugins (evento nomeado `player-damage-check`)
+- feat(wasm): `entity.get-arrow-data` e `set-arrow-data` leem e mudam dano, perfuracao, critico e quem pode recolher a flecha
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  22 +-
+ crates/pumpkin-core/src/hooks.rs              |  68 +++++
+ crates/pumpkin-core/src/hooks_damage_tests.rs | 248 ++++++++++++++++++
+ .../src/plugin/api/events/player/mod.rs       |   2 +
+ .../api/events/player/player_damage_check.rs  |  26 ++
+ crates/pumpkin-plugin-api/src/events/kinds.rs |   1 +
+ crates/pumpkin-plugin-api/src/lib.rs          |   2 +-
+ crates/pumpkin-plugin-wit/v0.2/event.wit      |  17 +-
+ crates/pumpkin-plugin-wit/v0.2/server.wit     |   8 +-
+ crates/pumpkin-plugin-wit/v0.2/world.wit      |  30 +++
+ crates/pumpkin-wasm-host/src/context.rs       |   5 +-
+ crates/pumpkin-wasm-host/src/entity.rs        |  45 +++-
+ .../pumpkin-wasm-host/src/events/cleanup.rs   |   7 +
+ crates/pumpkin-wasm-host/src/events/mod.rs    |   5 +
+ crates/pumpkin-wasm-host/src/events/player.rs |  32 +++
+ crates/pumpkin-wasm-host/src/living_entity.rs |  23 ++
+ crates/pumpkin-wasm-host/src/server.rs        |  20 ++
+ 17 files changed, 552 insertions(+), 9 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/hooks_damage_tests.rs
+ create mode 100644 crates/pumpkin-core/src/plugin/api/events/player/player_damage_check.rs
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index c654c8914..44d061b93 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -2,7 +2,7 @@
+ 
+ use blueberry_plugin_api::{BlueberryPlugin, register_blueberry_plugin};
+ use pumpkin_plugin_api::{
+-    Context, Plugin, PluginMetadata, Server,
++    Context, DamageType, Plugin, PluginMetadata, Server,
+     common::{BlockPos, Hand, Locale},
+     mobs::Uuid,
+     i18n,
+@@ -11,7 +11,10 @@ use pumpkin_plugin_api::{
+     java_dialogs::{Dialog, DialogLayout, DialogType},
+     client_view::{self, ClientAdvancement, ClientOverride, EntityChange, EntityProperty, OverrideKind},
+     command::CommandNode,
+-    events::{EventHandler, EventPriority, EventRef, PacketReceivedEvent, PlayerPickBlockEvent},
++    events::{
++        EventHandler, EventPriority, EventRef, PacketReceivedEvent, PlayerDamageCheckEvent,
++        PlayerPickBlockEvent,
++    },
+     java_packets::ClientboundPacket,
+     player::{InventoryPart, JavaMinecraftVersion},
+     recipe::{BookRecipe, BookSlot, GridFill, RecipeCategory},
+@@ -59,7 +62,8 @@ impl Plugin for Fixture {
+             EventPriority::Normal,
+             true,
+         );
+-        context.register_event_handler(KeepPick, EventPriority::Normal, true);
++        context.register_event_handler::<PlayerPickBlockEvent, _>(KeepPick, EventPriority::Normal, true);
++        context.register_event_handler::<PlayerDamageCheckEvent, _>(KeepPick, EventPriority::Normal, true);
+         offline_inventory(&server).await;
+         custom_items(&server).await?;
+         worlds(&server).await?;
+@@ -88,6 +92,10 @@ impl EventHandler<PlayerPickBlockEvent> for KeepPick {
+     async fn handle(&self, _server: Server, _event: EventRef<'_, PlayerPickBlockEvent>) {}
+ }
+ 
++impl EventHandler<PlayerDamageCheckEvent> for KeepPick {
++    async fn handle(&self, _server: Server, _event: EventRef<'_, PlayerDamageCheckEvent>) {}
++}
++
+ async fn custom_items(server: &Server) -> Result<(), String> {
+     let stick = || ItemStack::new("minecraft:stick", 1);
+     server
+@@ -243,6 +251,9 @@ fn use_extensions(server: &Server) {
+     let _ = server.take_slow_tasks();
+     for entity in server.get_all_players().iter().map(|player| player.as_entity()) {
+         let _ = entity.get_armor_stand_marker();
++        if let Some(arrow) = entity.get_arrow_data() {
++            entity.set_arrow_data(arrow);
++        }
+     }
+     server.set_custom_payload_limit("blueberry-fixture:data", Some(65_536));
+     server.set_distance_limits(Some(8), None);
+@@ -294,6 +305,11 @@ fn use_extensions(server: &Server) {
+ 
+     server.send_system_message_to(&[], TextComponent::text("fixture"), false);
+     for player in &players {
++        let entity = player.as_entity();
++        let _ = server.may_damage(player, &entity);
++        if let Some(living) = entity.as_living() {
++            let _ = living.damage_by(0.0, DamageType::Generic, &entity);
++        }
+         player.set_spawn_rules(100, true);
+         player.open_crafting_table();
+         let _ = player.get_profile_property("textures");
+diff --git a/crates/pumpkin-core/src/hooks.rs b/crates/pumpkin-core/src/hooks.rs
+index 17f289037..74f1acdb7 100644
+--- a/crates/pumpkin-core/src/hooks.rs
++++ b/crates/pumpkin-core/src/hooks.rs
+@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use arc_swap::ArcSwapOption;
+ use pumpkin_data::{Block, BlockStateId};
++use pumpkin_data::damage::DamageType;
+ use pumpkin_data::item::Item;
++use pumpkin_util::GameMode;
+ use pumpkin_util::math::position::BlockPos;
+ use pumpkin_util::math::vector3::Vector3;
+ use pumpkin_util::text::TextComponent;
+@@ -310,6 +312,68 @@ pub fn may_use(
+     !server.plugin_manager.fire_blocking(server, event).cancelled
+ }
+ 
++/// Whether the server's own rules let `attacker` hurt `target`: `[pvp]` of `pumpkin.toml`, the
++/// `pvp` game rule and the friendly fire of their team. They only speak of two different players.
++#[must_use]
++pub fn rules_allow_damage(
++    server: &crate::server::Server,
++    attacker: &dyn EntityBase,
++    target: &dyn EntityBase,
++) -> bool {
++    let (Some(player), Some(victim)) = (attacker.get_player(), target.get_player()) else {
++        return true;
++    };
++    if player.entity_id() == victim.entity_id() {
++        return true;
++    }
++    let config = &server.advanced_config.pvp;
++    config.enabled
++        && !(config.protect_creative && victim.gamemode.load() == GameMode::Creative)
++        && victim.world().level_info.load().game_rules.pvp
++        && attacker.do_teams_allow_damage(target)
++}
++
++/// Whether `player` may hurt `target`: yes unless the server's own rules say no or a handler of
++/// `PlayerDamageCheckEvent` cancels it.
++#[must_use]
++pub fn may_damage(
++    server: &Arc<crate::server::Server>,
++    player: &Arc<Player>,
++    target: &Arc<dyn EntityBase>,
++) -> bool {
++    if !rules_allow_damage(server, player.as_ref(), target.as_ref()) {
++        return false;
++    }
++    let event = crate::plugin::player::PlayerDamageCheckEvent {
++        player: player.clone(),
++        target: target.clone(),
++        cancelled: false,
++    };
++    !server.plugin_manager.fire_blocking(server, event).cancelled
++}
++
++/// Hurts `target` as a hit of `source` does, its shooter being the attacker when it is a
++/// projectile. Nothing happens where [`rules_allow_damage`] says no. Returns whether it hurt.
++pub fn damage_by(
++    server: &crate::server::Server,
++    target: &dyn EntityBase,
++    amount: f32,
++    damage_type: DamageType,
++    source: &dyn EntityBase,
++) -> bool {
++    let owner = source.get_owner_entity();
++    let attacker = owner.as_deref().unwrap_or(source);
++    rules_allow_damage(server, attacker, target)
++        && target.damage_with_context(
++            target,
++            amount,
++            damage_type,
++            None,
++            Some(source),
++            Some(attacker),
++        )
++}
++
+ /// Hands `event` to the plugins from a task of the server, so the caller never waits for them.
+ fn queue_event<E: crate::plugin::Payload + 'static>(server: &Arc<crate::server::Server>, event: E) {
+     let server = server.clone();
+@@ -761,6 +825,10 @@ pub fn block_entity_public(world: &World, pos: &BlockPos) -> bool {
+     }
+ }
+ 
++#[cfg(test)]
++#[path = "hooks_damage_tests.rs"]
++mod damage_tests;
++
+ #[cfg(test)]
+ #[path = "hooks_make_tests.rs"]
+ mod make_tests;
+diff --git a/crates/pumpkin-core/src/hooks_damage_tests.rs b/crates/pumpkin-core/src/hooks_damage_tests.rs
+new file mode 100644
+index 000000000..7bbfe0eb3
+--- /dev/null
++++ b/crates/pumpkin-core/src/hooks_damage_tests.rs
+@@ -0,0 +1,248 @@
++//! Who a plugin may hurt, and a hit that has an author.
++
++use std::sync::atomic::Ordering;
++use std::sync::{Arc, Mutex, PoisonError};
++
++use pumpkin_data::damage::DamageType;
++use pumpkin_data::entity::EntityType;
++use pumpkin_data::item::Item;
++use pumpkin_data::item_stack::ItemStack;
++use pumpkin_util::GameMode;
++use pumpkin_util::math::vector3::Vector3;
++use pumpkin_util::text::TextComponent;
++use pumpkin_util::text::color::NamedColor;
++
++use super::{damage_by, may_damage, rules_allow_damage};
++use crate::entity::ai::test_support::{java_sound_recipient, server};
++use crate::entity::passive::cow::CowEntity;
++use crate::entity::player::Player;
++use crate::entity::projectile::arrow::{ArrowEntity, ArrowPickup};
++use crate::entity::{Entity, EntityBase};
++use crate::plugin::api::events::entity::entity_damage_by_entity::EntityDamageByEntityEvent;
++use crate::plugin::player::PlayerDamageCheckEvent;
++use crate::plugin::{BoxFuture, EventPriority, EventRwHandler};
++use crate::server::Server;
++use crate::world::World;
++use crate::world::scoreboard::{CollisionRule, NameTagVisibility, Team};
++
++type TestResult = Result<(), Box<dyn std::error::Error>>;
++
++/// Writes down who was asked about, and says no.
++#[derive(Default)]
++struct Refuse(Mutex<Vec<(i32, i32)>>);
++
++impl EventRwHandler<PlayerDamageCheckEvent> for Refuse {
++    fn handle<'a>(
++        &'a self,
++        _server: &'a Arc<Server>,
++        event: &'a mut PlayerDamageCheckEvent,
++    ) -> BoxFuture<'a, ()> {
++        Box::pin(async move {
++            self.0.lock().unwrap_or_else(PoisonError::into_inner).push((
++                event.player.entity_id(),
++                event.target.get_entity().entity_id,
++            ));
++            event.cancelled = true;
++        })
++    }
++}
++
++/// Writes down who hit whom.
++#[derive(Default)]
++struct Hits(Mutex<Vec<EntityDamageByEntityEvent>>);
++
++impl EventRwHandler<EntityDamageByEntityEvent> for Hits {
++    fn handle<'a>(
++        &'a self,
++        _server: &'a Arc<Server>,
++        event: &'a mut EntityDamageByEntityEvent,
++    ) -> BoxFuture<'a, ()> {
++        Box::pin(async move {
++            self.0
++                .lock()
++                .unwrap_or_else(PoisonError::into_inner)
++                .push(event.clone());
++        })
++    }
++}
++
++fn overworld(server: &Arc<Server>) -> Arc<World> {
++    server.worlds.load()[0].clone()
++}
++
++fn cow(world: &Arc<World>) -> Arc<dyn EntityBase> {
++    CowEntity::new(Entity::new(
++        world.clone(),
++        Vector3::new(0.5, 64.0, 0.5),
++        &EntityType::COW,
++    ))
++}
++
++fn set_pvp(world: &World, pvp: bool) {
++    let mut info = (**world.level_info.load()).clone();
++    info.game_rules.pvp = pvp;
++    world.level_info.store(Arc::new(info));
++}
++
++fn team(options: i8, members: &[&Arc<Player>]) -> Team {
++    Team {
++        name: "one".into(),
++        display_name: TextComponent::text("one"),
++        options,
++        nametag_visibility: NameTagVisibility::Always,
++        collision_rule: CollisionRule::Always,
++        color: NamedColor::White,
++        player_prefix: TextComponent::empty(),
++        player_suffix: TextComponent::empty(),
++        players: members
++            .iter()
++            .map(|player| player.get_scoreboard_name())
++            .collect(),
++    }
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn the_rules_between_players_speak_of_two_players_only() -> TestResult {
++    let folder = tempfile::tempdir()?;
++    let server = server(&folder).await?;
++    let world = overworld(&server);
++    let (attacker, _peer) = java_sound_recipient(&server, &world, "attacker")?;
++    let (victim, _other_peer) = java_sound_recipient(&server, &world, "victim")?;
++    let cow = cow(&world);
++    let allowed = || rules_allow_damage(&server, attacker.as_ref(), victim.as_ref());
++
++    assert!(allowed());
++    victim.gamemode.store(GameMode::Creative);
++    assert!(!allowed(), "creative is protected");
++    victim.gamemode.store(GameMode::Survival);
++
++    set_pvp(&world, false);
++    assert!(!allowed(), "the game rule is off");
++    assert!(rules_allow_damage(&server, attacker.as_ref(), cow.as_ref()));
++    assert!(rules_allow_damage(&server, cow.as_ref(), victim.as_ref()));
++    assert!(rules_allow_damage(
++        &server,
++        victim.as_ref(),
++        victim.as_ref()
++    ));
++    set_pvp(&world, true);
++
++    let board = || {
++        world
++            .scoreboard
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++    };
++    board().add_team(world.as_ref(), team(0, &[&attacker, &victim]));
++    assert!(!allowed(), "team mates without friendly fire");
++    board().update_team(world.as_ref(), team(Team::ALLOW_FRIENDLY_FIRE, &[]));
++    assert!(allowed());
++
++    server.shutdown().await;
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn plugins_are_asked_only_where_the_rules_say_yes() -> TestResult {
++    let folder = tempfile::tempdir()?;
++    let server = server(&folder).await?;
++    let world = overworld(&server);
++    let (attacker, _peer) = java_sound_recipient(&server, &world, "attacker")?;
++    let (victim, _other_peer) = java_sound_recipient(&server, &world, "victim")?;
++    let cow = cow(&world);
++    let victim_entity: Arc<dyn EntityBase> = victim.clone();
++
++    assert!(may_damage(&server, &attacker, &cow), "nobody says no");
++
++    let refuse = Arc::new(Refuse::default());
++    server
++        .plugin_manager
++        .register_blocking(refuse.clone(), EventPriority::Normal, None);
++    assert!(!may_damage(&server, &attacker, &cow));
++    set_pvp(&world, false);
++    assert!(!may_damage(&server, &attacker, &victim_entity));
++    assert_eq!(
++        *refuse.0.lock().unwrap_or_else(PoisonError::into_inner),
++        [(attacker.entity_id(), cow.get_entity().entity_id)]
++    );
++
++    server.shutdown().await;
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_hit_with_an_author_credits_them_and_fires_the_events_of_a_hit() -> TestResult {
++    let folder = tempfile::tempdir()?;
++    let server = server(&folder).await?;
++    let world = overworld(&server);
++    let (attacker, _peer) = java_sound_recipient(&server, &world, "attacker")?;
++    let (victim, _other_peer) = java_sound_recipient(&server, &world, "victim")?;
++    victim.client_loaded.store(true, Ordering::Relaxed);
++    let hits = Arc::new(Hits::default());
++    server
++        .plugin_manager
++        .register_blocking(hits.clone(), EventPriority::Normal, None);
++    let hit = |target: &dyn EntityBase, source: &dyn EntityBase| {
++        damage_by(&server, target, 2.0, DamageType::MAGIC, source)
++    };
++    let credited = |target: &dyn EntityBase| {
++        target
++            .get_living_entity()
++            .and_then(|living| living.get_kill_credit())
++            .map(|attacker| attacker.get_entity().entity_id)
++    };
++    let arrow = ArrowEntity::new_shot(
++        Entity::new(
++            world.clone(),
++            Vector3::new(0.0, 64.0, 0.0),
++            &EntityType::ARROW,
++        ),
++        attacker.get_entity(),
++        &ItemStack::new(1, &Item::ARROW),
++        ArrowPickup::Allowed,
++    );
++
++    let by_hand = cow(&world);
++    assert!(hit(by_hand.as_ref(), attacker.as_ref()));
++    assert_eq!(credited(by_hand.as_ref()), Some(attacker.entity_id()));
++
++    let by_arrow = cow(&world);
++    assert!(hit(by_arrow.as_ref(), &arrow));
++    assert_eq!(credited(by_arrow.as_ref()), Some(attacker.entity_id()));
++
++    assert!(hit(victim.as_ref(), attacker.as_ref()));
++    assert_eq!(credited(victim.as_ref()), Some(attacker.entity_id()));
++
++    set_pvp(&world, false);
++    let health = victim.living_entity.health.load();
++    victim
++        .living_entity
++        .hurt_cooldown
++        .store(0, Ordering::Relaxed);
++    assert!(!hit(victim.as_ref(), attacker.as_ref()), "no PvP");
++    assert!(!hit(victim.as_ref(), &arrow), "nor by an arrow");
++    assert!((victim.living_entity.health.load() - health).abs() < f32::EPSILON);
++
++    let told: Vec<_> = hits
++        .0
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .iter()
++        .map(|hit| (hit.entity_id, hit.damager_id, hit.shooter_uuid))
++        .collect();
++    assert_eq!(
++        told,
++        [
++            (by_hand.get_entity().entity_id, attacker.entity_id(), None),
++            (
++                by_arrow.get_entity().entity_id,
++                arrow.entity.entity_id,
++                Some(attacker.gameprofile.id)
++            ),
++            (victim.entity_id(), attacker.entity_id(), None),
++        ]
++    );
++
++    server.shutdown().await;
++    Ok(())
++}
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+index e2d3ae501..f0f40125c 100644
+--- a/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
++++ b/crates/pumpkin-core/src/plugin/api/events/player/mod.rs
+@@ -14,6 +14,7 @@ pub mod player_armor_stand_manipulate;
+ pub mod player_bed;
+ pub mod player_bucket;
+ pub mod player_build_check;
++pub mod player_damage_check;
+ pub mod player_inventory_change;
+ pub mod player_use_check;
+ pub mod player_bucket_entity;
+@@ -103,6 +104,7 @@ pub use player_armor_stand_manipulate::*;
+ pub use player_bed::*;
+ pub use player_bucket::*;
+ pub use player_build_check::*;
++pub use player_damage_check::*;
+ pub use player_inventory_change::*;
+ pub use player_use_check::*;
+ pub use player_bucket_entity::*;
+diff --git a/crates/pumpkin-core/src/plugin/api/events/player/player_damage_check.rs b/crates/pumpkin-core/src/plugin/api/events/player/player_damage_check.rs
+new file mode 100644
+index 000000000..e0003b8c3
+--- /dev/null
++++ b/crates/pumpkin-core/src/plugin/api/events/player/player_damage_check.rs
+@@ -0,0 +1,26 @@
++use pumpkin_macros::{Event, cancellable};
++use std::sync::Arc;
++
++use super::PlayerEvent;
++use crate::entity::EntityBase;
++use crate::entity::player::Player;
++
++/// Somebody asks whether a player may hurt an entity (`hooks::may_damage`).
++///
++/// Whoever protects land or players handles it and cancels it to say no. It is asked by plugins
++/// about to do something that is no hit, such as an effect or a push.
++#[cancellable]
++#[derive(Event, Clone)]
++pub struct PlayerDamageCheckEvent {
++    /// The player who would hurt.
++    pub player: Arc<Player>,
++
++    /// The one who would be hurt.
++    pub target: Arc<dyn EntityBase>,
++}
++
++impl PlayerEvent for PlayerDamageCheckEvent {
++    fn get_player(&self) -> &Arc<Player> {
++        &self.player
++    }
++}
+diff --git a/crates/pumpkin-plugin-api/src/events/kinds.rs b/crates/pumpkin-plugin-api/src/events/kinds.rs
+index e2ec5d3ed..63de87e45 100644
+--- a/crates/pumpkin-plugin-api/src/events/kinds.rs
++++ b/crates/pumpkin-plugin-api/src/events/kinds.rs
+@@ -332,6 +332,7 @@ event_kinds! {
+         RaidStopEvent => RaidStop, get_raid_stop, set_raid_stop;
+     }
+     named {
++        PlayerDamageCheckEvent => "player-damage-check", get_player_damage_check, set_player_damage_check;
+         PlayerPickBlockEvent => "player-pick-block", get_player_pick_block, set_player_pick_block;
+     }
+ }
+diff --git a/crates/pumpkin-plugin-api/src/lib.rs b/crates/pumpkin-plugin-api/src/lib.rs
+index d962ffdd3..378b6ca0c 100644
+--- a/crates/pumpkin-plugin-api/src/lib.rs
++++ b/crates/pumpkin-plugin-api/src/lib.rs
+@@ -305,7 +305,7 @@ pub use wit::pumpkin::plugin::player::{
+ pub use wit::pumpkin::plugin::scoreboard::{CollisionRule, NametagVisibility, TeamSettings};
+ pub use wit::pumpkin::plugin::server::Dimension;
+ pub use wit::pumpkin::plugin::world::{
+-    Block, BlockDirection, BlockState, BlockStateInfo, Flammable, LivingEntity, Mob, PathNodeType,
++    ArrowData, ArrowPickup, Block, BlockDirection, BlockState, BlockStateInfo, Flammable, LivingEntity, Mob, PathNodeType,
+     RayTraceBlockResult, RayTraceEntityResult, RaycastResult, World, WorldBorder,
+ };
+ pub use wit::pumpkin::plugin::world::{
+diff --git a/crates/pumpkin-plugin-wit/v0.2/event.wit b/crates/pumpkin-plugin-wit/v0.2/event.wit
+index f7c6b61cc..7419db37c 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/event.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/event.wit
+@@ -2008,8 +2008,6 @@ interface event {
+         cancelled: bool
+     }
+ 
+-    /// Somebody asks whether a player may use (open, click, interact with) what is at a place
+-    /// (`server.may-use`). Whoever protects land cancels it to say no.
+     /// Natural spawning is about to put a monster somewhere; cancelled, none appears. Not asked
+     /// for chunk generation. Fires often: answer without touching the world.
+     record natural-monster-spawn-event {
+@@ -2019,6 +2017,8 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// Somebody asks whether a player may use (open, click, interact with) what is at a place
++    /// (`server.may-use`). Whoever protects land cancels it to say no.
+     record player-use-check-event {
+         player: player,
+         target-world: %world,
+@@ -2026,6 +2026,16 @@ interface event {
+         cancelled: bool
+     }
+ 
++    /// Somebody asks whether a player may hurt an entity (`server.may-damage`). Whoever protects
++    /// land or players cancels it to say no. Not fired where the server's own rules between
++    /// players already say no. Register it with `register-named-event`.
++    record player-damage-check-event {
++        player: player,
++        /// The one who would be hurt.
++        target: entity,
++        cancelled: bool
++    }
++
+     /// Items of a player changed since the tick before. Slots as in `offline-inventory`.
+     record player-inventory-change-event {
+         player: player,
+@@ -3055,6 +3065,9 @@ interface event {
+         get-player-use-check: func() -> result<player-use-check-event>;
+         set-player-use-check: func(data: player-use-check-event) -> result;
+ 
++        get-player-damage-check: func() -> result<player-damage-check-event>;
++        set-player-damage-check: func(data: player-damage-check-event) -> result;
++
+         get-player-inventory-change: func() -> result<player-inventory-change-event>;
+         set-player-inventory-change: func(data: player-inventory-change-event) -> result;
+ 
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index 08b827d6a..83948554b 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -3,7 +3,7 @@ interface server {
+     use item-stack.{item-stack};
+     use player.{player, ban-player-options, ban-ip-options, server-link, known-server-link, server-link-label};
+     use common.{game-mode, block-pos};
+-    use %world.{%world, generator-phases, worldgen-layer};
++    use %world.{%world, entity, generator-phases, worldgen-layer};
+     use text.{text-component};
+     use uuid.{uuid};
+     use recipe.{recipe-manager, book-recipe};
+@@ -503,6 +503,12 @@ interface server {
+         /// answer by handling `player-use-check-event`; with none, the answer is yes.
+         may-use: async func(player: borrow<player>, target-world: borrow<%world>, position: block-pos) -> bool;
+ 
++        /// Asks whether `player` may hurt `target`, before an effect, a push or a fire that is no
++        /// hit. Between two players the server answers first: `[pvp]` of `pumpkin.toml`, the `pvp`
++        /// game rule and the friendly fire of their team. Then plugins answer by handling
++        /// `player-damage-check-event`; with none, the answer is yes.
++        may-damage: async func(player: borrow<player>, target: borrow<entity>) -> bool;
++
+         /// Sends the same system message to the players with these ids, encoding it once for
+         /// the Java clients. Ids of nobody online are skipped. `overlay` puts it above the
+         /// hotbar.
+diff --git a/crates/pumpkin-plugin-wit/v0.2/world.wit b/crates/pumpkin-plugin-wit/v0.2/world.wit
+index be05118ba..85a74f693 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/world.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/world.wit
+@@ -155,6 +155,25 @@ interface %world {
+         biomes: list<u8>,
+     }
+ 
++    /// Who can pick up an arrow stuck in a block.
++    enum arrow-pickup {
++        disallowed,
++        allowed,
++        creative-only,
++    }
++
++    /// What an arrow in flight does.
++    record arrow-data {
++        /// Damage of a hit at a speed of one block per tick: a hit deals it times the speed. 2.0
++        /// for a plain arrow.
++        base-damage: f64,
++        /// How many entities it goes through, at most 127.
++        pierce-level: u8,
++        pickup: arrow-pickup,
++        /// Flies with a trail and deals up to half as much damage more.
++        critical: bool,
++    }
++
+     /// Specialized data for sheep entities.
+     record sheep-data {
+         color: dye-color,
+@@ -611,6 +630,12 @@ interface %world {
+         get-pickup-delay: func() -> option<u32>;
+         /// If this entity is a dropped item entity, sets its pickup delay in ticks.
+         set-pickup-delay: func(ticks: u8) -> bool;
++
++        /// What an arrow or spectral arrow does; none for anything else, tridents included.
++        get-arrow-data: func() -> option<arrow-data>;
++        /// Changes what an arrow or spectral arrow does. False, changing nothing, for anything
++        /// else and for a `base-damage` that is negative or not a number.
++        set-arrow-data: func(data: arrow-data) -> bool;
+     }
+ 
+     /// Represents a living entity with health, combat stats, attributes, and equipment (mobs, players, armor stands).
+@@ -631,6 +656,11 @@ interface %world {
+         set-max-health: func(max-health: f32);
+         heal: async func(amount: f32);
+         damage: async func(amount: f32, damage-type: damage-type);
++        /// Like `damage`, dealt by `source`: it knocks back from there, mobs take revenge and the
++        /// kill is credited. For a projectile, its shooter gets the credit. Fires the events of a
++        /// hit (`entity-damage-by-entity-event`), and hurts nobody where the server keeps the
++        /// attacker from hurting another player (see `server.may-damage`). Returns whether it hurt.
++        damage-by: async func(amount: f32, damage-type: damage-type, source: borrow<entity>) -> bool;
+         is-dead: func() -> bool;
+ 
+         /// Gets the remaining hurt invulnerability ticks (`noDamageTicks`) on this living entity.
+diff --git a/crates/pumpkin-wasm-host/src/context.rs b/crates/pumpkin-wasm-host/src/context.rs
+index 2d5544db1..5239bf50e 100644
+--- a/crates/pumpkin-wasm-host/src/context.rs
++++ b/crates/pumpkin-wasm-host/src/context.rs
+@@ -34,8 +34,11 @@ impl pumpkin::plugin::context::Host for PluginHostState {
+ /// The events that are not in `event-type`. A case more there would stop the plugins built before
+ /// it from loading.
+ fn named_event(event: &str) -> Option<&'static str> {
+-    use pumpkin_core::plugin::api::events::player::player_pick_block::PlayerPickBlockEvent;
++    use pumpkin_core::plugin::api::events::player::{
++        player_damage_check::PlayerDamageCheckEvent, player_pick_block::PlayerPickBlockEvent,
++    };
+     Some(match event {
++        "player-damage-check" => PlayerDamageCheckEvent::get_name_static(),
+         "player-pick-block" => PlayerPickBlockEvent::get_name_static(),
+         _ => return None,
+     })
+diff --git a/crates/pumpkin-wasm-host/src/entity.rs b/crates/pumpkin-wasm-host/src/entity.rs
+index 98bb81e2d..a1f291950 100644
+--- a/crates/pumpkin-wasm-host/src/entity.rs
++++ b/crates/pumpkin-wasm-host/src/entity.rs
+@@ -4,6 +4,7 @@ use crate::LockIgnorePoison;
+ use crate::pumpkin::plugin::world::HostEntityWithStore;
+ 
+ use std::sync::Arc;
++use std::sync::atomic::Ordering;
+ use wasmtime::component::{Accessor, HasSelf, Resource};
+ 
+ use pumpkin_util::math::vector3::Vector3;
+@@ -18,7 +19,7 @@ use crate::{
+         text::TextComponent,
+         uuid::Uuid,
+         world::{
+-            BlockPos as WitBlockPos, BoundingBox as WitBoundingBox, Entity, HostEntity,
++            ArrowData, ArrowPickup as WitArrowPickup, BlockPos as WitBlockPos, BoundingBox as WitBoundingBox, Entity, HostEntity,
+             LivingEntity as WitLivingEntity, Mob as WitMob,
+             RayTraceBlockResult as WitRayTraceBlockResult,
+             RayTraceEntityResult as WitRayTraceEntityResult, RaycastResult as WitRaycastResult,
+@@ -28,6 +29,7 @@ use crate::{
+     uuid::UuidExt,
+     world::to_wasm_block_direction,
+ };
++use pumpkin_core::entity::projectile::arrow::{ArrowEntity, ArrowPickup};
+ use pumpkin_data::entity::EntityPose as InternalEntityPose;
+ 
+ impl Host for PluginHostState {}
+@@ -933,6 +935,47 @@ impl HostEntity for PluginHostState {
+         }))
+     }
+ 
++    fn get_arrow_data(&mut self, this: Resource<Entity>) -> wasmtime::Result<Option<ArrowData>> {
++        let entity = self.get(&this)?;
++        Ok(entity
++            .cast_any()
++            .downcast_ref::<ArrowEntity>()
++            .map(|arrow| ArrowData {
++                base_damage: arrow.get_base_damage(),
++                pierce_level: arrow.pierce_level.load(Ordering::Relaxed),
++                pickup: match arrow.pickup.load() {
++                    ArrowPickup::Disallowed => WitArrowPickup::Disallowed,
++                    ArrowPickup::Allowed => WitArrowPickup::Allowed,
++                    ArrowPickup::CreativeOnly => WitArrowPickup::CreativeOnly,
++                },
++                critical: arrow.is_critical.load(Ordering::Relaxed),
++            }))
++    }
++
++    fn set_arrow_data(
++        &mut self,
++        this: Resource<Entity>,
++        data: ArrowData,
++    ) -> wasmtime::Result<bool> {
++        let entity = self.get(&this)?;
++        let Some(arrow) = entity.cast_any().downcast_ref::<ArrowEntity>() else {
++            return Ok(false);
++        };
++        if !data.base_damage.is_finite() || data.base_damage < 0.0 {
++            return Ok(false);
++        }
++        arrow.set_base_damage(data.base_damage);
++        // Saved as a signed byte.
++        arrow.set_pierce_level(data.pierce_level.min(127));
++        arrow.pickup.store(match data.pickup {
++            WitArrowPickup::Disallowed => ArrowPickup::Disallowed,
++            WitArrowPickup::Allowed => ArrowPickup::Allowed,
++            WitArrowPickup::CreativeOnly => ArrowPickup::CreativeOnly,
++        });
++        arrow.set_critical(data.critical);
++        Ok(true)
++    }
++
+     fn clear_custom_name(&mut self, entity: Resource<Entity>) -> wasmtime::Result<()> {
+         let entity = self.get(&entity)?;
+         entity.get_entity().clear_custom_name();
+diff --git a/crates/pumpkin-wasm-host/src/events/cleanup.rs b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+index 0b0412411..57c1ad766 100644
+--- a/crates/pumpkin-wasm-host/src/events/cleanup.rs
++++ b/crates/pumpkin-wasm-host/src/events/cleanup.rs
+@@ -794,6 +794,13 @@ impl CleanupEvent for wit_event::PlayerUseCheckEvent {
+     }
+ }
+ 
++impl CleanupEvent for wit_event::PlayerDamageCheckEvent {
++    fn cleanup_event(&self, state: &mut PluginHostState) {
++        cleanup_player(state, &self.player);
++        cleanup_entity(state, &self.target);
++    }
++}
++
+ impl CleanupEvent for wit_event::PlayerVehicleMoveEvent {
+     fn cleanup_event(&self, state: &mut PluginHostState) {
+         cleanup_player(state, &self.player);
+diff --git a/crates/pumpkin-wasm-host/src/events/mod.rs b/crates/pumpkin-wasm-host/src/events/mod.rs
+index f67eaaa27..2ed34bf4f 100644
+--- a/crates/pumpkin-wasm-host/src/events/mod.rs
++++ b/crates/pumpkin-wasm-host/src/events/mod.rs
+@@ -799,6 +799,11 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
+         get_player_use_check,
+         set_player_use_check
+     );
++    impl_event_getter_setter!(
++        pumpkin_core::plugin::events::player::PlayerDamageCheckEvent,
++        get_player_damage_check,
++        set_player_damage_check
++    );
+     impl_event_getter_setter!(
+         pumpkin_core::plugin::events::player::PlayerInventoryChangeEvent,
+         get_player_inventory_change,
+diff --git a/crates/pumpkin-wasm-host/src/events/player.rs b/crates/pumpkin-wasm-host/src/events/player.rs
+index 705d6b358..c8c1d0d79 100644
+--- a/crates/pumpkin-wasm-host/src/events/player.rs
++++ b/crates/pumpkin-wasm-host/src/events/player.rs
+@@ -2639,6 +2639,38 @@ impl ToFromWasmEvent for PlayerPickupArrowEvent {
+     }
+ }
+ 
++impl ToFromWasmEvent for pumpkin_core::plugin::events::player::PlayerDamageCheckEvent {
++    type Wit = crate::pumpkin::plugin::event::PlayerDamageCheckEvent;
++
++    fn to_wasm_event(&self, state: &mut PluginHostState) -> Self::Wit {
++        let player = state
++            .add(self.player.clone())
++            .expect("failed to add player resource");
++        let target = state
++            .add(self.target.clone())
++            .expect("failed to add entity resource");
++        Self::Wit {
++            player,
++            target,
++            cancelled: self.cancelled,
++        }
++    }
++
++    // Only the answer is read back.
++    fn apply_wasm_event(&mut self, data: Self::Wit, state: &mut PluginHostState) {
++        data.cleanup_event(state);
++        self.cancelled = data.cancelled;
++    }
++
++    fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
++        Self {
++            player: consume_player(state, &data.player),
++            target: crate::events::consume_entity(state, &data.target),
++            cancelled: data.cancelled,
++        }
++    }
++}
++
+ impl ToFromWasmEvent for PlayerPickBlockEvent {
+     type Wit = PlayerPickBlockEventData;
+ 
+diff --git a/crates/pumpkin-wasm-host/src/living_entity.rs b/crates/pumpkin-wasm-host/src/living_entity.rs
+index 49665e380..c2cc7962b 100644
+--- a/crates/pumpkin-wasm-host/src/living_entity.rs
++++ b/crates/pumpkin-wasm-host/src/living_entity.rs
+@@ -644,6 +644,29 @@ impl HostLivingEntityWithStore<PluginHostState> for HasSelf<PluginHostState> {
+         .await
+     }
+ 
++    async fn damage_by(
++        accessor: &Accessor<PluginHostState, Self>,
++        this: Resource<WitLivingEntity>,
++        amount: f32,
++        damage_type: WitDamageType,
++        source: Resource<crate::pumpkin::plugin::world::Entity>,
++    ) -> wasmtime::Result<bool> {
++        let entity = accessor.get_res(&this)?;
++        let source = accessor.get_res(&source)?;
++        let server = accessor.server()?;
++        let damage_type = from_wit_damage_type(damage_type);
++        run_blocking(accessor, move || {
++            pumpkin_core::hooks::damage_by(
++                &server,
++                entity.as_ref(),
++                amount,
++                damage_type,
++                source.as_ref(),
++            )
++        })
++        .await
++    }
++
+     async fn add_effect(
+         accessor: &Accessor<PluginHostState, Self>,
+         this: Resource<WitLivingEntity>,
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index 87f595e93..e135109d0 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -1334,6 +1334,26 @@ impl pumpkin::plugin::server::HostServerWithStore<PluginHostState> for HasSelf<P
+         .await
+     }
+ 
++    async fn may_damage(
++        accessor: &Accessor<PluginHostState, Self>,
++        _rep: Resource<Server>,
++        player: Resource<Player>,
++        target: Resource<crate::pumpkin::plugin::world::Entity>,
++    ) -> wasmtime::Result<bool> {
++        let (player, target, server) = accessor.with(|mut host| -> wasmtime::Result<_> {
++            let state = host.get();
++            Ok((
++                state.get(&player)?.clone(),
++                state.get(&target)?.clone(),
++                state.require_server().cloned()?,
++            ))
++        })?;
++        run_blocking(accessor, move || {
++            pumpkin_core::hooks::may_damage(&server, &player, &target)
++        })
++        .await
++    }
++
+     async fn set_difficulty_locked(
+         accessor: &Accessor<PluginHostState, Self>,
+         _rep: Resource<Server>,

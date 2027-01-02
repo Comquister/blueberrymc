@@ -1,0 +1,3793 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 08:12:45 +0000
+Subject: [PATCH 75/76] ganchos: estruturas, biomas e decoracoes de um plugin
+ no gerador do jogo
+
+- feat(wasm): server.register-worldgen-files registra arquivos de um datapack (estruturas jigsaw, conjuntos, pools, processadores, modelos, loot, tags)
+- feat(wasm): server.register-worldgen-biome registra um bioma que gera como um do jogo, com os mobs dele
+- feat(wasm): layer-builder e world.set-built-layer poem estruturas e decoracoes em um mundo
+- feat(wasm): world.get-structure-ids, find-structure e get-chunk-structures
+- feat(worldgen): um worker le as pecas de estrutura do seu chunk com get_structures
+- feat(command): /locate structure acha as estruturas adicionadas
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DXommU5f5S4ThBb7wNZP4k
+---
+ .../examples/blueberry_fixture.rs             |  39 +-
+ .../src/command/commands/locate.rs            | 138 +---
+ crates/pumpkin-core/src/data/datapack/mod.rs  |   1 +
+ .../src/data/datapack/worldgen_files.rs       | 429 ++++++++++
+ .../src/data/datapack/worldgen_files_tests.rs | 216 +++++
+ crates/pumpkin-core/src/world/mod.rs          |   1 +
+ .../src/world/spawner/natural_spawner.rs      |   3 +
+ crates/pumpkin-core/src/world/structures.rs   |  46 ++
+ crates/pumpkin-data/src/biome_extra.rs        |  47 +-
+ crates/pumpkin-plugin-wit/v0.2/server.wit     |  35 +-
+ crates/pumpkin-plugin-wit/v0.2/world.wit      |  47 ++
+ crates/pumpkin-wasm-host/src/lib.rs           |   3 +
+ crates/pumpkin-wasm-host/src/server.rs        | 323 ++++++--
+ crates/pumpkin-wasm-host/src/world.rs         | 145 +++-
+ crates/pumpkin-wasm-host/src/world_options.rs |  35 +-
+ .../pumpkin-wasm-host/src/worldgen_worker.rs  |  57 ++
+ crates/pumpkin-world/src/chunk/mod.rs         |  13 +
+ .../src/chunk_system/chunk_state.rs           |  48 +-
+ .../src/generation/declared_layer.rs          |  61 +-
+ .../generation/generator/structure_finder.rs  | 133 ++++
+ crates/pumpkin-world/src/generation/layer.rs  |   6 +
+ crates/pumpkin-world/src/generation/mod.rs    |   1 +
+ .../src/generation/proto_chunk.rs             |  27 +
+ .../src/generation/registered.rs              | 745 ++++++++++++++++++
+ .../src/generation/structure/extra.rs         |  15 +-
+ .../generation/structure/structures/jigsaw.rs | 124 ++-
+ .../generation/structure/template/cache.rs    |  10 +
+ .../structure/template/processor.rs           |  97 +++
+ crates/pumpkin-worldgen-api/src/lib.rs        |  19 +
+ crates/pumpkin-worldgen-api/src/structure.rs  | 111 +++
+ 30 files changed, 2676 insertions(+), 299 deletions(-)
+ create mode 100644 crates/pumpkin-core/src/data/datapack/worldgen_files.rs
+ create mode 100644 crates/pumpkin-core/src/data/datapack/worldgen_files_tests.rs
+ create mode 100644 crates/pumpkin-core/src/world/structures.rs
+ create mode 100644 crates/pumpkin-world/src/generation/registered.rs
+ create mode 100644 crates/pumpkin-worldgen-api/src/structure.rs
+
+diff --git a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+index 44d061b93..f876e69c4 100644
+--- a/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
++++ b/crates/blueberry-plugin-api/examples/blueberry_fixture.rs
+@@ -19,7 +19,7 @@ use pumpkin_plugin_api::{
+     player::{InventoryPart, JavaMinecraftVersion},
+     recipe::{BookRecipe, BookSlot, GridFill, RecipeCategory},
+     server::{
+-        ChunkFormat, Dimension, WorldGeneratorSource, WorldOptions, WorldPlace, WorldTerrain,
++        BiomeSpawn, ChunkFormat, CustomBiomeConfig, Dimension, WorldGeneratorSource, WorldOptions, WorldPlace, WorldTerrain,
+     },
+     text::TextComponent,
+     world,
+@@ -137,6 +137,43 @@ async fn worlds(server: &Server) -> Result<(), String> {
+         removed_structures: vec!["minecraft:village_plains".into()],
+         removed_features: Vec::new(),
+     };
++    server
++        .register_worldgen_files(vec![(
++            "data/fixture/tags/worldgen/biome/has_tower.json".into(),
++            br##"{"values": ["#minecraft:is_forest"]}"##.to_vec(),
++        )])
++        .await?;
++    let crimson = CustomBiomeConfig {
++        id: "fixture:red_forest".into(),
++        has_precipitation: true,
++        temperature: 0.7,
++        downfall: 0.8,
++        sky_color: 0x0079_A6FF,
++        fog_color: None,
++        water_color: 0x003F_76E4,
++        water_fog_color: None,
++        grass_color: Some(0x00FF_0000),
++        foliage_color: None,
++    };
++    let spawns = [BiomeSpawn {
++        entity: "minecraft:pig".into(),
++        weight: 10,
++        min_count: 1,
++        max_count: 2,
++    }];
++    server.register_worldgen_biome(&crimson, "minecraft:forest", Some(&spawns))?;
++    let layer = world::LayerBuilder::new(&layer);
++    let forests = ["#fixture:has_tower".to_string()];
++    layer.add_feature("minecraft:flower_default", 9, &forests);
++    for world in server.get_all_worlds() {
++        if world.get_structure_ids().is_empty() {
++            layer.add_structure_set("fixture:towers");
++            world.set_built_layer(&layer).await?;
++        }
++        let origin = BlockPos { x: 0, y: 0, z: 0 };
++        let _ = world.find_structure("minecraft:igloo".into(), origin).await;
++        let _ = world.get_chunk_structures(0, 0).await;
++    }
+     let name = || "fixture:no_villages".to_string();
+     server
+         .register_world_generator(name(), 1, WorldGeneratorSource::Layer(layer), Vec::new())
+diff --git a/crates/pumpkin-core/src/command/commands/locate.rs b/crates/pumpkin-core/src/command/commands/locate.rs
+index 926307c03..1eb77aed4 100644
+--- a/crates/pumpkin-core/src/command/commands/locate.rs
++++ b/crates/pumpkin-core/src/command/commands/locate.rs
+@@ -1,6 +1,6 @@
+ use std::borrow::Cow;
+ 
+-use pumpkin_data::structures::{StructureKeys, StructurePlacementType, StructureSet};
++use pumpkin_data::structures::StructureKeys;
+ use pumpkin_data::tag::{self, RegistryKey};
+ use pumpkin_data::translation;
+ use pumpkin_util::PermissionLvl;
+@@ -9,12 +9,10 @@ use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry
+ use pumpkin_util::text::click::ClickEvent;
+ use pumpkin_util::text::hover::HoverEvent;
+ use pumpkin_util::text::{TextComponent, color::NamedColor};
+-use pumpkin_world::generation::generator::WorldGenerator;
+ use pumpkin_world::generation::generator::biome_finder::find_closest_biome_3d;
+ use pumpkin_world::generation::generator::structure_finder::{
+-    StructureSearch, find_nearest_structure, find_nearest_structure_start, structure_set_containing,
++    StructuresPending, find_layer_structure, find_nearest_of, is_layer_structure, structure_ids,
+ };
+-use pumpkin_world::generation::structure::extra::locate_extra_structure;
+ use rustc_hash::FxHashSet;
+ 
+ use crate::command::argument_builder::{ArgumentBuilder, argument, command, literal};
+@@ -30,6 +28,7 @@ use crate::command::node::dispatcher::CommandDispatcher;
+ use crate::command::node::{CommandExecutor, CommandExecutorResult};
+ use crate::command::suggestion::provider::{SuggestionProvider, SuggestionProviderResult};
+ use crate::command::suggestion::suggestions::SuggestionsBuilder;
++use crate::world::structures::{LAYER_STRUCTURE_SEARCH_RADIUS, STRUCTURE_SEARCH_RADIUS};
+ 
+ const DESCRIPTION: &str = "Locates the closest structure, biome, or point of interest.";
+ 
+@@ -39,14 +38,6 @@ const ARG_STRUCTURE: &str = "structure";
+ const ARG_BIOME: &str = "biome";
+ const ARG_POI: &str = "poi";
+ 
+-/// The maximum structure search radius in chunk regions, matching vanilla's
+-/// `findNearestMapStructure` call in `LocateCommand`.
+-const STRUCTURE_SEARCH_RADIUS: i32 = 100;
+-
+-/// The search radius, in cells of the placement grid, for a structure of the world's layer. Smaller
+-/// than vanilla's because a set can hold dozens of structures, and every cell builds one.
+-const LAYER_STRUCTURE_SEARCH_RADIUS: i32 = 24;
+-
+ /// Biome search parameters from vanilla's `LocateCommand`: a 6400 block
+ /// radius probed every 32 blocks horizontally and every 64 blocks vertically.
+ const BIOME_SEARCH_RADIUS: i32 = 6400;
+@@ -150,17 +141,11 @@ fn wanted_structures(searched: &ResourceOrTag) -> Option<Vec<StructureKeys>> {
+     }
+ }
+ 
+-/// Unfloored horizontal distance, for picking the nearest of several hits
+-/// without two candidates collapsing onto the same integer.
+-fn horizontal_distance_exact(origin: &BlockPos, target: &BlockPos) -> f64 {
+-    let dx = f64::from(target.0.x - origin.0.x);
+-    let dz = f64::from(target.0.z - origin.0.z);
+-    dx.hypot(dz)
+-}
+-
+ /// Vanilla reports the horizontal block distance for structures and POIs.
+ fn horizontal_distance(origin: &BlockPos, target: &BlockPos) -> i32 {
+-    horizontal_distance_exact(origin, target).floor().max(0.0) as i32
++    let dx = f64::from(target.0.x - origin.0.x);
++    let dz = f64::from(target.0.z - origin.0.z);
++    dx.hypot(dz).floor().max(0.0) as i32
+ }
+ 
+ /// ... and the full 3D block distance for biomes.
+@@ -202,28 +187,15 @@ fn locate_layer_structure(
+     id: &str,
+ ) -> Result<Option<i32>, CommandSyntaxError> {
+     let world_gen = context.source.world().level.world_gen.load_full();
+-    let WorldGenerator::Noise(generator) = &*world_gen else {
+-        return Ok(None);
+-    };
+-    let known = generator
+-        .layer
+-        .as_deref()
+-        .is_some_and(|layer| layer.extra_structures().iter().any(|s| s.jigsaw.id == id));
+-    if !known {
++    if !is_layer_structure(&world_gen, id) {
+         return Ok(None);
+     }
+     let origin = BlockPos::floored_v(context.source.position);
+-    let target = locate_extra_structure(
+-        generator,
+-        id,
+-        origin.0.x,
+-        origin.0.z,
+-        LAYER_STRUCTURE_SEARCH_RADIUS,
+-    )
+-    .ok_or_else(|| {
+-        STRUCTURE_NOT_FOUND_ERROR_TYPE
+-            .create_without_context(TextComponent::text(searched.printable()))
+-    })?;
++    let target = find_layer_structure(&world_gen, id, origin, LAYER_STRUCTURE_SEARCH_RADIUS)
++        .ok_or_else(|| {
++            STRUCTURE_NOT_FOUND_ERROR_TYPE
++                .create_without_context(TextComponent::text(searched.printable()))
++        })?;
+     let distance = horizontal_distance(&origin, &target);
+     send_success(
+         context,
+@@ -247,21 +219,10 @@ impl SuggestionProvider for StructureSuggestions {
+         builder: SuggestionsBuilder,
+     ) -> SuggestionProviderResult {
+         let world_gen = context.source.world().level.world_gen.load_full();
+-        let added: Vec<String> = match &*world_gen {
+-            WorldGenerator::Noise(generator) => generator
+-                .layer
+-                .as_deref()
+-                .map(|layer| {
+-                    layer
+-                        .extra_structures()
+-                        .iter()
+-                        .map(|structure| structure.jigsaw.id.to_string())
+-                        .collect()
+-                })
+-                .unwrap_or_default(),
+-            _ => Vec::new(),
+-        };
+-        suggest_structures(builder, added.into_iter())
++        let added = structure_ids(&world_gen)
++            .into_iter()
++            .filter(|id| !id.starts_with("minecraft:"));
++        suggest_structures(builder, added)
+     }
+ }
+ 
+@@ -282,71 +243,11 @@ impl CommandExecutor for LocateStructureExecutor {
+                 .create_without_context(TextComponent::text(searched.printable())));
+         };
+ 
+-        // A structure is located through the placement of the set that holds
+-        // it, but only that structure counts as a hit: `minecraft:fortress`
+-        // must not report a bastion just because both share
+-        // `minecraft:nether_complexes`. Mirrors the `placementScans` map in
+-        // vanilla's `ChunkGenerator.findNearestMapStructure`.
+         let world = context.source.world();
+         let world_gen = world.level.world_gen.load_full();
+-
+-        let mut scans: Vec<(usize, Vec<StructureKeys>)> = Vec::new();
+-        for key in wanted {
+-            let Some(set_index) = structure_set_containing(key) else {
+-                continue;
+-            };
+-            if !world_gen.can_locate_structure(set_index, key) {
+-                continue;
+-            }
+-            if let Some((_, keys)) = scans.iter_mut().find(|(index, _)| *index == set_index) {
+-                keys.push(key);
+-            } else {
+-                scans.push((set_index, vec![key]));
+-            }
+-        }
+-
+         let origin = BlockPos::floored_v(context.source.position);
+-
+-        let mut found: Option<(BlockPos, StructureKeys)> = None;
+-        for (set_index, keys) in scans {
+-            let set = &StructureSet::ALL[set_index];
+-            let nearest = match &set.placement.placement_type {
+-                StructurePlacementType::ConcentricRings(_) => {
+-                    match find_nearest_structure(
+-                        origin,
+-                        &[&set.placement],
+-                        STRUCTURE_SEARCH_RADIUS,
+-                        &world_gen,
+-                    ) {
+-                        StructureSearch::Found(pos) => Some((pos, keys[0])),
+-                        StructureSearch::Pending => {
+-                            return Err(STRUCTURE_PENDING_ERROR_TYPE.create_without_context());
+-                        }
+-                        StructureSearch::NotFound => None,
+-                    }
+-                }
+-                // Everything else is spread over a grid whose candidate chunks
+-                // are only *possible* sites: the biome at a candidate can still
+-                // reject every structure in the set. Resolving the start makes
+-                // sure the reported position actually holds one, and says which.
+-                StructurePlacementType::RandomSpread(_) => find_nearest_structure_start(
+-                    origin,
+-                    set,
+-                    &keys,
+-                    STRUCTURE_SEARCH_RADIUS,
+-                    &world_gen,
+-                ),
+-            };
+-
+-            if let Some((pos, key)) = nearest
+-                && found.as_ref().is_none_or(|(best, _)| {
+-                    horizontal_distance_exact(&origin, &pos)
+-                        < horizontal_distance_exact(&origin, best)
+-                })
+-            {
+-                found = Some((pos, key));
+-            }
+-        }
++        let found = find_nearest_of(origin, &wanted, STRUCTURE_SEARCH_RADIUS, &world_gen)
++            .map_err(|StructuresPending| STRUCTURE_PENDING_ERROR_TYPE.create_without_context())?;
+ 
+         let Some((target, key)) = found else {
+             return Err(STRUCTURE_NOT_FOUND_ERROR_TYPE
+@@ -524,6 +425,9 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
+ 
+ #[cfg(test)]
+ mod tests {
++    use pumpkin_data::structures::StructureSet;
++    use pumpkin_world::generation::generator::structure_finder::structure_set_containing;
++
+     use super::*;
+     use pumpkin_util::identifier::Identifier;
+ 
+diff --git a/crates/pumpkin-core/src/data/datapack/mod.rs b/crates/pumpkin-core/src/data/datapack/mod.rs
+index d3f69b1b0..26d929b28 100644
+--- a/crates/pumpkin-core/src/data/datapack/mod.rs
++++ b/crates/pumpkin-core/src/data/datapack/mod.rs
+@@ -15,6 +15,7 @@ pub mod structure_loader;
+ pub mod tag_loader;
+ pub mod test_loader;
+ pub mod trade_loader;
++mod worldgen_files;
+ 
+ use std::cell::Cell;
+ use std::collections::HashMap;
+diff --git a/crates/pumpkin-core/src/data/datapack/worldgen_files.rs b/crates/pumpkin-core/src/data/datapack/worldgen_files.rs
+new file mode 100644
+index 000000000..f9ad7458e
+--- /dev/null
++++ b/crates/pumpkin-core/src/data/datapack/worldgen_files.rs
+@@ -0,0 +1,429 @@
++//! World generation files of a datapack that a plugin brings along, registered while the server
++//! runs: structures, with everything they are made of, for a worldgen layer to name.
++
++use std::collections::{HashMap, HashSet};
++use std::sync::{Arc, LazyLock, Mutex, PoisonError};
++
++use pumpkin_data::tag::{RegistryKey, get_tag_ids};
++use pumpkin_data::{Block, BlockId, biome_extra};
++use pumpkin_util::identifier::Identifier;
++use pumpkin_util::loot_table::DynamicLootTable;
++use pumpkin_world::generation::registered::{self, Batch, full_name};
++use pumpkin_world::generation::structure::extra::get_extra_placed_feature;
++use pumpkin_world::generation::structure::structures::jigsaw::{
++    PoolElement, PoolReference, has_template_pool, parse_plugin_template_pool,
++    register_plugin_template_pool,
++};
++use pumpkin_world::generation::structure::template::processor::{
++    StructureProcessor, has_processor_list, parse_plugin_processor_list, plugin_block_tag,
++    register_plugin_block_tag, register_plugin_processor_list, restore_plugin_block_tag,
++};
++use pumpkin_world::generation::structure::template::{StructureTemplate, global_cache};
++use serde::Deserialize;
++
++use super::{DatapackManager, loot_table_loader};
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++enum Kind {
++    Template,
++    TemplatePool,
++    ProcessorList,
++    Structure,
++    StructureSet,
++    LootTable,
++    BlockTag,
++    BiomeTag,
++}
++
++/// Folder under the namespace, and what its files are.
++const FOLDERS: [(&str, &str, Kind); 8] = [
++    ("structure/", ".nbt", Kind::Template),
++    ("worldgen/template_pool/", ".json", Kind::TemplatePool),
++    ("worldgen/processor_list/", ".json", Kind::ProcessorList),
++    ("worldgen/structure/", ".json", Kind::Structure),
++    ("worldgen/structure_set/", ".json", Kind::StructureSet),
++    ("loot_table/", ".json", Kind::LootTable),
++    ("tags/block/", ".json", Kind::BlockTag),
++    ("tags/worldgen/biome/", ".json", Kind::BiomeTag),
++];
++
++/// Which plugin registered each file, for no other to replace it.
++static OWNERS: LazyLock<Mutex<HashMap<(Kind, String), String>>> =
++    LazyLock::new(|| Mutex::new(HashMap::new()));
++
++#[derive(Deserialize)]
++struct RawTag {
++    values: Vec<RawTagValue>,
++}
++
++#[derive(Deserialize)]
++#[serde(untagged)]
++enum RawTagValue {
++    Name(String),
++    Entry {
++        id: String,
++        #[serde(default = "required")]
++        required: bool,
++    },
++}
++
++const fn required() -> bool {
++    true
++}
++
++impl RawTagValue {
++    fn into_parts(self) -> (String, bool) {
++        match self {
++            Self::Name(name) => (name, true),
++            Self::Entry { id, required } => (id, required),
++        }
++    }
++}
++
++/// The kind and the id of the file at a datapack path such as
++/// `data/mypack/worldgen/structure/tower.json`. The leading `data/` may be left out.
++fn identify(path: &str) -> Result<(Kind, String), String> {
++    let (namespace, rest) = path
++        .strip_prefix("data/")
++        .unwrap_or(path)
++        .split_once('/')
++        .ok_or_else(|| format!("{path}: not a path of a datapack"))?;
++    let (kind, name) = FOLDERS
++        .iter()
++        .find_map(|(folder, extension, kind)| {
++            let name = rest.strip_prefix(folder)?.strip_suffix(extension)?;
++            Some((*kind, name))
++        })
++        .ok_or_else(|| format!("{path}: this kind of file can't be registered"))?;
++    if !Identifier::is_valid_namespace(namespace) || !Identifier::is_valid_path(name) {
++        return Err(format!("{path}: not a valid id"));
++    }
++    if namespace == "minecraft" {
++        return Err(format!("{path}: files of the game can't be replaced"));
++    }
++    Ok((kind, format!("{namespace}:{name}")))
++}
++
++/// The files of a batch, by kind.
++#[derive(Default)]
++struct Files {
++    templates: HashMap<String, Arc<[u8]>>,
++    json: HashMap<Kind, Vec<(String, String)>>,
++    ids: HashSet<(Kind, String)>,
++}
++
++impl Files {
++    fn read(files: Vec<(String, Vec<u8>)>) -> Result<Self, String> {
++        let mut read = Self::default();
++        for (path, bytes) in files {
++            let (kind, id) = identify(&path)?;
++            if !read.ids.insert((kind, id.clone())) {
++                return Err(format!("{path}: given twice"));
++            }
++            if kind == Kind::Template {
++                // Parsed on first use. This only tells a template from something else.
++                if !matches!(bytes.first(), Some(0x1F)) {
++                    return Err(format!("{path}: not a compressed NBT file"));
++                }
++                read.templates.insert(id, bytes.into());
++                continue;
++            }
++            let text = String::from_utf8(bytes).map_err(|_| format!("{path}: not UTF-8"))?;
++            read.json.entry(kind).or_default().push((id, text));
++        }
++        // The same batch registers the same way whatever the order it came in.
++        for list in read.json.values_mut() {
++            list.sort_unstable();
++        }
++        Ok(read)
++    }
++
++    fn of(&self, kind: Kind) -> &[(String, String)] {
++        self.json.get(&kind).map_or(&[], Vec::as_slice)
++    }
++
++    fn has(&self, kind: Kind, id: &str) -> bool {
++        self.ids.contains(&(kind, id.to_string()))
++    }
++}
++
++/// Puts the block tags of a batch where the processors look for them, and the ones before back if
++/// the batch fails.
++struct BlockTags {
++    before: Vec<(String, Option<&'static [u16]>)>,
++    keep: bool,
++}
++
++impl BlockTags {
++    fn register(files: &Files) -> Result<Self, String> {
++        let raw: HashMap<&str, RawTag> = files
++            .of(Kind::BlockTag)
++            .iter()
++            .map(|(id, json)| {
++                let tag = serde_json::from_str(json).map_err(|error| describe(id, &error))?;
++                Ok((id.as_str(), tag))
++            })
++            .collect::<Result<_, String>>()?;
++        let raw: HashMap<&str, Vec<(String, bool)>> = raw
++            .into_iter()
++            .map(|(id, tag)| {
++                let values = tag.values.into_iter().map(RawTagValue::into_parts);
++                (id, values.collect())
++            })
++            .collect();
++        let mut resolved = Vec::with_capacity(raw.len());
++        for id in raw.keys() {
++            let mut blocks = Vec::new();
++            collect_blocks(id, &raw, &mut vec![id], &mut blocks)?;
++            resolved.push((*id, blocks));
++        }
++        let mut tags = Self {
++            before: Vec::with_capacity(resolved.len()),
++            keep: false,
++        };
++        for (id, blocks) in resolved {
++            tags.before.push((id.to_string(), plugin_block_tag(id)));
++            register_plugin_block_tag(id, &blocks);
++        }
++        Ok(tags)
++    }
++}
++
++impl Drop for BlockTags {
++    fn drop(&mut self) {
++        if !self.keep {
++            for (id, before) in self.before.drain(..) {
++                restore_plugin_block_tag(&id, before);
++            }
++        }
++    }
++}
++
++fn collect_blocks<'a>(
++    id: &str,
++    raw: &'a HashMap<&str, Vec<(String, bool)>>,
++    open: &mut Vec<&'a str>,
++    blocks: &mut Vec<BlockId>,
++) -> Result<(), String> {
++    let Some((_, values)) = raw.get_key_value(id) else {
++        return Ok(());
++    };
++    for (value, required) in values {
++        let Some(tag) = value.strip_prefix('#').map(full_name) else {
++            let name = full_name(value);
++            match Block::from_name(name.strip_prefix("minecraft:").unwrap_or(&name)) {
++                Some(block) => blocks.push(block.id),
++                None if *required => return Err(format!("{id}: unknown block \"{value}\"")),
++                None => {}
++            }
++            continue;
++        };
++        if let Some((held, _)) = raw.get_key_value(tag.as_str()) {
++            if open.contains(held) {
++                return Err(format!("{id}: the tag \"{value}\" holds itself"));
++            }
++            open.push(held);
++            collect_blocks(held, raw, open, blocks)?;
++            open.pop();
++        } else if let Some(ids) =
++            plugin_block_tag(&tag).or_else(|| get_tag_ids(RegistryKey::Block, &tag))
++        {
++            blocks.extend(ids.iter().filter_map(|id| BlockId::new(*id)));
++        } else if *required {
++            return Err(format!("{id}: unknown block tag \"{value}\""));
++        }
++    }
++    Ok(())
++}
++
++fn describe(id: &str, error: &dyn std::fmt::Display) -> String {
++    format!("{id}: {error}")
++}
++
++fn check_biomes(files: &Files, id: &str, names: &[String]) -> Result<(), String> {
++    for name in names {
++        if !knows_biome(files, name) {
++            return Err(format!("{id}: unknown biome \"{name}\""));
++        }
++    }
++    Ok(())
++}
++
++fn knows_biome(files: &Files, name: &str) -> bool {
++    name.strip_prefix('#').map(full_name).map_or_else(
++        || biome_extra::by_name(name).is_some(),
++        |tag| files.has(Kind::BiomeTag, &tag) || registered::has_biome_tag(&tag),
++    )
++}
++
++fn biome_tags(files: &Files) -> Result<Vec<(String, Vec<String>)>, String> {
++    files
++        .of(Kind::BiomeTag)
++        .iter()
++        .map(|(id, json)| {
++            let tag: RawTag = serde_json::from_str(json).map_err(|error| describe(id, &error))?;
++            let names: Vec<String> = tag
++                .values
++                .into_iter()
++                .map(RawTagValue::into_parts)
++                .filter(|(name, required)| *required || knows_biome(files, name))
++                .map(|(name, _)| name)
++                .collect();
++            check_biomes(files, id, &names)?;
++            Ok((id.clone(), names))
++        })
++        .collect()
++}
++
++type Pool = (String, String, Vec<PoolElement>);
++
++fn pools(files: &Files) -> Result<Vec<Pool>, String> {
++    files
++        .of(Kind::TemplatePool)
++        .iter()
++        .map(|(id, json)| {
++            let (fallback, elements) =
++                parse_plugin_template_pool(json).map_err(|error| describe(id, &error))?;
++            let fallback = full_name(&fallback);
++            check_pool(files, id, &fallback)?;
++            let mut missing = None;
++            for element in &elements {
++                element.kind.references(&mut |reference| {
++                    let (what, name, known) = match reference {
++                        PoolReference::Template(name) => (
++                            "template",
++                            name,
++                            files.templates.contains_key(&full_name(name))
++                                || global_cache().contains(name),
++                        ),
++                        PoolReference::Processors(name) => (
++                            "processor list",
++                            name,
++                            files.has(Kind::ProcessorList, &full_name(name))
++                                || has_processor_list(name),
++                        ),
++                        PoolReference::Feature(name) => (
++                            "placed feature",
++                            name,
++                            get_extra_placed_feature(name).is_some(),
++                        ),
++                    };
++                    if !known && missing.is_none() {
++                        missing = Some(format!("{id}: unknown {what} \"{name}\""));
++                    }
++                });
++            }
++            missing.map_or(Ok((id.clone(), fallback, elements)), Err)
++        })
++        .collect()
++}
++
++fn check_pool(files: &Files, id: &str, pool: &str) -> Result<(), String> {
++    if files.has(Kind::TemplatePool, pool) || has_template_pool(pool) {
++        Ok(())
++    } else {
++        Err(format!("{id}: unknown template pool \"{pool}\""))
++    }
++}
++
++fn worldgen(files: &Files) -> Result<Batch, String> {
++    let structures = files
++        .of(Kind::Structure)
++        .iter()
++        .map(|(id, json)| {
++            let structure =
++                registered::parse_structure(id, json).map_err(|error| describe(id, &error))?;
++            check_biomes(files, id, structure.biomes())?;
++            for pool in structure.pools() {
++                check_pool(files, id, pool)?;
++            }
++            Ok((id.clone(), structure))
++        })
++        .collect::<Result<_, String>>()?;
++    let sets = files
++        .of(Kind::StructureSet)
++        .iter()
++        .map(|(id, json)| {
++            let set =
++                registered::parse_structure_set(json).map_err(|error| describe(id, &error))?;
++            for (structure, _) in &set.structures {
++                if !files.has(Kind::Structure, structure) && !registered::has_structure(structure) {
++                    return Err(format!(
++                        "{id}: \"{structure}\" is not a structure that was registered"
++                    ));
++                }
++            }
++            Ok((id.clone(), set))
++        })
++        .collect::<Result<_, String>>()?;
++    Ok(Batch {
++        structures,
++        sets,
++        biome_tags: biome_tags(files)?,
++    })
++}
++
++impl DatapackManager {
++    /// Registers world generation files for `owner`, all of them or, on an error, none. They stay
++    /// until the server stops, whatever datapacks are reloaded; the same owner can replace its own.
++    pub fn register_worldgen_files(
++        &self,
++        owner: &str,
++        files: Vec<(String, Vec<u8>)>,
++    ) -> Result<(), String> {
++        let files = Files::read(files)?;
++        // Held to the end: a batch is checked against what is registered.
++        let mut owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
++        for key in &files.ids {
++            if let Some(other) = owners.get(key).filter(|other| *other != owner) {
++                return Err(format!("{}: already registered by {other}", key.1));
++            }
++        }
++
++        let mut block_tags = BlockTags::register(&files)?;
++        let processors: Vec<(&String, Arc<[StructureProcessor]>)> = files
++            .of(Kind::ProcessorList)
++            .iter()
++            .map(|(id, json)| {
++                let list = parse_plugin_processor_list(json).map_err(|e| describe(id, &e))?;
++                Ok((id, list))
++            })
++            .collect::<Result<_, String>>()?;
++        let loot_tables: Vec<(&String, DynamicLootTable)> = files
++            .of(Kind::LootTable)
++            .iter()
++            .map(|(id, json)| {
++                let table = loot_table_loader::parse_loot_table(json)
++                    .ok_or_else(|| format!("{id}: not a loot table the server can read"))?;
++                Ok((id, table))
++            })
++            .collect::<Result<_, String>>()?;
++        let pools = pools(&files)?;
++        let batch = worldgen(&files)?;
++
++        block_tags.keep = true;
++        for (id, list) in processors {
++            register_plugin_processor_list(id, list);
++        }
++        for (id, table) in loot_tables {
++            self.register_plugin_loot_table(id.clone(), Arc::new(table));
++        }
++        for (id, bytes) in &files.templates {
++            let bytes = Arc::clone(bytes);
++            global_cache()
++                .register_lazy_template(id, move || StructureTemplate::from_nbt_bytes(&bytes));
++        }
++        for (id, fallback, elements) in pools {
++            register_plugin_template_pool(&id, &fallback, elements);
++        }
++        registered::register(batch);
++        for key in files.ids {
++            owners.insert(key, owner.to_string());
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++#[path = "worldgen_files_tests.rs"]
++mod tests;
+diff --git a/crates/pumpkin-core/src/data/datapack/worldgen_files_tests.rs b/crates/pumpkin-core/src/data/datapack/worldgen_files_tests.rs
+new file mode 100644
+index 000000000..84e1d7f9d
+--- /dev/null
++++ b/crates/pumpkin-core/src/data/datapack/worldgen_files_tests.rs
+@@ -0,0 +1,216 @@
++use pumpkin_data::dimension::Dimension;
++use pumpkin_nbt::NbtCompound;
++use pumpkin_nbt::nbt_compress::write_gzip_compound_tag;
++use pumpkin_nbt::tag::NbtTag;
++use pumpkin_util::world_seed::Seed;
++use pumpkin_world::generation::declared_layer::{AddedFeature, DeclaredLayer, LayerSpec};
++use pumpkin_world::generation::generator::structure_finder::{
++    find_layer_structure, is_layer_structure, structure_ids,
++};
++use pumpkin_world::generation::generator::{VanillaGenerator, WorldGenerator};
++use pumpkin_world::generation::structure::extra::extra_structures_in_chunk;
++use pumpkin_world::generation::structure::template::get_template;
++
++use super::*;
++
++/// A template of one block.
++fn template(block: &str) -> Vec<u8> {
++    let ints = |values: [i32; 3]| NbtTag::List(values.into_iter().map(NbtTag::Int).collect());
++    let mut state = NbtCompound::new();
++    state.put_string("Name", block.to_string());
++    let mut placed = NbtCompound::new();
++    placed.put("pos", ints([0, 0, 0]));
++    placed.put_int("state", 0);
++    let mut root = NbtCompound::new();
++    root.put("size", ints([1, 1, 1]));
++    root.put_list("palette", vec![NbtTag::Compound(state)]);
++    root.put_list("blocks", vec![NbtTag::Compound(placed)]);
++    root.put_list("entities", Vec::new());
++    root.put_int("DataVersion", 4000);
++    let mut bytes = Vec::new();
++    write_gzip_compound_tag(root, &mut bytes).unwrap();
++    bytes
++}
++
++fn file(path: &str, json: &str) -> (String, Vec<u8>) {
++    (path.to_string(), json.as_bytes().to_vec())
++}
++
++fn pack(name: &str) -> Vec<(String, Vec<u8>)> {
++    vec![
++        (
++            format!("data/{name}/structure/tower/base.nbt"),
++            template("minecraft:stone"),
++        ),
++        file(
++            &format!("data/{name}/tags/block/rots.json"),
++            r##"{"values": ["minecraft:stone", "#minecraft:planks", {"id": "nowhere:x", "required": false}]}"##,
++        ),
++        file(
++            &format!("data/{name}/worldgen/processor_list/old.json"),
++            &format!(
++                r##"{{"processors": [{{"processor_type": "minecraft:block_rot", "integrity": 0.9,
++                    "rottable_blocks": "#{name}:rots"}}]}}"##
++            ),
++        ),
++        file(
++            &format!("data/{name}/worldgen/template_pool/tower/start.json"),
++            &format!(
++                r#"{{"fallback": "minecraft:empty", "elements": [{{"weight": 1, "element": {{
++                    "element_type": "minecraft:single_pool_element", "projection": "rigid",
++                    "location": "{name}:tower/base", "processors": "{name}:old"}}}}]}}"#
++            ),
++        ),
++        file(
++            &format!("data/{name}/tags/worldgen/biome/has_tower.json"),
++            r##"{"values": ["#minecraft:is_overworld"]}"##,
++        ),
++        file(
++            &format!("data/{name}/worldgen/structure/tower.json"),
++            &format!(
++                r##"{{"type": "minecraft:jigsaw", "biomes": "#{name}:has_tower",
++                    "step": "surface_structures", "spawn_overrides": {{}},
++                    "start_pool": "{name}:tower/alias", "size": 1,
++                    "start_height": {{"absolute": 0}},
++                    "project_start_to_heightmap": "WORLD_SURFACE_WG",
++                    "max_distance_from_center": 80, "use_expansion_hack": false,
++                    "pool_aliases": [{{"type": "minecraft:direct", "alias": "{name}:tower/alias",
++                        "target": "{name}:tower/start"}}]}}"##
++            ),
++        ),
++        file(
++            &format!("data/{name}/worldgen/structure_set/towers.json"),
++            &format!(
++                r#"{{"structures": [{{"structure": "{name}:tower", "weight": 1}}], "placement": {{
++                    "type": "minecraft:random_spread", "salt": 77, "spacing": 6, "separation": 2}}}}"#
++            ),
++        ),
++        file(
++            &format!("data/{name}/loot_table/chests/tower.json"),
++            r#"{"type": "minecraft:chest", "pools": [{"rolls": 1, "entries": [
++                {"type": "minecraft:item", "name": "minecraft:bread"}]}]}"#,
++        ),
++    ]
++}
++
++#[test]
++fn a_pack_generates_its_structures() {
++    let manager = DatapackManager::new();
++    manager
++        .register_worldgen_files("towers", pack("towerpack"))
++        .unwrap();
++    assert!(get_template("towerpack:tower/base").is_some());
++    assert!(manager.get_loot_table("towerpack:chests/tower").is_some());
++
++    let layer = DeclaredLayer::new(LayerSpec {
++        structure_sets: vec!["towerpack:towers".into()],
++        added_features: vec![AddedFeature {
++            feature: "minecraft:flower_default".into(),
++            step: 9,
++            biomes: vec!["#towerpack:has_tower".into(), "minecraft:desert".into()],
++        }],
++        ..LayerSpec::default()
++    })
++    .unwrap();
++    let generator = Arc::new(VanillaGenerator::new_with_layer(
++        Seed(7),
++        Dimension::OVERWORLD,
++        Arc::new(layer),
++    ));
++    let world = WorldGenerator::Noise(generator.clone());
++    assert!(is_layer_structure(&world, "towerpack:tower"));
++    let ids = structure_ids(&world);
++    assert!(ids.contains(&"towerpack:tower".to_string()));
++    assert!(ids.contains(&"minecraft:igloo".to_string()));
++
++    let origin = pumpkin_util::math::position::BlockPos::new(0, 0, 0);
++    let start = find_layer_structure(&world, "towerpack:tower", origin, 8).unwrap();
++    let shape = &generator.settings.shape;
++    let found = extra_structures_in_chunk(
++        &generator,
++        start.0.x >> 4,
++        start.0.z >> 4,
++        i32::from(shape.min_y),
++        shape.height,
++    );
++    assert_eq!(found.first().map(|found| found.id), Some("towerpack:tower"));
++}
++
++#[test]
++fn a_bad_file_registers_nothing() {
++    let manager = DatapackManager::new();
++    let mut files = pack("brokenpack");
++    files.push(file(
++        "data/brokenpack/worldgen/template_pool/more.json",
++        r#"{"fallback": "minecraft:empty", "elements": [{"weight": 1, "element": {
++            "element_type": "minecraft:single_pool_element", "projection": "rigid",
++            "location": "brokenpack:nothing", "processors": "minecraft:empty"}}]}"#,
++    ));
++    let error = manager
++        .register_worldgen_files("broken", files)
++        .unwrap_err();
++    assert!(error.contains("brokenpack:nothing"), "{error}");
++    assert!(plugin_block_tag("brokenpack:rots").is_none());
++    assert!(!has_processor_list("brokenpack:old"));
++    assert!(!registered::has_structure("brokenpack:tower"));
++    assert!(manager.get_loot_table("brokenpack:chests/tower").is_none());
++}
++
++#[test]
++fn files_belong_to_who_registered_them() {
++    let manager = DatapackManager::new();
++    manager
++        .register_worldgen_files("owner", pack("ownedpack"))
++        .unwrap();
++    manager
++        .register_worldgen_files("owner", pack("ownedpack"))
++        .unwrap();
++    assert!(
++        manager
++            .register_worldgen_files("other", pack("ownedpack"))
++            .is_err()
++    );
++}
++
++#[test]
++fn refuses_what_it_would_get_wrong() {
++    let manager = DatapackManager::new();
++    let processors = |list: &str| {
++        file(
++            "badpack/worldgen/processor_list/a.json",
++            &format!(r#"{{"processors": [{list}]}}"#),
++        )
++    };
++    for bad in [
++        file("data/minecraft/loot_table/a.json", "{}"),
++        file("data/badpack/recipe/a.json", "{}"),
++        file("badpack/structure/a.nbt", "{}"),
++        file(
++            "badpack/tags/block/a.json",
++            r#"{"values": ["minecraft:not_a_block"]}"#,
++        ),
++        file(
++            "badpack/tags/block/a.json",
++            r##"{"values": ["#badpack:a"]}"##,
++        ),
++        processors(
++            r#"{"processor_type": "minecraft:block_ignore", "blocks": [{"Name": "minecraft:not_a_block"}]}"#,
++        ),
++        file(
++            "badpack/worldgen/structure_set/a.json",
++            r#"{"structures": [{"structure": "minecraft:igloo", "weight": 1}], "placement": {
++                "type": "minecraft:random_spread", "salt": 1, "spacing": 6, "separation": 2}}"#,
++        ),
++        file(
++            "badpack/worldgen/structure_set/a.json",
++            r#"{"structures": [], "placement": {"type": "minecraft:concentric_rings", "salt": 1,
++                "distance": 32, "spread": 3, "count": 128}}"#,
++        ),
++    ] {
++        let path = bad.0.clone();
++        assert!(
++            manager.register_worldgen_files("bad", vec![bad]).is_err(),
++            "{path}"
++        );
++    }
++}
+diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
+index 94ac4a780..7812be8cc 100644
+--- a/crates/pumpkin-core/src/world/mod.rs
++++ b/crates/pumpkin-core/src/world/mod.rs
+@@ -59,6 +59,7 @@ pub use spawner::{
+     wandering_trader_spawner,
+ };
+ pub mod stopwatches;
++pub mod structures;
+ pub mod tick_parts;
+ 
+ use crate::block::RandomTickArgs;
+diff --git a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+index 96416ebc5..adeeb530f 100644
+--- a/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
++++ b/crates/pumpkin-core/src/world/spawner/natural_spawner.rs
+@@ -2045,6 +2045,7 @@ mod tests {
+         use pumpkin_world::chunk::ChunkStructureBounds;
+ 
+         let fortress = [ChunkStructureBounds {
++            added: None,
+             structure: StructureKeys::Fortress,
+             spawn_overrides: Structure::get(&StructureKeys::Fortress).spawn_overrides,
+             bounding_box: BlockBox::new(0, 40, 0, 31, 80, 31),
+@@ -2094,6 +2095,7 @@ mod tests {
+ 
+         // Ancient City full bounds suppresses monster spawning with an empty slice (not None).
+         let ancient_city = [ChunkStructureBounds {
++            added: None,
+             structure: StructureKeys::AncientCity,
+             spawn_overrides: Structure::get(&StructureKeys::AncientCity).spawn_overrides,
+             bounding_box: BlockBox::new(0, -50, 0, 15, -20, 15),
+@@ -2109,6 +2111,7 @@ mod tests {
+ 
+         // Swamp hut piece overrides both monster (witch) and creature (cat).
+         let swamp_hut = [ChunkStructureBounds {
++            added: None,
+             structure: StructureKeys::SwampHut,
+             spawn_overrides: Structure::get(&StructureKeys::SwampHut).spawn_overrides,
+             bounding_box: BlockBox::new(0, 60, 0, 10, 70, 10),
+diff --git a/crates/pumpkin-core/src/world/structures.rs b/crates/pumpkin-core/src/world/structures.rs
+new file mode 100644
+index 000000000..b67821f25
+--- /dev/null
++++ b/crates/pumpkin-core/src/world/structures.rs
+@@ -0,0 +1,46 @@
++//! Where the structures of a world are.
++
++use pumpkin_data::structures::StructureKeys;
++use pumpkin_util::math::position::BlockPos;
++use pumpkin_world::generation::generator::structure_finder::{
++    StructuresPending, find_layer_structure, find_nearest_of, is_layer_structure, structure_ids,
++};
++
++use super::World;
++
++/// The maximum structure search radius in chunk regions, matching vanilla's
++/// `findNearestMapStructure` call in `LocateCommand`.
++pub(crate) const STRUCTURE_SEARCH_RADIUS: i32 = 100;
++
++/// The search radius, in cells of the placement grid, for a structure of the world's layer. Smaller
++/// than vanilla's because a set can hold dozens of structures, and every cell builds one.
++pub(crate) const LAYER_STRUCTURE_SEARCH_RADIUS: i32 = 24;
++
++impl World {
++    /// The ids of the structures that can start in this world.
++    #[must_use]
++    pub fn structure_ids(&self) -> Vec<String> {
++        structure_ids(&self.level.world_gen.load_full())
++    }
++
++    /// The nearest start of the structure, of the game or of the world's layer, without generating
++    /// a chunk. Heavy: not for the tick.
++    pub fn find_structure(&self, id: &str, origin: BlockPos) -> Result<Option<BlockPos>, String> {
++        let world_gen = self.level.world_gen.load_full();
++        if is_layer_structure(&world_gen, id) {
++            return Ok(find_layer_structure(
++                &world_gen,
++                id,
++                origin,
++                LAYER_STRUCTURE_SEARCH_RADIUS,
++            ));
++        }
++        let key = StructureKeys::from_name(id.strip_prefix("minecraft:").unwrap_or(id))
++            .ok_or_else(|| format!("this world has no structure \"{id}\""))?;
++        find_nearest_of(origin, &[key], STRUCTURE_SEARCH_RADIUS, &world_gen)
++            .map(|found| found.map(|(pos, _)| pos))
++            .map_err(|StructuresPending| {
++                "the positions of the strongholds are still being calculated".to_string()
++            })
++    }
++}
+diff --git a/crates/pumpkin-data/src/biome_extra.rs b/crates/pumpkin-data/src/biome_extra.rs
+index 794ef0f1d..6bac8126a 100644
+--- a/crates/pumpkin-data/src/biome_extra.rs
++++ b/crates/pumpkin-data/src/biome_extra.rs
+@@ -119,6 +119,40 @@ pub fn register(def: ExtraBiome) -> Result<(), ExtraBiomeError> {
+     Ok(())
+ }
+ 
++/// Registers an extra biome whose registry id is already known, as one added while the server runs.
++/// Does nothing if it is registered with that id.
++///
++/// # Errors
++/// As [`assign_ids`].
++pub fn register_as(def: ExtraBiome, id: u8) -> Result<(), ExtraBiomeError> {
++    let mut entries = entries();
++    let name = def.name.clone();
++    if id >= FIRST_RESERVED_ID {
++        return Err(ExtraBiomeError::IdOverflow(name));
++    }
++    let known = entries.iter().position(|entry| entry.def.name == name);
++    if let Some(old) = known.and_then(|index| entries[index].id) {
++        return if old == id {
++            Ok(())
++        } else {
++            Err(ExtraBiomeError::IdChanged { name, old, new: id })
++        };
++    }
++    if Biome::from_id(id).is_some() || entries.iter().any(|entry| entry.id == Some(id)) {
++        return Err(ExtraBiomeError::IdCollision { name, id });
++    }
++    let index = known.unwrap_or_else(|| {
++        entries.push(Entry {
++            def: def.clone(),
++            id: None,
++        });
++        entries.len() - 1
++    });
++    entries[index].def = def;
++    publish(&mut entries[index], id);
++    Ok(())
++}
++
+ /// Names of every registered extra biome, in registration order.
+ #[must_use]
+ pub fn pending_names() -> Vec<String> {
+@@ -207,15 +241,20 @@ pub fn assign_ids(raw_id: impl Fn(&str) -> Option<u32>) -> Result<(), ExtraBiome
+     }
+     for (entry, id) in entries.iter_mut().zip(resolved) {
+         if entry.id.is_none() {
+-            let biome = Box::leak(Box::new(build_biome(id, &entry.def)));
+-            BEHAVIOUR_BY_ID[usize::from(id)].store(entry.def.behaviour.id, Ordering::Release);
+-            EXTRA_BY_ID[usize::from(id)].store(biome, Ordering::Release);
+-            entry.id = Some(id);
++            publish(entry, id);
+         }
+     }
+     Ok(())
+ }
+ 
++/// Lets the lock-free readers see the biome of `entry` under `id`.
++fn publish(entry: &mut Entry, id: u8) {
++    let biome = Box::leak(Box::new(build_biome(id, &entry.def)));
++    BEHAVIOUR_BY_ID[usize::from(id)].store(entry.def.behaviour.id, Ordering::Release);
++    EXTRA_BY_ID[usize::from(id)].store(biome, Ordering::Release);
++    entry.id = Some(id);
++}
++
+ /// Resolves a biome by id: vanilla first, then the extra table.
+ #[must_use]
+ pub fn by_id(id: u8) -> Option<&'static Biome> {
+diff --git a/crates/pumpkin-plugin-wit/v0.2/server.wit b/crates/pumpkin-plugin-wit/v0.2/server.wit
+index 83948554b..3c46e6d45 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/server.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/server.wit
+@@ -3,7 +3,7 @@ interface server {
+     use item-stack.{item-stack};
+     use player.{player, ban-player-options, ban-ip-options, server-link, known-server-link, server-link-label};
+     use common.{game-mode, block-pos};
+-    use %world.{%world, entity, generator-phases, worldgen-layer};
++    use %world.{%world, entity, generator-phases, layer-builder};
+     use text.{text-component};
+     use uuid.{uuid};
+     use recipe.{recipe-manager, book-recipe};
+@@ -34,6 +34,15 @@ interface server {
+         foliage-color: option<u32>,
+     }
+ 
++    /// A mob that spawns in a biome.
++    record biome-spawn {
++        entity: string,
++        /// Against the other mobs of the same category.
++        weight: u32,
++        min-count: u32,
++        max-count: u32,
++    }
++
+     /// Represents an operator entry in the ops configuration.
+     record op-entry {
+         uuid: uuid,
+@@ -227,8 +236,8 @@ interface server {
+     variant world-generator-source {
+         /// As in `create-world-with-worker`.
+         worker(tuple<list<u8>, list<u8>, generator-phases>),
+-        /// The terrain of the game with this over it, as in `world.set-worldgen-layer`.
+-        layer(worldgen-layer),
++        /// The terrain of the game with this over it, as in `world.set-built-layer`.
++        layer(layer-builder),
+     }
+ 
+     record world-generator-info {
+@@ -718,6 +727,26 @@ interface server {
+         @since(version = 0.2.1)
+         register-custom-biome: func(config: custom-biome-config) -> result<u8, string>;
+ 
++        /// Registers a biome for the worldgen layers and the structures of plugins. It has the
++        /// caves, ores and plants of `base`, a biome of the game, is in the biome tags `base` is
++        /// in, and has the mobs of `base` unless given its own. It is part of the game until the
++        /// server stops: asking again gives the same id, changes the colors if no player has joined
++        /// yet, and keeps the rest. Up to about 150 fit. Otherwise as `register-custom-biome`.
++        register-worldgen-biome: func(config: custom-biome-config, base: string, spawns: option<list<biome-spawn>>) -> result<u8, string>;
++
++        /// Registers world generation files as a datapack has them, for a `layer-builder` to use.
++        /// Each has its datapack path, such as `data/my-pack/worldgen/structure/tower.json`. These
++        /// kinds are read: `structure/*.nbt`, `worldgen/template_pool`, `worldgen/processor_list`,
++        /// `worldgen/structure` (jigsaw), `worldgen/structure_set` (random spread), `loot_table`,
++        /// `tags/block` (known to processor lists) and `tags/worldgen/biome`.
++        ///
++        /// All are registered or, if one is wrong or names something that does not exist, none. Give
++        /// files that name each other in one call. Structure templates are only parsed when the
++        /// first world needs them. Files stay until the server stops, and only the plugin that gave
++        /// a file can replace it, for the worlds that get a layer after that. Nothing of the game
++        /// can be replaced.
++        register-worldgen-files: async func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
++
+         /// Returns the numeric network biome ID (`u8`) for any vanilla or registered custom biome ID.
+         @since(version = 0.2.1)
+         get-biome-raw-id: func(id: string) -> option<u8>;
+diff --git a/crates/pumpkin-plugin-wit/v0.2/world.wit b/crates/pumpkin-plugin-wit/v0.2/world.wit
+index 85a74f693..3b48f3fb6 100644
+--- a/crates/pumpkin-plugin-wit/v0.2/world.wit
++++ b/crates/pumpkin-plugin-wit/v0.2/world.wit
+@@ -1340,6 +1340,23 @@ interface %world {
+         @since(version = 0.2.1)
+         set-worldgen-layer: async func(layer: worldgen-layer) -> result<_, string>;
+ 
++        /// `set-worldgen-layer` with what a `layer-builder` adds to the layer. The builder can be
++        /// used again, for another world.
++        set-built-layer: async func(layer: borrow<layer-builder>) -> result<_, string>;
++
++        /// The ids of the structures that can start in this world: those of the game and those of
++        /// its layer.
++        get-structure-ids: func() -> list<string>;
++
++        /// The nearest start of a structure, without generating a chunk. Looks as far as
++        /// `/locate structure`. Takes long when there is none near: do not ask every tick. Fails on
++        /// an id this world does not have, and on strongholds until the server knows where they are.
++        find-structure: async func(id: string, origin: block-pos) -> result<option<block-pos>, string>;
++
++        /// The structures that reach into a chunk, each with the pieces that do. `none` if the
++        /// chunk is not loaded.
++        get-chunk-structures: async func(x: s32, z: s32) -> option<list<chunk-structure>>;
++
+         /// Sets a namespaced custom data value on this world.
+         set-custom-data: func(namespace: string, key: string, value: nbt-tree);
+         /// Returns a namespaced custom data value from this world, if set.
+@@ -1492,6 +1509,36 @@ interface %world {
+         removed-features: list<removed-features>,
+     }
+ 
++    /// A box of blocks; both corners are part of it.
++    record block-box {
++        min: block-pos,
++        max: block-pos,
++    }
++
++    record chunk-structure {
++        id: string,
++        /// The whole structure, which can reach into other chunks.
++        bounds: block-box,
++        /// Those that reach into the chunk. None if only the ground the structure levels around
++        /// itself does.
++        pieces: list<block-box>,
++    }
++
++    /// A worldgen layer that also adds to the world.
++    resource layer-builder {
++        /// Starts from what the layer takes away or changes.
++        constructor(layer: worldgen-layer);
++
++        /// Generates the structures of a set registered with `server.register-worldgen-files`. The
++        /// order the sets are added in is part of the world: keep it.
++        add-structure-set: func(id: string);
++
++        /// Grows a placed feature of the game, in the generation step given (0..=10, vegetation is
++        /// 9), in these biomes, on top of what they have. Tags of biomes start with `#`. The order
++        /// features are added in is part of the world: keep it.
++        add-feature: func(feature: string, step: u8, biomes: list<string>);
++    }
++
+     /// Phases a worldgen overlay runs in, after the world's base generator.
+     @since(version = 0.2.1)
+     flags overlay-phases {
+diff --git a/crates/pumpkin-wasm-host/src/lib.rs b/crates/pumpkin-wasm-host/src/lib.rs
+index 34ba03bec..9daf66ca2 100644
+--- a/crates/pumpkin-wasm-host/src/lib.rs
++++ b/crates/pumpkin-wasm-host/src/lib.rs
+@@ -916,6 +916,9 @@ mod resource_with {
+     impl FromResource for plugin::world::Chunk {
+         type Internal = (Arc<World>, Weak<pumpkin_world::chunk::ChunkData>);
+     }
++    impl FromResource for plugin::world::LayerBuilder {
++        type Internal = crate::world::PluginLayer;
++    }
+     impl FromResource for plugin::world::WorldBorder {
+         type Internal = Arc<World>;
+     }
+diff --git a/crates/pumpkin-wasm-host/src/server.rs b/crates/pumpkin-wasm-host/src/server.rs
+index e135109d0..71a228b2f 100644
+--- a/crates/pumpkin-wasm-host/src/server.rs
++++ b/crates/pumpkin-wasm-host/src/server.rs
+@@ -881,84 +881,19 @@ impl pumpkin::plugin::server::HostServer for PluginHostState {
+         config: pumpkin::plugin::server::CustomBiomeConfig,
+     ) -> wasmtime::Result<Result<u8, String>> {
+         let server = self.require_server()?;
+-        let id = config.id.trim().to_string();
+-        if id.len() > i16::MAX as usize {
+-            return Ok(Err(
+-                "custom biome ID is too long to send to clients".to_string()
+-            ));
+-        }
+-        let Some((namespace, _)) = id.split_once(':').filter(|(namespace, path)| {
+-            !namespace.is_empty()
+-                && !path.is_empty()
+-                && pumpkin_util::identifier::Identifier::is_valid_namespace(namespace)
+-                && pumpkin_util::identifier::Identifier::is_valid_path(path)
+-        }) else {
+-            return Ok(Err(
+-                "custom biome ID must be a valid namespaced ID (e.g. \"myplugin:crimson_highlands\")"
+-                    .to_string(),
+-            ));
+-        };
+-        if namespace == "minecraft" {
+-            return Ok(Err(
+-                "custom biome ID cannot use the \"minecraft\" namespace".to_string(),
+-            ));
+-        }
+-
+-        let fmt_hex = |rgb: u32| format!("#{:06x}", rgb & 0x00FF_FFFF);
+-
+-        let mut effects = pumpkin_nbt::compound::NbtCompound::new();
+-        effects.put_string("water_color", fmt_hex(config.water_color));
+-        if let Some(grass) = config.grass_color {
+-            effects.put_string("grass_color", fmt_hex(grass));
+-        }
+-        if let Some(foliage) = config.foliage_color {
+-            effects.put_string("foliage_color", fmt_hex(foliage));
+-        }
+-
+-        let mut attributes = pumpkin_nbt::compound::NbtCompound::new();
+-        attributes.put_string("minecraft:visual/sky_color", fmt_hex(config.sky_color));
+-        if let Some(fog) = config.fog_color {
+-            attributes.put_string("minecraft:visual/fog_color", fmt_hex(fog));
+-        }
+-        if let Some(water_fog) = config.water_fog_color {
+-            attributes.put_string("minecraft:visual/water_fog_color", fmt_hex(water_fog));
+-        }
+-
+-        let mut root = pumpkin_nbt::compound::NbtCompound::new();
+-        root.put_double("temperature", f64::from(config.temperature));
+-        root.put_double("downfall", f64::from(config.downfall));
+-        root.put_bool("has_precipitation", config.has_precipitation);
+-        root.put_compound("effects", effects);
+-        root.put_compound("attributes", attributes);
+-        root.put_list("carvers", Vec::new());
+-        root.put_list("features", Vec::new());
+-
+-        let nbt_bytes = pumpkin_nbt::Nbt::from(root)
+-            .write_unnamed()
+-            .to_vec()
+-            .into_boxed_slice();
+-
+         // Chunks store biomes as `u8`, so the registry cannot grow past 256 entries.
+-        let raw_id = server.datapack_manager.register_dynamic_registry_entry(
+-            "minecraft:worldgen/biome",
+-            id,
+-            nbt_bytes,
+-            u32::from(u8::MAX),
+-        );
+-        let raw_id = match raw_id {
+-            Ok(raw_id) => u8::try_from(raw_id).ok(),
+-            // Clients only receive registries once, during configuration.
+-            Err(RegisterEntryError::SentToClient) => {
+-                return Ok(Err(
+-                    "custom biomes must be registered before any player joins".to_string(),
+-                ));
+-            }
+-            Err(RegisterEntryError::RawIdLimit) => None,
+-        };
+-        let Some(raw_id) = raw_id else {
+-            return Ok(Err("biome registry is full (256 biomes)".to_string()));
+-        };
+-        Ok(Ok(raw_id))
++        Ok(register_biome(server, &config, u8::MAX).map_err(BiomeRefused::describe))
++    }
++
++    fn register_worldgen_biome(
++        &mut self,
++        _rep: Resource<Server>,
++        config: pumpkin::plugin::server::CustomBiomeConfig,
++        base: String,
++        spawns: Option<Vec<pumpkin::plugin::server::BiomeSpawn>>,
++    ) -> wasmtime::Result<Result<u8, String>> {
++        let server = self.require_server()?;
++        Ok(register_worldgen_biome(server, &config, &base, spawns))
+     }
+ 
+     fn get_biome_raw_id(
+@@ -1557,13 +1492,29 @@ impl pumpkin::plugin::server::HostServerWithStore<PluginHostState> for HasSelf<P
+     ) -> wasmtime::Result<Result<(), String>> {
+         let context = accessor.own_context()?;
+         let cache_dir = accessor.with(|mut host| host.get().cache_dir.clone());
++        let source = crate::world_options::GeneratorSource::take(accessor, source)?;
+         run_blocking(accessor, move || {
+-            let build = crate::world_options::from_wit_source(source, cache_dir)?;
++            let build = crate::world_options::from_source(source, cache_dir)?;
+             context.register_generator(&name, version, game_rules, build)
+         })
+         .await
+     }
+ 
++    async fn register_worldgen_files(
++        accessor: &Accessor<PluginHostState, Self>,
++        _rep: Resource<Server>,
++        files: Vec<(String, Vec<u8>)>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let server = accessor.server()?;
++        let owner = accessor.with(|mut host| host.get().name.clone()).unwrap_or_default();
++        run_blocking(accessor, move || {
++            server
++                .datapack_manager
++                .register_worldgen_files(&owner, files)
++        })
++        .await
++    }
++
+     async fn unload_world(
+         accessor: &Accessor<PluginHostState, Self>,
+         _rep: Resource<Server>,
+@@ -2336,3 +2287,219 @@ mod tests {
+         );
+     }
+ }
++
++enum BiomeRefused {
++    Invalid(&'static str),
++    /// Clients only receive registries once, during configuration.
++    SentToClient,
++    Full,
++}
++
++impl BiomeRefused {
++    fn describe(self) -> String {
++        match self {
++            Self::Invalid(why) => why,
++            Self::SentToClient => "custom biomes must be registered before any player joins",
++            Self::Full => "there is no room for another biome",
++        }
++        .to_string()
++    }
++}
++
++/// Puts the biome in the registry the clients get, with an id of `last_id` at most.
++fn register_biome(
++    server: &pumpkin_core::server::Server,
++    config: &pumpkin::plugin::server::CustomBiomeConfig,
++    last_id: u8,
++) -> Result<u8, BiomeRefused> {
++    let id = config.id.trim().to_string();
++    if id.len() > i16::MAX as usize {
++        return Err(BiomeRefused::Invalid(
++            "custom biome ID is too long to send to clients",
++        ));
++    }
++    let Some((namespace, _)) = id.split_once(':').filter(|(namespace, path)| {
++        !namespace.is_empty()
++            && !path.is_empty()
++            && pumpkin_util::identifier::Identifier::is_valid_namespace(namespace)
++            && pumpkin_util::identifier::Identifier::is_valid_path(path)
++    }) else {
++        return Err(BiomeRefused::Invalid(
++            "custom biome ID must be a valid namespaced ID (e.g. \"myplugin:crimson_highlands\")",
++        ));
++    };
++    if namespace == "minecraft" {
++        return Err(BiomeRefused::Invalid(
++            "custom biome ID cannot use the \"minecraft\" namespace",
++        ));
++    }
++
++    let fmt_hex = |rgb: u32| format!("#{:06x}", rgb & 0x00FF_FFFF);
++
++    let mut effects = pumpkin_nbt::compound::NbtCompound::new();
++    effects.put_string("water_color", fmt_hex(config.water_color));
++    if let Some(grass) = config.grass_color {
++        effects.put_string("grass_color", fmt_hex(grass));
++    }
++    if let Some(foliage) = config.foliage_color {
++        effects.put_string("foliage_color", fmt_hex(foliage));
++    }
++
++    let mut attributes = pumpkin_nbt::compound::NbtCompound::new();
++    attributes.put_string("minecraft:visual/sky_color", fmt_hex(config.sky_color));
++    if let Some(fog) = config.fog_color {
++        attributes.put_string("minecraft:visual/fog_color", fmt_hex(fog));
++    }
++    if let Some(water_fog) = config.water_fog_color {
++        attributes.put_string("minecraft:visual/water_fog_color", fmt_hex(water_fog));
++    }
++
++    let mut root = pumpkin_nbt::compound::NbtCompound::new();
++    root.put_double("temperature", f64::from(config.temperature));
++    root.put_double("downfall", f64::from(config.downfall));
++    root.put_bool("has_precipitation", config.has_precipitation);
++    root.put_compound("effects", effects);
++    root.put_compound("attributes", attributes);
++    root.put_list("carvers", Vec::new());
++    root.put_list("features", Vec::new());
++
++    let nbt_bytes = pumpkin_nbt::Nbt::from(root)
++        .write_unnamed()
++        .to_vec()
++        .into_boxed_slice();
++
++    let raw_id = server.datapack_manager.register_dynamic_registry_entry(
++        "minecraft:worldgen/biome",
++        id,
++        nbt_bytes,
++        u32::from(last_id),
++    );
++    match raw_id {
++        Ok(raw_id) => u8::try_from(raw_id).map_err(|_| BiomeRefused::Full),
++        Err(RegisterEntryError::SentToClient) => Err(BiomeRefused::SentToClient),
++        Err(RegisterEntryError::RawIdLimit) => Err(BiomeRefused::Full),
++    }
++}
++
++/// Registers a biome the generator knows too: it generates like `base`.
++fn register_worldgen_biome(
++    server: &pumpkin_core::server::Server,
++    config: &pumpkin::plugin::server::CustomBiomeConfig,
++    base: &str,
++    spawns: Option<Vec<pumpkin::plugin::server::BiomeSpawn>>,
++) -> Result<u8, String> {
++    use pumpkin_data::biome::Biome;
++    use pumpkin_data::biome_extra::{self, ExtraBiome, FIRST_RESERVED_ID};
++    use pumpkin_util::biome::{TemperatureModifier, Weather};
++
++    let base = base.trim();
++    let behaviour = Biome::from_name(base.strip_prefix("minecraft:").unwrap_or(base))
++        .ok_or_else(|| format!("\"{base}\" is not a biome of the game"))?;
++    let spawners = match spawns {
++        Some(spawns) => plugin_spawns(spawns)?,
++        None => spawns_of(behaviour),
++    };
++
++    let name = config.id.trim();
++    let known = biome_extra::by_name(name).map(|biome| biome.id);
++    let id = match register_biome(server, config, FIRST_RESERVED_ID - 1) {
++        // A plugin that was reloaded asks for its biomes again.
++        Err(BiomeRefused::SentToClient) if known.is_some() => known.unwrap_or_default(),
++        result => result.map_err(BiomeRefused::describe)?,
++    };
++    if known.is_some() {
++        return Ok(id);
++    }
++    biome_extra::register_as(
++        ExtraBiome {
++            name: name.to_string(),
++            behaviour,
++            weather: Weather::new(
++                config.has_precipitation,
++                config.temperature,
++                TemperatureModifier::None,
++                config.downfall,
++            ),
++            spawners,
++        },
++        id,
++    )
++    .map_err(|error| error.to_string())?;
++    Ok(id)
++}
++
++fn plugin_spawns(
++    spawns: Vec<pumpkin::plugin::server::BiomeSpawn>,
++) -> Result<pumpkin_data::biome_extra::OwnedSpawnGroups, String> {
++    use pumpkin_data::biome_extra::{OwnedSpawnGroups, OwnedSpawner};
++    use pumpkin_data::entity::{EntityType, MobCategory};
++
++    let mut groups = OwnedSpawnGroups::default();
++    for spawn in spawns {
++        let entity = EntityType::from_name(&spawn.entity)
++            .ok_or_else(|| format!("unknown entity \"{}\"", spawn.entity))?;
++        let count = |count: u32| i32::try_from(count).ok().filter(|count| *count > 0);
++        let (Some(min_count), Some(max_count), Ok(weight)) = (
++            count(spawn.min_count),
++            count(spawn.max_count),
++            i32::try_from(spawn.weight),
++        ) else {
++            return Err(format!("\"{}\" has an invalid count", spawn.entity));
++        };
++        if min_count > max_count {
++            return Err(format!("\"{}\" has an invalid count", spawn.entity));
++        }
++        let category = entity.category;
++        let group = if *category == MobCategory::MONSTER {
++            &mut groups.monster
++        } else if *category == MobCategory::CREATURE {
++            &mut groups.creature
++        } else if *category == MobCategory::AMBIENT {
++            &mut groups.ambient
++        } else if *category == MobCategory::WATER_CREATURE {
++            &mut groups.water_creature
++        } else if *category == MobCategory::WATER_AMBIENT {
++            &mut groups.water_ambient
++        } else if *category == MobCategory::UNDERGROUND_WATER_CREATURE {
++            &mut groups.underground_water_creature
++        } else if *category == MobCategory::AXOLOTLS {
++            &mut groups.axolotls
++        } else {
++            return Err(format!("\"{}\" does not spawn on its own", spawn.entity));
++        };
++        group.push(OwnedSpawner {
++            entity: format!("minecraft:{}", entity.resource_name),
++            min_count,
++            max_count,
++            weight,
++        });
++    }
++    Ok(groups)
++}
++
++fn spawns_of(
++    biome: &pumpkin_data::biome::Biome,
++) -> pumpkin_data::biome_extra::OwnedSpawnGroups {
++    use pumpkin_data::biome_extra::{OwnedSpawnGroups, OwnedSpawner};
++    let owned = |list: &[pumpkin_data::biome::Spawner]| {
++        list.iter()
++            .map(|spawner| OwnedSpawner {
++                entity: spawner.r#type.to_string(),
++                min_count: spawner.min_count,
++                max_count: spawner.max_count,
++                weight: spawner.weight,
++            })
++            .collect()
++    };
++    let groups = &biome.spawners;
++    OwnedSpawnGroups {
++        monster: owned(groups.monster),
++        creature: owned(groups.creature),
++        ambient: owned(groups.ambient),
++        water_creature: owned(groups.water_creature),
++        water_ambient: owned(groups.water_ambient),
++        underground_water_creature: owned(groups.underground_water_creature),
++        axolotls: owned(groups.axolotls),
++        misc: owned(groups.misc),
++    }
++}
+diff --git a/crates/pumpkin-wasm-host/src/world.rs b/crates/pumpkin-wasm-host/src/world.rs
+index 91f91821d..9057bdbb6 100644
+--- a/crates/pumpkin-wasm-host/src/world.rs
++++ b/crates/pumpkin-wasm-host/src/world.rs
+@@ -29,7 +29,7 @@ use crate::pumpkin::plugin::world::{
+     RayTraceEntityResult as WitRayTraceEntityResult, SavedChunk, SavedSection, WorldBorder as WitWorldBorder,
+     WorldSpawnLocation as WitWorldSpawnLocation,
+ };
+-use crate::pumpkin::{self, plugin::world::World};
++use crate::pumpkin::{self, plugin::world::{LayerBuilder, World}};
+ use crate::state::PluginHostState;
+ use pumpkin_core::block::entities::banner::BannerBlockEntity as InternalBannerBlockEntity;
+ use pumpkin_core::block::entities::barrel::BarrelBlockEntity as InternalBarrelBlockEntity;
+@@ -910,6 +910,10 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
+         Ok(())
+     }
+ 
++    fn get_structure_ids(&mut self, world: Resource<World>) -> wasmtime::Result<Vec<String>> {
++        Ok(self.get(&world)?.structure_ids())
++    }
++
+     fn get_force_loaded_chunks(
+         &mut self,
+         world: Resource<World>,
+@@ -2028,7 +2032,69 @@ impl pumpkin::plugin::world::HostWorldWithStore<PluginHostState> for HasSelf<Plu
+         layer: pumpkin::plugin::world::WorldgenLayer,
+     ) -> wasmtime::Result<Result<(), String>> {
+         let world = accessor.with(|mut host| world_from_state(host.get(), &world))?;
+-        run_blocking(accessor, move || apply_worldgen_layer(&world, layer)).await
++        run_blocking(accessor, move || {
++            apply_worldgen_layer(&world, convert_worldgen_layer(layer))
++        })
++        .await
++    }
++
++    async fn set_built_layer(
++        accessor: &Accessor<PluginHostState, Self>,
++        world: Resource<World>,
++        layer: Resource<LayerBuilder>,
++    ) -> wasmtime::Result<Result<(), String>> {
++        let world = accessor.with(|mut host| world_from_state(host.get(), &world))?;
++        let layer = accessor.get_res(&layer)?;
++        run_blocking(accessor, move || {
++            let spec = layer.lock_ignore_poison().clone();
++            apply_worldgen_layer(&world, spec)
++        })
++        .await
++    }
++
++    async fn find_structure(
++        accessor: &Accessor<PluginHostState, Self>,
++        world: Resource<World>,
++        id: String,
++        origin: WitBlockPos,
++    ) -> wasmtime::Result<Result<Option<WitBlockPos>, String>> {
++        let world = accessor.with(|mut host| world_from_state(host.get(), &world))?;
++        let origin = BlockPos::new(origin.x, origin.y, origin.z);
++        run_blocking(accessor, move || {
++            let found = world.find_structure(&id, origin)?;
++            Ok(found.map(to_wit_block_pos))
++        })
++        .await
++    }
++
++    async fn get_chunk_structures(
++        accessor: &Accessor<PluginHostState, Self>,
++        world: Resource<World>,
++        x: i32,
++        z: i32,
++    ) -> wasmtime::Result<Option<Vec<pumpkin::plugin::world::ChunkStructure>>> {
++        let world = accessor.with(|mut host| world_from_state(host.get(), &world))?;
++        // The first question about a chunk read from disk works its structures out again.
++        run_blocking(accessor, move || {
++            let chunk = world
++                .level
++                .loaded_chunks
++                .get(&pumpkin_util::math::vector2::Vector2::new(x, z))
++                .map(|chunk| Arc::clone(chunk.value()))?;
++            let found = world.level.populate_structure_spawn_bounds(&chunk);
++            Some(
++                found
++                    .bounds
++                    .iter()
++                    .map(|structure| pumpkin::plugin::world::ChunkStructure {
++                        id: structure.id(),
++                        bounds: to_wit_block_box(&structure.bounding_box),
++                        pieces: structure.pieces.iter().map(to_wit_block_box).collect(),
++                    })
++                    .collect(),
++            )
++        })
++        .await
+     }
+ 
+     async fn add_worldgen_worker(
+@@ -3814,14 +3880,74 @@ fn convert_worldgen_layer(
+             .into_iter()
+             .map(|entry| (entry.biome, entry.step))
+             .collect(),
++        structure_sets: Vec::new(),
++        added_features: Vec::new(),
+     }
+ }
+ 
+-pub(crate) fn declared_layer(
+-    layer: pumpkin::plugin::world::WorldgenLayer,
+-) -> Result<Arc<pumpkin_world::generation::declared_layer::DeclaredLayer>, String> {
+-    use pumpkin_world::generation::declared_layer::DeclaredLayer;
+-    DeclaredLayer::new(convert_worldgen_layer(layer)).map(Arc::new)
++/// A `layer-builder` of a plugin.
++pub type PluginLayer = Arc<std::sync::Mutex<pumpkin_world::generation::declared_layer::LayerSpec>>;
++
++const fn to_wit_block_pos(pos: BlockPos) -> WitBlockPos {
++    WitBlockPos {
++        x: pos.0.x,
++        y: pos.0.y,
++        z: pos.0.z,
++    }
++}
++
++const fn to_wit_block_box(
++    block_box: &pumpkin_util::math::block_box::BlockBox,
++) -> pumpkin::plugin::world::BlockBox {
++    pumpkin::plugin::world::BlockBox {
++        min: to_wit_block_pos(BlockPos(block_box.min)),
++        max: to_wit_block_pos(BlockPos(block_box.max)),
++    }
++}
++
++impl pumpkin::plugin::world::HostLayerBuilder for PluginHostState {
++    fn new(
++        &mut self,
++        layer: pumpkin::plugin::world::WorldgenLayer,
++    ) -> wasmtime::Result<Resource<LayerBuilder>> {
++        self.add(Arc::new(std::sync::Mutex::new(convert_worldgen_layer(
++            layer,
++        ))))
++    }
++
++    fn add_structure_set(
++        &mut self,
++        builder: Resource<LayerBuilder>,
++        id: String,
++    ) -> wasmtime::Result<()> {
++        let builder = self.get(&builder)?;
++        builder.lock_ignore_poison().structure_sets.push(id);
++        Ok(())
++    }
++
++    fn add_feature(
++        &mut self,
++        builder: Resource<LayerBuilder>,
++        feature: String,
++        step: u8,
++        biomes: Vec<String>,
++    ) -> wasmtime::Result<()> {
++        use pumpkin_world::generation::declared_layer::AddedFeature;
++        let builder = self.get(&builder)?;
++        builder
++            .lock_ignore_poison()
++            .added_features
++            .push(AddedFeature {
++                feature,
++                step,
++                biomes,
++            });
++        Ok(())
++    }
++
++    fn drop(&mut self, builder: Resource<LayerBuilder>) -> wasmtime::Result<()> {
++        self.drop(builder)
++    }
+ }
+ 
+ fn with_layer(
+@@ -3857,8 +3983,9 @@ pub(crate) fn layered_generator(
+ /// Swaps the world's base generator for the vanilla one with the layer on top.
+ fn apply_worldgen_layer(
+     world: &pumpkin_core::world::World,
+-    layer: pumpkin::plugin::world::WorldgenLayer,
++    layer: pumpkin_world::generation::declared_layer::LayerSpec,
+ ) -> Result<(), String> {
++    use pumpkin_world::generation::declared_layer::DeclaredLayer;
+     use pumpkin_world::generation::generator::WorldGenerator;
+ 
+     const REFUSED: &str = "flat worlds and custom generators can't take a worldgen layer";
+@@ -3868,7 +3995,7 @@ fn apply_worldgen_layer(
+         _ => false,
+     };
+ 
+-    let layer = declared_layer(layer)?;
++    let layer = Arc::new(DeclaredLayer::new(layer)?);
+     if !takes_layer(&world.level.world_gen()) {
+         return Err(REFUSED.to_string());
+     }
+diff --git a/crates/pumpkin-wasm-host/src/world_options.rs b/crates/pumpkin-wasm-host/src/world_options.rs
+index adc8208af..3ee66806e 100644
+--- a/crates/pumpkin-wasm-host/src/world_options.rs
++++ b/crates/pumpkin-wasm-host/src/world_options.rs
+@@ -9,13 +9,17 @@ use pumpkin_core::server::world_options::{
+     WorldOptions, WorldPlace, WorldTerrain, flat_terrain, normal_terrain, single_biome_terrain,
+ };
+ use pumpkin_data::dimension::Dimension;
++use pumpkin_world::generation::declared_layer::DeclaredLayer;
+ use pumpkin_world::generation::generator::WorldGenerator;
++use wasmtime::component::{Accessor, HasSelf};
+ 
+ use crate::pumpkin::plugin::server::{
+     ChunkFormat as WitChunkFormat, SavedWorld as WitSavedWorld,
+     WorldGeneratorSource as WitGeneratorSource, WorldOptions as WitWorldOptions,
+     WorldPlace as WitWorldPlace, WorldTerrain as WitWorldTerrain,
+ };
++use crate::state::PluginHostState;
++use crate::{AccessorExt, LockIgnorePoison};
+ 
+ /// Builds a generator from the one a world would have.
+ pub(crate) type Build =
+@@ -81,13 +85,33 @@ pub(crate) fn from_wit_options(
+     })
+ }
+ 
++/// What makes the chunks, out of the plugin's hands.
++pub(crate) enum GeneratorSource {
++    Worker(Vec<u8>, Vec<u8>, crate::pumpkin::plugin::world::GeneratorPhases),
++    Layer(crate::world::PluginLayer),
++}
++
++impl GeneratorSource {
++    pub(crate) fn take(
++        accessor: &Accessor<PluginHostState, HasSelf<PluginHostState>>,
++        source: WitGeneratorSource,
++    ) -> wasmtime::Result<Self> {
++        Ok(match source {
++            WitGeneratorSource::Worker((wasm_bytes, config, phases)) => {
++                Self::Worker(wasm_bytes, config, phases)
++            }
++            WitGeneratorSource::Layer(layer) => Self::Layer(accessor.take_res(layer)?),
++        })
++    }
++}
++
+ /// Fails on a layer with something unknown. A worker is only compiled with the first world.
+-pub(crate) fn from_wit_source(
+-    source: WitGeneratorSource,
++pub(crate) fn from_source(
++    source: GeneratorSource,
+     cache_dir: Option<std::path::PathBuf>,
+ ) -> Result<Build, String> {
+     Ok(match source {
+-        WitGeneratorSource::Worker((wasm_bytes, config, phases)) => Box::new(move |existing| {
++        GeneratorSource::Worker(wasm_bytes, config, phases) => Box::new(move |existing| {
+             crate::world::build_hybrid_generator(
+                 &wasm_bytes,
+                 config.clone(),
+@@ -96,8 +120,9 @@ pub(crate) fn from_wit_source(
+                 existing,
+             )
+         }),
+-        WitGeneratorSource::Layer(layer) => {
+-            let layer = crate::world::declared_layer(layer)?;
++        GeneratorSource::Layer(layer) => {
++            let spec = layer.lock_ignore_poison().clone();
++            let layer = Arc::new(DeclaredLayer::new(spec)?);
+             Box::new(move |existing| crate::world::layered_generator(existing, &layer))
+         }
+     })
+diff --git a/crates/pumpkin-wasm-host/src/worldgen_worker.rs b/crates/pumpkin-wasm-host/src/worldgen_worker.rs
+index baf111fc8..104db4105 100644
+--- a/crates/pumpkin-wasm-host/src/worldgen_worker.rs
++++ b/crates/pumpkin-wasm-host/src/worldgen_worker.rs
+@@ -1033,6 +1033,30 @@ fn bool_abi(value: bool) -> i32 {
+     clippy::too_many_lines,
+     reason = "one registration per host function of the ABI"
+ )]
++/// Per structure, little endian: the length of the id, the id, its box, how many pieces, their
++/// boxes. A box is its lowest and its highest corner.
++fn encode_structures(structures: &[pumpkin_world::chunk::ChunkStructureBounds]) -> Vec<u8> {
++    fn put(out: &mut Vec<u8>, block_box: &pumpkin_util::math::block_box::BlockBox) {
++        let (min, max) = (&block_box.min, &block_box.max);
++        for value in [min.x, min.y, min.z, max.x, max.y, max.z] {
++            out.extend(value.to_le_bytes());
++        }
++    }
++    let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes();
++    let mut out = Vec::new();
++    for structure in structures {
++        let id = structure.id();
++        out.extend(count(id.len()));
++        out.extend(id.as_bytes());
++        put(&mut out, &structure.bounding_box);
++        out.extend(count(structure.pieces.len()));
++        for piece in &structure.pieces {
++            put(&mut out, piece);
++        }
++    }
++    out
++}
++
+ fn add_host_functions(linker: &mut Linker<WorkerState>) -> wasmtime::Result<()> {
+     linker.func_wrap(
+         HOST_MODULE,
+@@ -1418,6 +1442,19 @@ fn add_host_functions(linker: &mut Linker<WorkerState>) -> wasmtime::Result<()>
+             Ok(u32::try_from(biomes.len()).unwrap_or(u32::MAX))
+         },
+     )?;
++    linker.func_wrap(
++        HOST_MODULE,
++        "get_structures",
++        |mut caller: WorkerCaller<'_>, out_ptr: u32, out_cap: u32| -> wasmtime::Result<u32> {
++            let found = chunk(&caller)
++                .map(|buf| encode_structures(&buf.center_chunk().structure_bounds()))
++                .unwrap_or_default();
++            charge(&mut caller, found.len())?;
++            let (mem, _) = memory_and_chunk(&mut caller)?;
++            write_truncated(mem, out_ptr, out_cap, &found)?;
++            Ok(u32::try_from(found.len()).unwrap_or(u32::MAX))
++        },
++    )?;
+     linker.func_wrap(
+         HOST_MODULE,
+         "set_biomes_grid",
+@@ -2215,6 +2252,26 @@ mod tests {
+         ProtoChunk::new(0, 0, &WorldGenerator::Custom(worker.clone()))
+     }
+ 
++    #[test]
++    fn structures_are_written_as_the_sdk_reads_them() {
++        use pumpkin_data::structures::StructureKeys;
++        use pumpkin_util::math::block_box::BlockBox;
++        let encoded = super::encode_structures(&[pumpkin_world::chunk::ChunkStructureBounds {
++            structure: StructureKeys::Igloo,
++            added: Some("a:b"),
++            spawn_overrides: &[],
++            bounding_box: BlockBox::new(-3, -2, -1, 0, 1, 2),
++            pieces: Box::new([BlockBox::new(0, 1, 2, 3, 4, 5)]),
++        }]);
++        let mut expected = Vec::new();
++        expected.extend(3u32.to_le_bytes());
++        expected.extend(b"a:b");
++        expected.extend((-3i32..3).flat_map(i32::to_le_bytes));
++        expected.extend(1u32.to_le_bytes());
++        expected.extend((0i32..6).flat_map(i32::to_le_bytes));
++        assert_eq!(encoded, expected);
++    }
++
+     #[test]
+     fn resolve_properties_against_the_requested_block() {
+         assert_eq!(resolve_block_state("oak_log", "axis=typo"), None);
+diff --git a/crates/pumpkin-world/src/chunk/mod.rs b/crates/pumpkin-world/src/chunk/mod.rs
+index e37c500cc..27020f43c 100644
+--- a/crates/pumpkin-world/src/chunk/mod.rs
++++ b/crates/pumpkin-world/src/chunk/mod.rs
+@@ -100,6 +100,8 @@ pub enum CompressionError {
+ pub struct ChunkStructureBounds {
+     /// For a structure added by the world's layer, the vanilla one it most resembles.
+     pub structure: pumpkin_data::structures::StructureKeys,
++    /// The id of a structure added by the world's layer.
++    pub added: Option<&'static str>,
+     /// The natural spawns the structure puts in place of the biome's.
+     pub spawn_overrides: &'static [pumpkin_data::structures::SpawnOverride],
+     pub bounding_box: pumpkin_util::math::block_box::BlockBox,
+@@ -107,6 +109,15 @@ pub struct ChunkStructureBounds {
+ }
+ 
+ impl ChunkStructureBounds {
++    /// The id of the structure, with its namespace.
++    #[must_use]
++    pub fn id(&self) -> String {
++        self.added.map_or_else(
++            || format!("minecraft:{}", self.structure.to_name()),
++            str::to_string,
++        )
++    }
++
+     #[must_use]
+     pub fn from_collectors<'a>(
+         chunk_x: i32,
+@@ -156,6 +167,7 @@ impl ChunkStructureBounds {
+                 .collect();
+             result.push(Self {
+                 structure,
++                added: None,
+                 spawn_overrides: pumpkin_data::structures::Structure::get(&structure)
+                     .spawn_overrides,
+                 bounding_box,
+@@ -190,6 +202,7 @@ impl ChunkStructureBounds {
+                 .collect();
+             result.push(Self {
+                 structure: extra.resembles,
++                added: Some(extra.id),
+                 spawn_overrides: extra.spawn_overrides,
+                 bounding_box,
+                 pieces,
+diff --git a/crates/pumpkin-world/src/chunk_system/chunk_state.rs b/crates/pumpkin-world/src/chunk_system/chunk_state.rs
+index 76558a5b9..a3389da43 100644
+--- a/crates/pumpkin-world/src/chunk_system/chunk_state.rs
++++ b/crates/pumpkin-world/src/chunk_system/chunk_state.rs
+@@ -335,6 +335,15 @@ impl Chunk {
+         let sections = Self::build_level_sections(&proto_chunk, dimension);
+         let heightmaps = Self::build_level_heightmaps(&proto_chunk, dimension.min_y);
+ 
++        let structure_spawn_bounds = if proto_chunk.stage >= StagedChunkEnum::StructureReferences {
++            arc_swap::ArcSwapOption::from(Some(Arc::new(crate::chunk::StructureSpawnBounds {
++                source: None,
++                bounds: proto_chunk.structure_bounds(),
++            })))
++        } else {
++            arc_swap::ArcSwapOption::empty()
++        };
++
+         // Move the light data instead of cloning it
+         // By taking ownership of proto_chunk, we can move the light data directly
+         // This prevents keeping duplicate lighting data in memory
+@@ -356,45 +365,6 @@ impl Chunk {
+             }
+         }
+ 
+-        let structure_spawn_bounds = if proto_chunk.stage >= StagedChunkEnum::StructureReferences {
+-            let bounds = crate::chunk::ChunkStructureBounds::from_collectors(
+-                proto_chunk.x,
+-                proto_chunk.z,
+-                proto_chunk
+-                    .structure_starts
+-                    .iter()
+-                    .map(|(k, inst)| {
+-                        let col = match inst {
+-                            crate::generation::structure::structures::StructureInstance::Start(
+-                                pos,
+-                            ) => pos.collector.as_ref(),
+-                            crate::generation::structure::structures::StructureInstance::Reference(
+-                                col,
+-                            ) => col.as_ref(),
+-                        };
+-                        (*k, col)
+-                    })
+-                    .chain(
+-                        proto_chunk
+-                            .structure_references
+-                            .iter()
+-                            .map(|(k, col)| (*k, col.as_ref())),
+-                    ),
+-            );
+-            let bounds = crate::chunk::ChunkStructureBounds::with_extra_structures(
+-                bounds,
+-                proto_chunk.x,
+-                proto_chunk.z,
+-                &proto_chunk.extra_structures,
+-            );
+-            arc_swap::ArcSwapOption::from(Some(Arc::new(crate::chunk::StructureSpawnBounds {
+-                source: None,
+-                bounds,
+-            })))
+-        } else {
+-            arc_swap::ArcSwapOption::empty()
+-        };
+-
+         let chunk = ChunkData {
+             light_engine: Mutex::new(light_data),
+             light_populated: AtomicBool::new(is_lit),
+diff --git a/crates/pumpkin-world/src/generation/declared_layer.rs b/crates/pumpkin-world/src/generation/declared_layer.rs
+index 9db5cc2b7..9600e0122 100644
+--- a/crates/pumpkin-world/src/generation/declared_layer.rs
++++ b/crates/pumpkin-world/src/generation/declared_layer.rs
+@@ -3,12 +3,14 @@
+ 
+ use std::sync::{Mutex, PoisonError};
+ 
+-use pumpkin_data::{biome_extra, structures::StructureKeys};
++use pumpkin_data::{biome_extra, placed_feature::PlacedFeature, structures::StructureKeys};
+ use pumpkin_util::math::block_box::BlockBox;
+ 
+-use super::layer::WorldgenLayer;
++use super::layer::{ExtraFeature, PlacedFeatureWrapper, WorldgenLayer};
+ use super::proto_chunk::ProtoChunk;
++use super::registered;
+ use super::relief::{Landform, TerrainShape};
++use super::structure::extra::{ExtraStructure, ExtraStructureSet};
+ 
+ /// Generation steps of a biome's features.
+ const FEATURE_STEPS: u8 = 11;
+@@ -27,6 +29,18 @@ pub struct LayerSpec {
+     pub removed_structures: Vec<String>,
+     /// `(biome, step)`: the vanilla features of the biome in that generation step are left out.
+     pub removed_features: Vec<(String, u8)>,
++    /// Structure sets registered with [`registered::register`], with their structures.
++    pub structure_sets: Vec<String>,
++    pub added_features: Vec<AddedFeature>,
++}
++
++/// A placed feature on top of those the biomes have.
++#[derive(Clone, Debug)]
++pub struct AddedFeature {
++    pub feature: String,
++    pub step: u8,
++    /// Biomes, and biome tags with `#`.
++    pub biomes: Vec<String>,
+ }
+ 
+ /// A validated [`LayerSpec`].
+@@ -38,6 +52,9 @@ pub struct DeclaredLayer {
+     shape: Option<TerrainShape>,
+     removed_structures: Vec<StructureKeys>,
+     removed_features: Vec<(u8, usize)>,
++    structures: Vec<ExtraStructure>,
++    structure_sets: Vec<ExtraStructureSet>,
++    features: Vec<ExtraFeature>,
+ }
+ 
+ fn biome_id(name: &str) -> Result<u8, String> {
+@@ -142,6 +159,27 @@ impl DeclaredLayer {
+             })
+             .collect::<Result<_, _>>()?;
+ 
++        let (structures, structure_sets) = registered::resolve(&spec.structure_sets)?;
++        let features = spec
++            .added_features
++            .iter()
++            .map(|added| {
++                if added.step >= FEATURE_STEPS {
++                    return Err(format!("there is no generation step {}", added.step));
++                }
++                let name = &added.feature;
++                let feature = PlacedFeature::from_name(name)
++                    .map(PlacedFeatureWrapper::Named)
++                    .filter(|feature| feature.get().is_some())
++                    .ok_or_else(|| format!("unknown placed feature \"{name}\""))?;
++                Ok(ExtraFeature {
++                    step: usize::from(added.step),
++                    biomes: registered::biome_ids(&added.biomes)?,
++                    feature,
++                })
++            })
++            .collect::<Result<_, _>>()?;
++
+         Ok(Self {
+             climate: spec.climate_biomes,
+             replaced,
+@@ -149,6 +187,9 @@ impl DeclaredLayer {
+             shape,
+             removed_structures,
+             removed_features,
++            structures,
++            structure_sets,
++            features,
+         })
+     }
+ 
+@@ -192,6 +233,22 @@ impl WorldgenLayer for DeclaredLayer {
+     fn vanilla_structure_fits(&self, key: StructureKeys, _pieces: &[BlockBox]) -> bool {
+         !self.removed_structures.contains(&key)
+     }
++
++    fn extra_features(&self) -> &[ExtraFeature] {
++        &self.features
++    }
++
++    fn extra_structures(&self) -> &[ExtraStructure] {
++        &self.structures
++    }
++
++    fn structure_biome(&self, supplied: u8, _x: i32, _z: i32) -> u8 {
++        self.replaced[usize::from(supplied)]
++    }
++
++    fn extra_structure_sets(&self) -> &[ExtraStructureSet] {
++        &self.structure_sets
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/pumpkin-world/src/generation/generator/structure_finder.rs b/crates/pumpkin-world/src/generation/generator/structure_finder.rs
+index ff7e954c3..5421e93d0 100644
+--- a/crates/pumpkin-world/src/generation/generator/structure_finder.rs
++++ b/crates/pumpkin-world/src/generation/generator/structure_finder.rs
+@@ -7,6 +7,7 @@ use pumpkin_util::math::{floor_div, position::BlockPos};
+ use crate::generation::structure::placement::{
+     GlobalStructureCache, StrongholdLayout, get_structure_chunk_in_region,
+ };
++use crate::generation::structure::extra::locate_extra_structure;
+ 
+ use super::WorldGenerator;
+ 
+@@ -18,6 +19,138 @@ pub fn structure_set_containing(key: StructureKeys) -> Option<usize> {
+         .position(|set| set.structures.iter().any(|entry| entry.structure == key))
+ }
+ 
++/// The ids of the structures that can start in the world: the game's and those of its layer.
++#[must_use]
++pub fn structure_ids(generator: &WorldGenerator) -> Vec<String> {
++    generator
++        .with_structure_context(|ctx| {
++            let added = ctx
++                .generator
++                .layer
++                .as_deref()
++                .map(super::super::layer::WorldgenLayer::extra_structures)
++                .unwrap_or_default();
++            StructureSet::ALL
++                .iter()
++                .enumerate()
++                .flat_map(|(index, set)| {
++                    set.structures
++                        .iter()
++                        .map(move |entry| (index, entry.structure))
++                })
++                .filter(|(index, key)| generator.can_locate_structure(*index, *key))
++                .map(|(_, key)| format!("minecraft:{}", key.to_name()))
++                .chain(added.iter().map(|structure| structure.jigsaw.id.to_string()))
++                .collect()
++        })
++        .unwrap_or_default()
++}
++
++/// Whether the layer of the world adds the structure `id`.
++#[must_use]
++pub fn is_layer_structure(generator: &WorldGenerator, id: &str) -> bool {
++    generator
++        .with_structure_context(|ctx| {
++            ctx.generator
++                .layer
++                .as_deref()
++                .is_some_and(|layer| layer.extra_structures().iter().any(|s| s.jigsaw.id == id))
++        })
++        .unwrap_or(false)
++}
++
++/// The nearest start of the structure `id` that the layer of the world adds.
++#[must_use]
++pub fn find_layer_structure(
++    generator: &WorldGenerator,
++    id: &str,
++    origin: BlockPos,
++    max_search_radius: i32,
++) -> Option<BlockPos> {
++    generator
++        .with_structure_context(|ctx| {
++            locate_extra_structure(
++                ctx.generator,
++                id,
++                origin.0.x,
++                origin.0.z,
++                max_search_radius,
++            )
++        })
++        .flatten()
++}
++
++/// The stronghold positions are still being computed.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct StructuresPending;
++
++/// The nearest start of one of `wanted`, and which it is.
++///
++/// A structure is located through the placement of the set that holds it, but only that structure
++/// counts as a hit: `minecraft:fortress` must not report a bastion just because both share
++/// `minecraft:nether_complexes`. Mirrors the `placementScans` map in vanilla's
++/// `ChunkGenerator.findNearestMapStructure`.
++pub fn find_nearest_of(
++    origin: BlockPos,
++    wanted: &[StructureKeys],
++    max_search_radius: i32,
++    generator: &WorldGenerator,
++) -> Result<Option<(BlockPos, StructureKeys)>, StructuresPending> {
++    let mut scans: Vec<(usize, Vec<StructureKeys>)> = Vec::new();
++    for &key in wanted {
++        let Some(set_index) = structure_set_containing(key) else {
++            continue;
++        };
++        if !generator.can_locate_structure(set_index, key) {
++            continue;
++        }
++        if let Some((_, keys)) = scans.iter_mut().find(|(index, _)| *index == set_index) {
++            keys.push(key);
++        } else {
++            scans.push((set_index, vec![key]));
++        }
++    }
++
++    let distance = |pos: &BlockPos| {
++        let dx = i64::from(pos.0.x - origin.0.x);
++        let dz = i64::from(pos.0.z - origin.0.z);
++        dx * dx + dz * dz
++    };
++    let mut found: Option<(BlockPos, StructureKeys)> = None;
++    for (set_index, keys) in scans {
++        let set = &StructureSet::ALL[set_index];
++        let nearest = match &set.placement.placement_type {
++            StructurePlacementType::ConcentricRings(_) => {
++                match find_nearest_structure(
++                    origin,
++                    &[&set.placement],
++                    max_search_radius,
++                    generator,
++                ) {
++                    StructureSearch::Found(pos) => Some((pos, keys[0])),
++                    StructureSearch::Pending => return Err(StructuresPending),
++                    StructureSearch::NotFound => None,
++                }
++            }
++            // Everything else is spread over a grid whose candidate chunks are only *possible*
++            // sites: the biome at a candidate can still reject every structure in the set.
++            // Resolving the start makes sure the reported position actually holds one, and says
++            // which.
++            StructurePlacementType::RandomSpread(_) => {
++                find_nearest_structure_start(origin, set, &keys, max_search_radius, generator)
++            }
++        };
++        if let Some((pos, key)) = nearest
++            && found
++                .as_ref()
++                .is_none_or(|(best, _)| distance(&pos) < distance(best))
++        {
++            found = Some((pos, key));
++        }
++    }
++    Ok(found)
++}
++
+ /// Block-level position of a found structure plus squared distance from the
+ /// search origin, used internally to track the running nearest candidate.
+ #[derive(Debug, Clone)]
+diff --git a/crates/pumpkin-world/src/generation/layer.rs b/crates/pumpkin-world/src/generation/layer.rs
+index b299c6bec..68e150990 100644
+--- a/crates/pumpkin-world/src/generation/layer.rs
++++ b/crates/pumpkin-world/src/generation/layer.rs
+@@ -196,6 +196,12 @@ pub trait WorldgenLayer: Send + Sync {
+         &[]
+     }
+ 
++    /// The biome [`extra_structures`](Self::extra_structures) are checked against, where the climate
++    /// of the world gives `supplied`. The default looks at the climate alone.
++    fn structure_biome(&self, supplied: u8, _x: i32, _z: i32) -> u8 {
++        supplied
++    }
++
+     /// Where the [`extra_structures`](Self::extra_structures) are tried. Only random spread
+     /// placements are supported.
+     fn extra_structure_sets(&self) -> &[ExtraStructureSet] {
+diff --git a/crates/pumpkin-world/src/generation/mod.rs b/crates/pumpkin-world/src/generation/mod.rs
+index 7bbf5ed75..b104719a3 100644
+--- a/crates/pumpkin-world/src/generation/mod.rs
++++ b/crates/pumpkin-world/src/generation/mod.rs
+@@ -16,6 +16,7 @@ pub mod noise;
+ pub mod positions;
+ pub mod proto_chunk;
+ pub mod proto_chunk_test;
++pub mod registered;
+ pub mod relief;
+ pub mod rule;
+ pub mod structure;
+diff --git a/crates/pumpkin-world/src/generation/proto_chunk.rs b/crates/pumpkin-world/src/generation/proto_chunk.rs
+index 550cdfe18..fa04a84e9 100644
+--- a/crates/pumpkin-world/src/generation/proto_chunk.rs
++++ b/crates/pumpkin-world/src/generation/proto_chunk.rs
+@@ -2397,6 +2397,33 @@ impl ProtoChunk {
+         cache.get_center_chunk_mut().stage = StagedChunkEnum::Features;
+     }
+ 
++    /// The structures that reach into the chunk, with the pieces that do. Empty before the
++    /// structure reference stage.
++    #[must_use]
++    pub fn structure_bounds(&self) -> Box<[crate::chunk::ChunkStructureBounds]> {
++        let starts = self.structure_starts.iter().map(|(key, instance)| {
++            let collector = match instance {
++                StructureInstance::Start(start) => start.collector.as_ref(),
++                StructureInstance::Reference(collector) => collector.as_ref(),
++            };
++            (*key, collector)
++        });
++        let references = self
++            .structure_references
++            .iter()
++            .map(|(key, collector)| (*key, collector.as_ref()));
++        crate::chunk::ChunkStructureBounds::with_extra_structures(
++            crate::chunk::ChunkStructureBounds::from_collectors(
++                self.x,
++                self.z,
++                starts.chain(references),
++            ),
++            self.x,
++            self.z,
++            &self.extra_structures,
++        )
++    }
++
+     /// Places the pieces of the layer's structures of this `step` that fall in the center chunk.
+     fn generate_extra_structure_step<T: GenerationCache>(
+         cache: &mut T,
+diff --git a/crates/pumpkin-world/src/generation/registered.rs b/crates/pumpkin-world/src/generation/registered.rs
+new file mode 100644
+index 000000000..4b6b70c55
+--- /dev/null
++++ b/crates/pumpkin-world/src/generation/registered.rs
+@@ -0,0 +1,745 @@
++//! Structures, structure sets and tags registered by id while the server runs, from the JSON of a
++//! datapack, for a layer to name (see [`DeclaredLayer`](super::declared_layer::DeclaredLayer)).
++//!
++//! Biomes stay names until [`resolve`] builds a layer: the ids of extra biomes are only known once
++//! the biome registry is.
++
++use std::collections::{BTreeMap, BTreeSet, HashMap};
++use std::sync::{Arc, Mutex, PoisonError, RwLock};
++
++use pumpkin_data::biome::Spawner;
++use pumpkin_data::entity::{EntityType, MobCategory};
++use pumpkin_data::structures::{
++    BoundingBoxType, ExclusionZone, FrequencyReductionMethod, GenerationStep, HeightProvider,
++    PoolAliasBinding, RandomSpreadStructurePlacement, SpawnOverride, SpreadType,
++    StructurePlacement, StructurePlacementType, StructureSet, TerrainAdaptation,
++    TrapezoidHeightProvider, UniformHeightProvider, VeryBiasedToBottomHeightProvider,
++    WeightedPoolAliasGroup, WeightedPoolAliasTarget,
++};
++use pumpkin_data::tag::{RegistryKey, get_tag_ids};
++use pumpkin_data::{biome::Biome, biome_extra};
++use pumpkin_util::y_offset::{Absolute, YOffset};
++use serde::Deserialize;
++
++use super::structure::extra::{
++    ExtraJigsawStructure, ExtraStructure, ExtraStructureEntry, ExtraStructureSet,
++};
++use super::structure::structures::jigsaw_placement::{
++    DimensionPadding, LiquidSettings, MAX_DEPTH, MAX_TOTAL_STRUCTURE_RANGE,
++};
++
++/// One name or several, as datapacks write the biomes of a structure.
++#[derive(Clone, Debug, Deserialize)]
++#[serde(untagged)]
++pub enum Names {
++    One(String),
++    Many(Vec<String>),
++}
++
++impl Names {
++    fn as_slice(&self) -> &[String] {
++        match self {
++            Self::One(name) => std::slice::from_ref(name),
++            Self::Many(names) => names,
++        }
++    }
++}
++
++#[derive(Deserialize)]
++struct RawStructure {
++    #[serde(rename = "type")]
++    kind: String,
++    biomes: Names,
++    step: String,
++    #[serde(default)]
++    spawn_overrides: BTreeMap<String, RawSpawnOverride>,
++    terrain_adaptation: Option<String>,
++    start_pool: String,
++    size: i32,
++    start_height: RawHeight,
++    start_jigsaw_name: Option<String>,
++    project_start_to_heightmap: Option<String>,
++    max_distance_from_center: RawDistance,
++    #[serde(default)]
++    use_expansion_hack: bool,
++    #[serde(default)]
++    pool_aliases: Vec<RawAlias>,
++    dimension_padding: Option<RawPadding>,
++    liquid_settings: Option<String>,
++}
++
++#[derive(Deserialize)]
++struct RawSpawnOverride {
++    bounding_box: String,
++    spawns: Vec<RawSpawn>,
++}
++
++#[derive(Deserialize)]
++struct RawSpawn {
++    #[serde(rename = "type")]
++    entity: String,
++    weight: i32,
++    #[serde(alias = "minCount")]
++    min_count: Option<i32>,
++    #[serde(alias = "maxCount")]
++    max_count: Option<i32>,
++    count: Option<RawCount>,
++}
++
++#[derive(Deserialize)]
++#[serde(untagged)]
++enum RawCount {
++    Exactly(i32),
++    Between {
++        min_inclusive: i32,
++        max_inclusive: i32,
++    },
++}
++
++#[derive(Deserialize)]
++#[serde(untagged)]
++enum RawHeight {
++    Number(i32),
++    Provider {
++        #[serde(rename = "type")]
++        kind: String,
++        value: Option<YOffset>,
++        min_inclusive: Option<YOffset>,
++        max_inclusive: Option<YOffset>,
++        plateau: Option<i32>,
++        inner: Option<std::num::NonZero<u32>>,
++    },
++    Offset(YOffset),
++}
++
++#[derive(Deserialize)]
++#[serde(untagged)]
++enum RawDistance {
++    Both(i32),
++    Split { horizontal: i32 },
++}
++
++#[derive(Deserialize)]
++#[serde(untagged)]
++enum RawPadding {
++    Both(i32),
++    Split {
++        #[serde(default)]
++        top: i32,
++        #[serde(default)]
++        bottom: i32,
++    },
++}
++
++#[derive(Deserialize)]
++#[serde(tag = "type")]
++enum RawAlias {
++    #[serde(rename = "minecraft:direct", alias = "direct")]
++    Direct { alias: String, target: String },
++    #[serde(rename = "minecraft:random", alias = "random")]
++    Random {
++        alias: String,
++        targets: Vec<RawWeighted<String>>,
++    },
++    #[serde(rename = "minecraft:random_group", alias = "random_group")]
++    RandomGroup {
++        groups: Vec<RawWeighted<Vec<RawAlias>>>,
++    },
++}
++
++#[derive(Deserialize)]
++struct RawWeighted<T> {
++    data: T,
++    weight: u32,
++}
++
++#[derive(Deserialize)]
++struct RawSet {
++    structures: Vec<RawSetEntry>,
++    placement: RawPlacement,
++}
++
++#[derive(Deserialize)]
++struct RawSetEntry {
++    structure: String,
++    weight: u32,
++}
++
++#[derive(Deserialize)]
++struct RawPlacement {
++    #[serde(rename = "type")]
++    kind: String,
++    salt: u32,
++    frequency: Option<f32>,
++    frequency_reduction_method: Option<String>,
++    exclusion_zone: Option<RawExclusion>,
++    spacing: Option<i32>,
++    separation: Option<i32>,
++    spread_type: Option<String>,
++}
++
++#[derive(Clone, Deserialize)]
++struct RawExclusion {
++    other_set: String,
++    chunk_count: i32,
++}
++
++/// A structure as registered: whole, but for the ids of its biomes.
++pub struct RegisteredStructure {
++    biomes: Names,
++    structure: ExtraJigsawStructure,
++    on_ocean_floor: bool,
++    spawn_overrides: &'static [SpawnOverride],
++    pool_aliases: &'static [PoolAliasBinding],
++}
++
++impl RegisteredStructure {
++    /// The pools it can only do without by failing: the start and those its aliases stand for.
++    #[must_use]
++    pub fn pools(&self) -> Vec<&'static str> {
++        fn collect(
++            bindings: &'static [PoolAliasBinding],
++            aliases: &mut Vec<&'static str>,
++            pools: &mut Vec<&'static str>,
++        ) {
++            for binding in bindings {
++                match binding {
++                    PoolAliasBinding::Direct { alias, target } => {
++                        aliases.push(alias);
++                        pools.push(target);
++                    }
++                    PoolAliasBinding::Random { alias, targets } => {
++                        aliases.push(alias);
++                        pools.extend(targets.iter().map(|target| target.target));
++                    }
++                    PoolAliasBinding::RandomGroup { groups } => {
++                        for group in *groups {
++                            collect(group.bindings, aliases, pools);
++                        }
++                    }
++                }
++            }
++        }
++        let mut aliases = Vec::new();
++        let mut pools = Vec::new();
++        collect(self.pool_aliases, &mut aliases, &mut pools);
++        if !aliases.contains(&self.structure.start_pool) {
++            pools.push(self.structure.start_pool);
++        }
++        pools
++    }
++
++    /// The biomes and the biome tags (with `#`) it names.
++    #[must_use]
++    pub fn biomes(&self) -> &[String] {
++        self.biomes.as_slice()
++    }
++}
++
++/// A structure set as registered.
++pub struct RegisteredSet {
++    /// The structures and how often each is picked.
++    pub structures: Vec<(String, u32)>,
++    salt: u32,
++    frequency: Option<f32>,
++    reduction: Option<FrequencyReductionMethod>,
++    exclusion: Option<RawExclusion>,
++    spacing: i32,
++    separation: i32,
++    spread: SpreadType,
++}
++
++/// The name with its namespace, which is the game's when it has none.
++#[must_use]
++pub fn full_name(name: &str) -> String {
++    if name.contains(':') {
++        name.to_string()
++    } else {
++        format!("minecraft:{name}")
++    }
++}
++
++/// The generator keeps its names for as long as the server runs, so equal ones are kept once.
++fn intern(name: &str) -> &'static str {
++    static NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
++    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
++    if let Some(known) = names.get(name) {
++        return known;
++    }
++    let kept: &'static str = Box::leak(name.to_string().into_boxed_str());
++    names.insert(kept);
++    kept
++}
++
++fn bare(name: &str) -> &str {
++    name.strip_prefix("minecraft:").unwrap_or(name)
++}
++
++fn step(name: &str) -> Result<GenerationStep, String> {
++    Ok(match bare(name) {
++        "raw_generation" => GenerationStep::RawGeneration,
++        "lakes" => GenerationStep::Lakes,
++        "local_modifications" => GenerationStep::LocalModifications,
++        "underground_structures" => GenerationStep::UndergroundStructures,
++        "surface_structures" => GenerationStep::SurfaceStructures,
++        "strongholds" => GenerationStep::Strongholds,
++        "underground_ores" => GenerationStep::UndergroundOres,
++        "underground_decoration" => GenerationStep::UndergroundDecoration,
++        "fluid_springs" => GenerationStep::FluidSprings,
++        "vegetal_decoration" => GenerationStep::VegetalDecoration,
++        "top_layer_modification" => GenerationStep::TopLayerModification,
++        _ => return Err(format!("unknown generation step \"{name}\"")),
++    })
++}
++
++fn adaptation(name: Option<&str>) -> Result<TerrainAdaptation, String> {
++    Ok(match name {
++        None | Some("none") => TerrainAdaptation::None,
++        Some("beard_thin") => TerrainAdaptation::BeardThin,
++        Some("beard_box") => TerrainAdaptation::BeardBox,
++        Some("bury") => TerrainAdaptation::Bury,
++        Some("encapsulate") => TerrainAdaptation::Encapsulate,
++        Some(name) => return Err(format!("unknown terrain adaptation \"{name}\"")),
++    })
++}
++
++fn height(raw: RawHeight) -> Result<HeightProvider, String> {
++    let fixed = |at| {
++        HeightProvider::Uniform(UniformHeightProvider {
++            min_inclusive: at,
++            max_inclusive: at,
++        })
++    };
++    let (kind, value, min, max, plateau, inner) = match raw {
++        RawHeight::Number(y) => {
++            let absolute = i16::try_from(y).map_err(|_| format!("there is no height {y}"))?;
++            return Ok(fixed(YOffset::Absolute(Absolute { absolute })));
++        }
++        RawHeight::Offset(at) => return Ok(fixed(at)),
++        RawHeight::Provider {
++            kind,
++            value,
++            min_inclusive,
++            max_inclusive,
++            plateau,
++            inner,
++        } => (kind, value, min_inclusive, max_inclusive, plateau, inner),
++    };
++    if bare(&kind) == "constant" {
++        return value
++            .map(fixed)
++            .ok_or_else(|| "a constant height needs its \"value\"".to_string());
++    }
++    let (Some(min_inclusive), Some(max_inclusive)) = (min, max) else {
++        return Err(format!(
++            "the height \"{kind}\" needs \"min_inclusive\" and \"max_inclusive\""
++        ));
++    };
++    Ok(match bare(&kind) {
++        "uniform" => HeightProvider::Uniform(UniformHeightProvider {
++            min_inclusive,
++            max_inclusive,
++        }),
++        "trapezoid" => HeightProvider::Trapezoid(TrapezoidHeightProvider {
++            min_inclusive,
++            max_inclusive,
++            plateau,
++        }),
++        "very_biased_to_bottom" => {
++            HeightProvider::VeryBiasedToBottom(VeryBiasedToBottomHeightProvider {
++                min_inclusive,
++                max_inclusive,
++                inner,
++            })
++        }
++        _ => {
++            return Err(format!(
++                "a structure can't start at a height of type \"{kind}\""
++            ));
++        }
++    })
++}
++
++fn category(name: &str) -> Result<&'static MobCategory, String> {
++    Ok(match bare(name) {
++        "monster" => &MobCategory::MONSTER,
++        "creature" => &MobCategory::CREATURE,
++        "ambient" => &MobCategory::AMBIENT,
++        "axolotls" => &MobCategory::AXOLOTLS,
++        "underground_water_creature" => &MobCategory::UNDERGROUND_WATER_CREATURE,
++        "water_creature" => &MobCategory::WATER_CREATURE,
++        "water_ambient" => &MobCategory::WATER_AMBIENT,
++        "misc" => &MobCategory::MISC,
++        _ => return Err(format!("unknown mob category \"{name}\"")),
++    })
++}
++
++fn spawn_override((name, raw): (String, RawSpawnOverride)) -> Result<SpawnOverride, String> {
++    let spawns = raw
++        .spawns
++        .into_iter()
++        .map(|spawn| {
++            let entity = EntityType::from_name(&spawn.entity)
++                .ok_or_else(|| format!("unknown entity \"{}\"", spawn.entity))?;
++            let (min_count, max_count) = match spawn.count {
++                Some(RawCount::Exactly(count)) => (count, count),
++                Some(RawCount::Between {
++                    min_inclusive,
++                    max_inclusive,
++                }) => (min_inclusive, max_inclusive),
++                None => (spawn.min_count.unwrap_or(1), spawn.max_count.unwrap_or(1)),
++            };
++            Ok(Spawner {
++                r#type: intern(&full_name(entity.resource_name)),
++                min_count,
++                max_count,
++                weight: spawn.weight,
++            })
++        })
++        .collect::<Result<Vec<_>, String>>()?;
++    Ok(SpawnOverride {
++        category: category(&name)?,
++        bounding_box: match raw.bounding_box.as_str() {
++            "piece" => BoundingBoxType::Piece,
++            "full" => BoundingBoxType::Full,
++            other => return Err(format!("unknown bounding box \"{other}\"")),
++        },
++        spawns: spawns.leak(),
++    })
++}
++
++fn alias(raw: RawAlias) -> PoolAliasBinding {
++    match raw {
++        RawAlias::Direct { alias, target } => PoolAliasBinding::Direct {
++            alias: intern(&full_name(&alias)),
++            target: intern(&full_name(&target)),
++        },
++        RawAlias::Random { alias, targets } => PoolAliasBinding::Random {
++            alias: intern(&full_name(&alias)),
++            targets: targets
++                .into_iter()
++                .map(|target| WeightedPoolAliasTarget {
++                    target: intern(&full_name(&target.data)),
++                    weight: target.weight,
++                })
++                .collect::<Vec<_>>()
++                .leak(),
++        },
++        RawAlias::RandomGroup { groups } => PoolAliasBinding::RandomGroup {
++            groups: groups
++                .into_iter()
++                .map(|group| WeightedPoolAliasGroup {
++                    bindings: group.data.into_iter().map(alias).collect::<Vec<_>>().leak(),
++                    weight: group.weight,
++                })
++                .collect::<Vec<_>>()
++                .leak(),
++        },
++    }
++}
++
++/// Reads a `worldgen/structure` file. Only jigsaw structures have one that can be added.
++pub fn parse_structure(id: &str, json: &str) -> Result<RegisteredStructure, String> {
++    let raw: RawStructure = serde_json::from_str(json).map_err(|error| error.to_string())?;
++    if bare(&raw.kind) != "jigsaw" {
++        return Err(format!(
++            "only jigsaw structures can be added, this one is \"{}\"",
++            raw.kind
++        ));
++    }
++    if !(0..=MAX_DEPTH).contains(&raw.size) {
++        return Err(format!("\"size\" goes from 0 to {MAX_DEPTH}"));
++    }
++    let (RawDistance::Both(distance)
++    | RawDistance::Split {
++        horizontal: distance,
++    }) = raw.max_distance_from_center;
++    let terrain_adaptation = adaptation(raw.terrain_adaptation.as_deref())?;
++    // Vanilla keeps the 12 blocks a structure adapts around itself inside the same range.
++    let edge = if terrain_adaptation == TerrainAdaptation::None {
++        0
++    } else {
++        12
++    };
++    if !(1..=MAX_TOTAL_STRUCTURE_RANGE - edge).contains(&distance) {
++        return Err(format!(
++            "\"max_distance_from_center\" goes from 1 to {} here",
++            MAX_TOTAL_STRUCTURE_RANGE - edge
++        ));
++    }
++    let (project_start_to_heightmap, on_ocean_floor) =
++        match raw.project_start_to_heightmap.as_deref() {
++            None => (false, false),
++            Some("WORLD_SURFACE_WG" | "WORLD_SURFACE") => (true, false),
++            Some("OCEAN_FLOOR_WG" | "OCEAN_FLOOR") => (true, true),
++            Some(other) => return Err(format!("a structure can't start on \"{other}\"")),
++        };
++    let structure = ExtraJigsawStructure {
++        id: intern(id),
++        step: step(&raw.step)?.ordinal(),
++        terrain_adaptation,
++        biomes: Vec::new(),
++        biome_mask: [0; 4],
++        start_pool: intern(&full_name(&raw.start_pool)),
++        size: raw.size,
++        start_height: height(raw.start_height)?,
++        project_start_to_heightmap,
++        max_distance_from_center: distance,
++        use_expansion_hack: raw.use_expansion_hack,
++        liquid_settings: match raw.liquid_settings.as_deref() {
++            None | Some("apply_waterlogging") => LiquidSettings::ApplyWaterlog,
++            Some("ignore_waterlogging") => LiquidSettings::IgnoreWaterlogDone,
++            Some(other) => return Err(format!("unknown liquid settings \"{other}\"")),
++        },
++        start_jigsaw_name: raw.start_jigsaw_name.as_deref().map(intern),
++        dimension_padding: match raw.dimension_padding {
++            None => DimensionPadding::ZERO,
++            Some(RawPadding::Both(padding)) => DimensionPadding {
++                top: padding,
++                bottom: padding,
++            },
++            Some(RawPadding::Split { top, bottom }) => DimensionPadding { top, bottom },
++        },
++    };
++    Ok(RegisteredStructure {
++        biomes: raw.biomes,
++        structure,
++        on_ocean_floor,
++        spawn_overrides: raw
++            .spawn_overrides
++            .into_iter()
++            .map(spawn_override)
++            .collect::<Result<Vec<_>, _>>()?
++            .leak(),
++        pool_aliases: raw
++            .pool_aliases
++            .into_iter()
++            .map(alias)
++            .collect::<Vec<_>>()
++            .leak(),
++    })
++}
++
++/// Reads a `worldgen/structure_set` file. Only the random spread placement can be added.
++pub fn parse_structure_set(json: &str) -> Result<RegisteredSet, String> {
++    let raw: RawSet = serde_json::from_str(json).map_err(|error| error.to_string())?;
++    let placement = raw.placement;
++    if bare(&placement.kind) != "random_spread" {
++        return Err(format!(
++            "only the random_spread placement can be added, this one is \"{}\"",
++            placement.kind
++        ));
++    }
++    let (Some(spacing), Some(separation)) = (placement.spacing, placement.separation) else {
++        return Err("the placement needs \"spacing\" and \"separation\"".to_string());
++    };
++    if spacing < 1 || separation < 0 || separation >= spacing || spacing > 4096 {
++        return Err(
++            "\"spacing\" goes from 1 to 4096 and is larger than \"separation\"".to_string(),
++        );
++    }
++    if placement
++        .frequency
++        .is_some_and(|frequency| !(0.0..=1.0).contains(&frequency))
++    {
++        return Err("\"frequency\" goes from 0 to 1".to_string());
++    }
++    if raw.structures.is_empty() || raw.structures.iter().any(|entry| entry.weight == 0) {
++        return Err("a set needs structures, each with a weight of at least 1".to_string());
++    }
++    if let Some(zone) = &placement.exclusion_zone
++        && StructureSet::get(bare(&zone.other_set)).is_none()
++    {
++        return Err(format!(
++            "an exclusion zone keeps away from a set of the game, \"{}\" is none",
++            zone.other_set
++        ));
++    }
++    Ok(RegisteredSet {
++        structures: raw
++            .structures
++            .into_iter()
++            .map(|entry| (full_name(&entry.structure), entry.weight))
++            .collect(),
++        salt: placement.salt,
++        frequency: placement.frequency,
++        reduction: match placement.frequency_reduction_method.as_deref() {
++            None => None,
++            Some("default") => Some(FrequencyReductionMethod::Default),
++            Some("legacy_type_1") => Some(FrequencyReductionMethod::LegacyType1),
++            Some("legacy_type_2") => Some(FrequencyReductionMethod::LegacyType2),
++            Some("legacy_type_3") => Some(FrequencyReductionMethod::LegacyType3),
++            Some(other) => return Err(format!("unknown frequency reduction \"{other}\"")),
++        },
++        exclusion: placement.exclusion_zone,
++        spacing,
++        separation,
++        spread: match placement.spread_type.as_deref() {
++            None | Some("linear") => SpreadType::Linear,
++            Some("triangular") => SpreadType::Triangular,
++            Some(other) => return Err(format!("unknown spread \"{other}\"")),
++        },
++    })
++}
++
++#[derive(Default)]
++struct Registry {
++    structures: HashMap<String, Arc<RegisteredStructure>>,
++    sets: HashMap<String, Arc<RegisteredSet>>,
++    biome_tags: HashMap<String, Arc<[String]>>,
++}
++
++static REGISTRY: RwLock<Option<Registry>> = RwLock::new(None);
++
++fn read<T>(ask: impl FnOnce(&Registry) -> Option<T>) -> Option<T> {
++    REGISTRY
++        .read()
++        .unwrap_or_else(PoisonError::into_inner)
++        .as_ref()
++        .and_then(ask)
++}
++
++/// What [`register`] takes, by full name.
++#[derive(Default)]
++pub struct Batch {
++    pub structures: Vec<(String, RegisteredStructure)>,
++    pub sets: Vec<(String, RegisteredSet)>,
++    /// Biome tags without the `#`, with the biomes and the tags (with `#`) each one holds.
++    pub biome_tags: Vec<(String, Vec<String>)>,
++}
++
++/// Registers the batch. What has the same name as something of it is replaced, for the layers built
++/// from now on.
++pub fn register(batch: Batch) {
++    let mut guard = REGISTRY.write().unwrap_or_else(PoisonError::into_inner);
++    let registry = guard.get_or_insert_default();
++    registry.structures.extend(
++        batch
++            .structures
++            .into_iter()
++            .map(|(id, structure)| (id, Arc::new(structure))),
++    );
++    registry
++        .sets
++        .extend(batch.sets.into_iter().map(|(id, set)| (id, Arc::new(set))));
++    registry.biome_tags.extend(
++        batch
++            .biome_tags
++            .into_iter()
++            .map(|(id, names)| (id, names.into())),
++    );
++}
++
++#[must_use]
++pub fn has_structure(id: &str) -> bool {
++    read(|registry| registry.structures.get(id).map(|_| ())).is_some()
++}
++
++#[must_use]
++pub fn has_biome_tag(id: &str) -> bool {
++    read(|registry| registry.biome_tags.get(id).map(|_| ())).is_some()
++        || get_tag_ids(RegistryKey::WorldgenBiome, id).is_some()
++}
++
++/// The ids of the biomes named, sorted. A name that starts with `#` is a tag. The tags of the game
++/// only list its own biomes: an extra biome is in those of the biome it behaves as.
++pub fn biome_ids(names: &[String]) -> Result<Vec<u8>, String> {
++    fn collect(
++        names: &[String],
++        open: &mut Vec<String>,
++        ids: &mut BTreeSet<u8>,
++    ) -> Result<(), String> {
++        for name in names {
++            let Some(tag) = name.strip_prefix('#').map(full_name) else {
++                let biome = biome_extra::by_name(name)
++                    .ok_or_else(|| format!("unknown biome \"{name}\""))?;
++                ids.insert(biome.id);
++                continue;
++            };
++            if let Some(held) = read(|registry| registry.biome_tags.get(&tag).cloned()) {
++                // A tag inside itself adds nothing.
++                if !open.contains(&tag) {
++                    open.push(tag);
++                    collect(&held, open, ids)?;
++                    open.pop();
++                }
++                continue;
++            }
++            let held = get_tag_ids(RegistryKey::WorldgenBiome, &tag)
++                .ok_or_else(|| format!("unknown biome tag \"#{tag}\""))?;
++            let holds = |id: u8| held.contains(&u16::from(biome_extra::generation_id(id)));
++            ids.extend(held.iter().filter_map(|id| u8::try_from(*id).ok()));
++            ids.extend(
++                biome_extra::extras()
++                    .into_iter()
++                    .map(|biome: &Biome| biome.id)
++                    .filter(|id| holds(*id)),
++            );
++        }
++        Ok(())
++    }
++    let mut ids = BTreeSet::new();
++    collect(names, &mut Vec::new(), &mut ids)?;
++    Ok(ids.into_iter().collect())
++}
++
++/// The structure sets named and the structures they hold, as a layer gives them. The order depends
++/// only on `sets`, as the generator asks.
++pub fn resolve(sets: &[String]) -> Result<(Vec<ExtraStructure>, Vec<ExtraStructureSet>), String> {
++    let mut structures = Vec::new();
++    let mut indexes: HashMap<String, usize> = HashMap::new();
++    let mut resolved = Vec::new();
++    for name in sets {
++        let id = full_name(name);
++        let set = read(|registry| registry.sets.get(&id).cloned())
++            .ok_or_else(|| format!("unknown structure set \"{name}\""))?;
++        let mut entries = Vec::with_capacity(set.structures.len());
++        for (name, weight) in &set.structures {
++            let structure_index = if let Some(index) = indexes.get(name) {
++                *index
++            } else {
++                let known = read(|registry| registry.structures.get(name).cloned())
++                    .ok_or_else(|| format!("unknown structure \"{name}\" in the set \"{id}\""))?;
++                let biomes =
++                    biome_ids(known.biomes()).map_err(|error| format!("{name}: {error}"))?;
++                structures.push(ExtraStructure {
++                    jigsaw: ExtraJigsawStructure {
++                        biome_mask: ExtraJigsawStructure::build_biome_mask(&biomes),
++                        biomes,
++                        ..known.structure.clone()
++                    },
++                    on_ocean_floor: known.on_ocean_floor,
++                    spawn_overrides: known.spawn_overrides,
++                    pool_aliases: known.pool_aliases,
++                });
++                indexes.insert(name.clone(), structures.len() - 1);
++                structures.len() - 1
++            };
++            entries.push(ExtraStructureEntry {
++                structure_index,
++                weight: *weight,
++            });
++        }
++        resolved.push(ExtraStructureSet {
++            id: intern(&id),
++            placement: StructurePlacement {
++                frequency_reduction_method: set.reduction,
++                frequency: set.frequency,
++                salt: set.salt,
++                exclusion_zone: set.exclusion.as_ref().map(|zone| ExclusionZone {
++                    other_set: intern(&zone.other_set),
++                    chunk_count: zone.chunk_count,
++                }),
++                placement_type: StructurePlacementType::RandomSpread(
++                    RandomSpreadStructurePlacement {
++                        spacing: set.spacing,
++                        separation: set.separation,
++                        spread_type: Some(set.spread),
++                    },
++                ),
++            },
++            structures: entries,
++        });
++    }
++    Ok((structures, resolved))
++}
+diff --git a/crates/pumpkin-world/src/generation/structure/extra.rs b/crates/pumpkin-world/src/generation/structure/extra.rs
+index 0ad324f19..bb314df8a 100644
+--- a/crates/pumpkin-world/src/generation/structure/extra.rs
++++ b/crates/pumpkin-world/src/generation/structure/extra.rs
+@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex};
+ 
+ use dashmap::DashMap;
+ use pumpkin_data::structures::{
+-    GenerationStep, HeightProvider, SpawnOverride, StructureKeys, StructurePlacement,
++    GenerationStep, HeightProvider, PoolAliasBinding, SpawnOverride, StructureKeys, StructurePlacement,
+     StructurePlacementType, TerrainAdaptation,
+ };
+ use pumpkin_util::HeightMap;
+@@ -129,6 +129,8 @@ pub struct ExtraStructure {
+     pub on_ocean_floor: bool,
+     /// Natural spawns inside the structure, in place of the biome's.
+     pub spawn_overrides: &'static [SpawnOverride],
++    /// Pools that stand for others, picked anew for each start.
++    pub pool_aliases: &'static [PoolAliasBinding],
+ }
+ 
+ impl From<ExtraJigsawStructure> for ExtraStructure {
+@@ -137,6 +139,7 @@ impl From<ExtraJigsawStructure> for ExtraStructure {
+             jigsaw,
+             on_ocean_floor: false,
+             spawn_overrides: &[],
++            pool_aliases: &[],
+         }
+     }
+ }
+@@ -195,6 +198,7 @@ pub fn generate_extra_jigsaw_position(
+     mut context: StructureGeneratorContext<'_>,
+     biome_supplier: &dyn BiomeSupplier,
+     multi_noise_sampler: &mut MultiNoiseSampler,
++    layer: &dyn WorldgenLayer,
+     at: Option<BlockPos>,
+ ) -> Option<StructurePosition> {
+     // Where two biomes of a climate table fit, the lookup keeps the one it gave last.
+@@ -212,11 +216,11 @@ pub fn generate_extra_jigsaw_position(
+         )
+     });
+ 
+-    let _alias_random =
++    let mut alias_random =
+         pumpkin_util::random::legacy_rand::LegacyRand::from_seed(context.seed as u64)
+             .next_splitter()
+             .split_pos(start_pos.0.x, start_pos.0.y, start_pos.0.z);
+-    let pool_alias_lookup = PoolAliasLookup::new();
++    let pool_alias_lookup = PoolAliasLookup::from_bindings(extra.pool_aliases, &mut alias_random);
+ 
+     JigsawPlacement::add_pieces_checked(
+         &mut context,
+@@ -239,7 +243,7 @@ pub fn generate_extra_jigsaw_position(
+             let biome_y = biome_coords::from_block(pos.0.y);
+             let biome_z = biome_coords::from_block(pos.0.z);
+             let biome = biome_supplier.biome(biome_x, biome_y, biome_z, multi_noise_sampler);
+-            structure.has_biome(biome.id)
++            structure.has_biome(layer.structure_biome(biome.id, pos.0.x, pos.0.z))
+         },
+     )
+ }
+@@ -249,6 +253,7 @@ pub fn generate_extra_jigsaw_position(
+ pub struct ExtraStructureRef {
+     /// Index into the layer's `extra_structures()`.
+     pub index: usize,
++    pub id: &'static str,
+     pub step: usize,
+     pub terrain_adaptation: TerrainAdaptation,
+     pub spawn_overrides: &'static [SpawnOverride],
+@@ -353,6 +358,7 @@ impl<'a> StartFinder<'a> {
+                     context,
+                     &generator.biome_supplier,
+                     noise_sampler,
++                    self.layer,
+                     at,
+                 )?;
+                 let mut ground = |x, z| height_sampler.estimate_height(x, z);
+@@ -414,6 +420,7 @@ pub fn extra_structures_in_chunk(
+                     let structure = &structures[index];
+                     found.push(ExtraStructureRef {
+                         index,
++                        id: structure.jigsaw.id,
+                         step: structure.jigsaw.step,
+                         terrain_adaptation: structure.jigsaw.terrain_adaptation,
+                         spawn_overrides: structure.spawn_overrides,
+diff --git a/crates/pumpkin-world/src/generation/structure/structures/jigsaw.rs b/crates/pumpkin-world/src/generation/structure/structures/jigsaw.rs
+index 4f4f7e031..7b3c3c567 100644
+--- a/crates/pumpkin-world/src/generation/structure/structures/jigsaw.rs
++++ b/crates/pumpkin-world/src/generation/structure/structures/jigsaw.rs
+@@ -58,24 +58,40 @@ pub fn register_plugin_template_pool(id: &str, fallback: &str, elements: Vec<Poo
+     PLUGIN_POOLS.insert(key, pool);
+ }
+ 
++/// Whether a pool with the full `namespace:path` id exists.
++#[must_use]
++pub fn has_template_pool(id: &str) -> bool {
++    DYNAMIC_POOLS.contains_key(id)
++        || PLUGIN_POOLS.contains_key(id)
++        || crate::generation::structure::template::all_pool_names().contains(&id)
++}
++
+ /// Registers a plugin template pool from datapack JSON (persists across datapack reloads). The
+ /// templates are looked up on first use, so registering a large pack loads none of them.
+ pub fn register_plugin_template_pool_json(id: &str, json: &str) -> Result<(), serde_json::Error> {
++    let (fallback, elements) = parse_plugin_template_pool(json)?;
++    register_plugin_template_pool(id, &fallback, elements);
++    Ok(())
++}
++
++/// The fallback and the elements [`register_plugin_template_pool`] takes, from datapack JSON.
++pub fn parse_plugin_template_pool(
++    json: &str,
++) -> Result<(String, Vec<PoolElement>), serde_json::Error> {
+     let raw: RawTemplatePool = serde_json::from_str(json)?;
+     let elements = raw
+         .elements
+         .into_iter()
+-        .filter_map(|weighted| {
++        .map(|weighted| {
+             let (kind, projection) = weighted.element.into_element(false)?;
+-            Some(PoolElement {
++            Ok(PoolElement {
+                 weight: weighted.weight,
+                 projection,
+                 kind,
+             })
+         })
+-        .collect();
+-    register_plugin_template_pool(id, &raw.fallback, elements);
+-    Ok(())
++        .collect::<Result<_, serde_json::Error>>()?;
++    Ok((raw.fallback, elements))
+ }
+ 
+ /// Registers a dynamically-loaded template pool from a runtime datapack.
+@@ -97,16 +113,15 @@ pub fn register_dynamic_template_pool_json(
+     let elements = raw
+         .elements
+         .into_iter()
+-        .filter_map(|weighted| {
+-            weighted.element.into_element(true).map(|(kind, projection)| {
+-                Arc::new(PoolElement {
+-                    weight: weighted.weight,
+-                    projection,
+-                    kind,
+-                })
+-            })
++        .map(|weighted| {
++            let (kind, projection) = weighted.element.into_element(true)?;
++            Ok(Arc::new(PoolElement {
++                weight: weighted.weight,
++                projection,
++                kind,
++            }))
+         })
+-        .collect();
++        .collect::<Result<_, serde_json::Error>>()?;
+     let key = if id.contains(':') {
+         id.to_string()
+     } else {
+@@ -157,6 +172,7 @@ pub enum PoolElementKind {
+ #[derive(Clone, Default)]
+ pub enum ProcessorListRef {
+     Named(String),
++    Inline(Arc<[StructureProcessor]>),
+     #[default]
+     Empty,
+ }
+@@ -241,18 +257,20 @@ impl RawPoolElement {
+         projection: RawProjection,
+         legacy: bool,
+         resolve: bool,
+-    ) -> (PoolElementKind, JigsawProjection) {
++    ) -> Result<(PoolElementKind, JigsawProjection), serde_json::Error> {
+         let processors = match processors {
+             RawProcessorList::Named(name) => ProcessorListRef::Named(name),
+-            RawProcessorList::Inline { processors } => {
+-                debug_assert!(processors.is_empty());
++            RawProcessorList::Inline { processors } if processors.is_empty() => {
+                 ProcessorListRef::Empty
+             }
++            RawProcessorList::Inline { processors } => ProcessorListRef::Inline(
++                crate::generation::structure::template::processor::inline_processors(processors)?,
++            ),
+         };
+         let resolved_template = resolve
+             .then(|| crate::generation::structure::template::get_template(&location))
+             .flatten();
+-        (
++        Ok((
+             PoolElementKind::Single {
+                 template: location,
+                 resolved_template,
+@@ -260,23 +278,26 @@ impl RawPoolElement {
+                 legacy,
+             },
+             projection.into(),
+-        )
++        ))
+     }
+ 
+     /// `resolve` loads the templates right away instead of on first use.
+-    fn into_element(self, resolve: bool) -> Option<(PoolElementKind, JigsawProjection)> {
++    fn into_element(
++        self,
++        resolve: bool,
++    ) -> Result<(PoolElementKind, JigsawProjection), serde_json::Error> {
+         match self {
+-            Self::Empty => Some((PoolElementKind::Empty, JigsawProjection::Rigid)),
++            Self::Empty => Ok((PoolElementKind::Empty, JigsawProjection::Rigid)),
+             Self::Single {
+                 location,
+                 processors,
+                 projection,
+-            } => Some(Self::single(location, processors, projection, false, resolve)),
++            } => Self::single(location, processors, projection, false, resolve),
+             Self::LegacySingle {
+                 location,
+                 processors,
+                 projection,
+-            } => Some(Self::single(location, processors, projection, true, resolve)),
++            } => Self::single(location, processors, projection, true, resolve),
+             Self::List {
+                 elements,
+                 projection,
+@@ -284,31 +305,59 @@ impl RawPoolElement {
+                 let projection = projection.into();
+                 let elements = elements
+                     .into_iter()
+-                    .filter_map(|element| element.into_element(resolve).map(|(kind, _)| kind))
+-                    .collect();
+-                Some((PoolElementKind::List(elements), projection))
++                    .map(|element| Ok(element.into_element(resolve)?.0))
++                    .collect::<Result<_, serde_json::Error>>()?;
++                Ok((PoolElementKind::List(elements), projection))
+             }
+             Self::Feature {
+                 feature,
+                 projection,
+             } => {
+                 let short = feature.strip_prefix("minecraft:").unwrap_or(&feature);
+-                if let Some(vanilla) =
++                let kind = if let Some(vanilla) =
+                     pumpkin_data::placed_feature::PlacedFeature::from_name(short)
+                 {
+-                    Some((PoolElementKind::Feature(vanilla), projection.into()))
++                    PoolElementKind::Feature(vanilla)
++                } else if feature.contains(':') {
++                    PoolElementKind::DynamicFeature(feature)
+                 } else {
+-                    let canonical = if feature.contains(':') {
+-                        feature
+-                    } else {
+-                        format!("minecraft:{feature}")
+-                    };
+-                    Some((
+-                        PoolElementKind::DynamicFeature(canonical),
+-                        projection.into(),
+-                    ))
++                    PoolElementKind::DynamicFeature(format!("minecraft:{feature}"))
++                };
++                Ok((kind, projection.into()))
++            }
++        }
++    }
++}
++
++/// What a pool element asks for by name.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum PoolReference<'a> {
++    Template(&'a str),
++    Processors(&'a str),
++    Feature(&'a str),
++}
++
++impl PoolElementKind {
++    /// Gives every name the element needs to `found`.
++    pub fn references<'a>(&'a self, found: &mut impl FnMut(PoolReference<'a>)) {
++        match self {
++            Self::Empty | Self::Feature(_) => {}
++            Self::Single {
++                template,
++                processors,
++                ..
++            } => {
++                found(PoolReference::Template(template));
++                if let ProcessorListRef::Named(name) = processors {
++                    found(PoolReference::Processors(name));
++                }
++            }
++            Self::List(elements) => {
++                for element in elements {
++                    element.references(found);
+                 }
+             }
++            Self::DynamicFeature(name) => found(PoolReference::Feature(name)),
+         }
+     }
+ }
+@@ -544,6 +593,7 @@ impl PoolElement {
+             ProcessorListRef::Named(name) => {
+                 crate::generation::structure::template::processor::load_processor_list(name)
+             }
++            ProcessorListRef::Inline(processors) => Arc::clone(processors),
+             ProcessorListRef::Empty => Arc::from([]),
+         };
+         let projection_processors = self.projection.processors();
+diff --git a/crates/pumpkin-world/src/generation/structure/template/cache.rs b/crates/pumpkin-world/src/generation/structure/template/cache.rs
+index 2af780699..35d6b6ab1 100644
+--- a/crates/pumpkin-world/src/generation/structure/template/cache.rs
++++ b/crates/pumpkin-world/src/generation/structure/template/cache.rs
+@@ -73,6 +73,16 @@ impl TemplateCache {
+         self.cache.remove(&key);
+     }
+ 
++    /// Whether there is a template with this name. It may still fail to load.
++    #[must_use]
++    pub fn contains(&self, name: &str) -> bool {
++        let key = canonicalize(name);
++        self.dynamic_templates.contains_key(&key)
++            || self.lazy_templates.contains_key(&key)
++            || self.cache.contains_key(&key)
++            || pumpkin_data::structure_template::get_structure_template(&key).is_some()
++    }
++
+     /// Registers an already-built structure template directly into the cache.
+     pub fn register_parsed_template(&self, name: &str, mut template: StructureTemplate) {
+         let key = canonicalize(name);
+diff --git a/crates/pumpkin-world/src/generation/structure/template/processor.rs b/crates/pumpkin-world/src/generation/structure/template/processor.rs
+index def583b69..3191397cd 100644
+--- a/crates/pumpkin-world/src/generation/structure/template/processor.rs
++++ b/crates/pumpkin-world/src/generation/structure/template/processor.rs
+@@ -1189,6 +1189,103 @@ pub fn register_plugin_block_tag(id: &str, blocks: &[BlockId]) {
+     PLUGIN_BLOCK_TAGS.insert(id.to_string(), Box::leak(ids.into_boxed_slice()));
+ }
+ 
++/// Takes the tag away again, or puts back what it held before.
++pub fn restore_plugin_block_tag(id: &str, before: Option<&'static [u16]>) {
++    match before {
++        Some(ids) => PLUGIN_BLOCK_TAGS.insert(id.to_string(), ids),
++        None => PLUGIN_BLOCK_TAGS.remove(id).map(|(_, ids)| ids),
++    };
++}
++
++/// The sorted block ids of a tag registered with [`register_plugin_block_tag`].
++#[must_use]
++pub fn plugin_block_tag(id: &str) -> Option<&'static [u16]> {
++    PLUGIN_BLOCK_TAGS.get(id).map(|ids| *ids)
++}
++
++/// How many processors, rules and named blocks a list has, to tell whether all were understood.
++fn count_raw(processor: &RawProcessor) -> usize {
++    1 + match processor {
++        RawProcessor::Rule { rules } => rules
++            .iter()
++            .map(|rule| {
++                1 + usize::from(!matches!(
++                    rule.location_predicate,
++                    None | Some(RawRuleTest::AlwaysTrue)
++                ))
++            })
++            .sum(),
++        RawProcessor::BlockRot {
++            rottable_blocks: Some(RawRottableBlocks::List(blocks)),
++            ..
++        } => blocks.len(),
++        RawProcessor::BlockIgnore { blocks } => blocks.len(),
++        RawProcessor::Capped { delegate, .. } => count_raw(delegate),
++        _ => 0,
++    }
++}
++
++fn count_understood(processor: &StructureProcessor) -> usize {
++    1 + match processor {
++        StructureProcessor::Rule(rules) => rules
++            .iter()
++            .map(|rule| 1 + usize::from(!matches!(rule.location_predicate, RuleTest::AlwaysTrue)))
++            .sum(),
++        StructureProcessor::BlockRot {
++            rottable_blocks: Some(RottableBlocks::List(blocks)),
++            ..
++        } => blocks.len(),
++        StructureProcessor::BlockIgnore(blocks) => blocks.len(),
++        StructureProcessor::Capped { delegate, .. } => count_understood(delegate),
++        _ => 0,
++    }
++}
++
++fn convert_all(raw: Vec<RawProcessor>) -> Result<Arc<[StructureProcessor]>, serde_json::Error> {
++    raw.into_iter()
++        .map(|processor| {
++            let named = count_raw(&processor);
++            convert_raw_processor(processor)
++                .filter(|processor| count_understood(processor) == named)
++                .ok_or_else(|| {
++                    serde::de::Error::custom("a processor names a block that does not exist")
++                })
++        })
++        .collect()
++}
++
++/// Reads a processor list for a plugin: where a datapack loses what the server does not know,
++/// this fails.
++pub fn parse_plugin_processor_list(
++    json: &str,
++) -> Result<Arc<[StructureProcessor]>, serde_json::Error> {
++    match serde_json::from_str::<RawProcessorListWrapper>(json)? {
++        RawProcessorListWrapper::Object { processors }
++        | RawProcessorListWrapper::Array(processors) => convert_all(processors),
++    }
++}
++
++/// The processors written inside a template pool.
++pub(crate) fn inline_processors(
++    processors: Vec<serde_json::Value>,
++) -> Result<Arc<[StructureProcessor]>, serde_json::Error> {
++    convert_all(
++        processors
++            .into_iter()
++            .map(serde_json::from_value)
++            .collect::<Result<_, _>>()?,
++    )
++}
++
++/// Whether [`load_processor_list`] knows the name.
++#[must_use]
++pub fn has_processor_list(name: &str) -> bool {
++    let key = name.strip_prefix("minecraft:").unwrap_or(name);
++    DYNAMIC_PROCESSORS.contains_key(key)
++        || PLUGIN_PROCESSORS.contains_key(key)
++        || StaticProcessorList::get(key).is_some()
++}
++
+ fn parse_processor_list(json: &str) -> Result<Arc<[StructureProcessor]>, serde_json::Error> {
+     let raw_list: Vec<RawProcessor> = match serde_json::from_str::<RawProcessorListWrapper>(json)? {
+         RawProcessorListWrapper::Object { processors }
+diff --git a/crates/pumpkin-worldgen-api/src/lib.rs b/crates/pumpkin-worldgen-api/src/lib.rs
+index 0ab25e901..61ec9fa28 100644
+--- a/crates/pumpkin-worldgen-api/src/lib.rs
++++ b/crates/pumpkin-worldgen-api/src/lib.rs
+@@ -12,9 +12,11 @@ pub use pumpkin_worldgen_math as math;
+ pub use tracing;
+ 
+ mod biome;
++mod structure;
+ pub mod helpers;
+ 
+ pub use biome::Biome;
++pub use structure::{Structure, StructureBox};
+ 
+ /// Raw block state ID exchanged across the worker ABI.
+ pub type BlockStateId = u16;
+@@ -146,6 +148,7 @@ pub mod sys {
+         pub safe fn set_biome_id(x: u8, y: i32, z: u8, biome_id: u8);
+         pub safe fn fill_biome_id(biome_id: u8);
+         pub unsafe fn get_biomes_grid(out: *mut u8, cap: usize) -> usize;
++        pub unsafe fn get_structures(out: *mut u8, cap: usize) -> usize;
+         pub safe fn set_biomes_grid(biomes: *const u8, len: usize);
+ 
+         pub unsafe fn set_block_entity_nbt(
+@@ -655,6 +658,22 @@ impl WorldgenChunkBuffer {
+         out
+     }
+ 
++    /// The structures that reach into the chunk, each with the pieces that do. Empty in the biome
++    /// phase, which comes before them. In the feature phase, the game's own pieces are already
++    /// placed if `run_vanilla` ran.
++    #[must_use]
++    pub fn get_structures(&self) -> Vec<Structure> {
++        // SAFETY: a zero capacity makes the host only report the length.
++        let len = unsafe { sys::get_structures(std::ptr::null_mut(), 0) };
++        if len == 0 {
++            return Vec::new();
++        }
++        let mut out = vec![0u8; len];
++        // SAFETY: the host writes at most `out.len()` bytes into `out`.
++        unsafe { sys::get_structures(out.as_mut_ptr(), out.len()) };
++        Structure::decode_all(&out)
++    }
++
+     pub fn set_biomes_grid(&self, biomes: &[u8]) {
+         sys::set_biomes_grid(biomes.as_ptr(), biomes.len());
+     }
+diff --git a/crates/pumpkin-worldgen-api/src/structure.rs b/crates/pumpkin-worldgen-api/src/structure.rs
+new file mode 100644
+index 000000000..41c2b6015
+--- /dev/null
++++ b/crates/pumpkin-worldgen-api/src/structure.rs
+@@ -0,0 +1,111 @@
++/// A box of blocks, in world coordinates; both corners are part of it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct StructureBox {
++    pub min: [i32; 3],
++    pub max: [i32; 3],
++}
++
++impl StructureBox {
++    #[must_use]
++    pub fn contains(&self, x: i32, y: i32, z: i32) -> bool {
++        [x, y, z]
++            .into_iter()
++            .zip(self.min.into_iter().zip(self.max))
++            .all(|(at, (min, max))| (min..=max).contains(&at))
++    }
++}
++
++/// A structure that reaches into the chunk.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Structure {
++    /// Such as `minecraft:village_plains`.
++    pub id: String,
++    /// The whole structure, which can reach into other chunks.
++    pub bounds: StructureBox,
++    /// The pieces that reach into the chunk. Empty if only the ground the structure levels around
++    /// itself does.
++    pub pieces: Vec<StructureBox>,
++}
++
++struct Reader<'a>(&'a [u8]);
++
++impl<'a> Reader<'a> {
++    fn bytes(&mut self, len: usize) -> Option<&'a [u8]> {
++        let (read, rest) = self.0.split_at_checked(len)?;
++        self.0 = rest;
++        Some(read)
++    }
++
++    fn word(&mut self) -> Option<[u8; 4]> {
++        self.bytes(4)?.try_into().ok()
++    }
++
++    fn len(&mut self) -> Option<usize> {
++        self.word().map(|word| u32::from_le_bytes(word) as usize)
++    }
++
++    fn corner(&mut self) -> Option<[i32; 3]> {
++        let mut corner = [0; 3];
++        for value in &mut corner {
++            *value = i32::from_le_bytes(self.word()?);
++        }
++        Some(corner)
++    }
++
++    fn structure_box(&mut self) -> Option<StructureBox> {
++        Some(StructureBox {
++            min: self.corner()?,
++            max: self.corner()?,
++        })
++    }
++
++    fn structure(&mut self) -> Option<Structure> {
++        let len = self.len()?;
++        let id = std::str::from_utf8(self.bytes(len)?).ok()?.to_string();
++        let bounds = self.structure_box()?;
++        let count = self.len()?;
++        let pieces = (0..count)
++            .map(|_| self.structure_box())
++            .collect::<Option<_>>()?;
++        Some(Structure { id, bounds, pieces })
++    }
++}
++
++impl Structure {
++    pub(crate) fn decode_all(bytes: &[u8]) -> Vec<Self> {
++        let mut reader = Reader(bytes);
++        std::iter::from_fn(|| reader.structure()).collect()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{Structure, StructureBox};
++
++    #[test]
++    fn decodes_what_the_host_writes() {
++        let mut bytes = Vec::new();
++        bytes.extend(3u32.to_le_bytes());
++        bytes.extend(b"a:b");
++        bytes.extend((-3i32..3).flat_map(i32::to_le_bytes));
++        bytes.extend(1u32.to_le_bytes());
++        bytes.extend((0i32..6).flat_map(i32::to_le_bytes));
++        let piece = StructureBox {
++            min: [0, 1, 2],
++            max: [3, 4, 5],
++        };
++        assert_eq!(
++            Structure::decode_all(&bytes),
++            [Structure {
++                id: "a:b".into(),
++                bounds: StructureBox {
++                    min: [-3, -2, -1],
++                    max: [0, 1, 2],
++                },
++                pieces: vec![piece],
++            }]
++        );
++        assert!(piece.contains(3, 4, 2) && !piece.contains(3, 4, 6));
++        assert!(Structure::decode_all(&bytes[..20]).is_empty());
++    }
++}
